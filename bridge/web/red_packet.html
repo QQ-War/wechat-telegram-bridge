@@ -5,9 +5,1587 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>微信红包</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f5f7;
+    --card: #ffffff;
+    --card-active: #f2f2f4;
+    --fg: #18181a;
+    --sub: #76767a;
+    --muted: #a0a0a6;
+    --divider: rgba(0, 0, 0, 0.08);
+    --avatar-bg: #e4e6eb;
+    --avatar-ring: rgba(0, 0, 0, 0.08);
+
+    --rp-red: #d94b3d;
+    --rp-red-deep: #c63d31;
+    --rp-red-flap: #e15849;
+    --rp-gold: #ebcd99;
+    --rp-gold-bright: #f4dca9;
+    --rp-gold-ink: #6f4510;
+    --rp-gold-text: #c28e3a;
+    --rp-gold-soft: rgba(212, 161, 74, 0.14);
+    --rp-cream: #fce8c7;
+    --rp-cream-sub: rgba(252, 232, 199, 0.78);
+
+    --warn: #b87300;
+    --warn-bg: rgba(250, 173, 20, 0.14);
+    --warn-border: rgba(212, 136, 6, 0.32);
+    --danger: #d9383a;
+    --danger-bg: rgba(217, 56, 58, 0.1);
+    --danger-border: rgba(217, 56, 58, 0.28);
+
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0d0d0f;
+      --card: #1c1c1e;
+      --card-active: #27272b;
+      --fg: rgba(255, 255, 255, 0.92);
+      --sub: rgba(255, 255, 255, 0.56);
+      --muted: rgba(255, 255, 255, 0.36);
+      --divider: rgba(255, 255, 255, 0.08);
+      --avatar-bg: #2c2f36;
+      --avatar-ring: rgba(255, 255, 255, 0.12);
+
+      --rp-red: #b93b30;
+      --rp-red-deep: #9e2f26;
+      --rp-red-flap: #c44438;
+      --rp-gold: #e3c083;
+      --rp-gold-bright: #efd19a;
+      --rp-gold-ink: #5c3b0e;
+      --rp-gold-text: #e3be7a;
+      --rp-gold-soft: rgba(227, 192, 131, 0.16);
+      --rp-cream: #f8e3be;
+      --rp-cream-sub: rgba(248, 227, 190, 0.76);
+
+      --warn: #f0b429;
+      --warn-bg: rgba(240, 180, 41, 0.15);
+      --warn-border: rgba(240, 180, 41, 0.34);
+      --danger: #ff6b6b;
+      --danger-bg: rgba(255, 107, 107, 0.15);
+      --danger-border: rgba(255, 107, 107, 0.32);
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0d0d0f;
+    --card: #1c1c1e;
+    --card-active: #27272b;
+    --fg: rgba(255, 255, 255, 0.92);
+    --sub: rgba(255, 255, 255, 0.56);
+    --muted: rgba(255, 255, 255, 0.36);
+    --divider: rgba(255, 255, 255, 0.08);
+    --avatar-bg: #2c2f36;
+    --avatar-ring: rgba(255, 255, 255, 0.12);
+
+    --rp-red: #b93b30;
+    --rp-red-deep: #9e2f26;
+    --rp-red-flap: #c44438;
+    --rp-gold: #e3c083;
+    --rp-gold-bright: #efd19a;
+    --rp-gold-ink: #5c3b0e;
+    --rp-gold-text: #e3be7a;
+    --rp-gold-soft: rgba(227, 192, 131, 0.16);
+    --rp-cream: #f8e3be;
+    --rp-cream-sub: rgba(248, 227, 190, 0.76);
+
+    --warn: #f0b429;
+    --warn-bg: rgba(240, 180, 41, 0.15);
+    --warn-border: rgba(240, 180, 41, 0.34);
+    --danger: #ff6b6b;
+    --danger-bg: rgba(255, 107, 107, 0.15);
+    --danger-border: rgba(255, 107, 107, 0.32);
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    min-height: 100%;
+    overflow-x: clip;
+    overscroll-behavior: none;
+    background: var(--bg);
+    color: var(--fg);
+  }
+  body {
+    font: 15px/1.45 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+          "Microsoft YaHei UI", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+    overflow-wrap: break-word;
+  }
+
+  .app {
+    width: 100%;
+    max-width: 520px;
+    margin: 0 auto;
+    min-height: 100vh;
+    min-height: 100dvh;
+    padding-bottom: calc(24px + var(--safe-bottom));
+    position: relative;
+  }
+
+  /* ---- Crimson arched header (shared visual signature) ---- */
+  .rp-arc-top {
+    position: relative;
+    width: 100%;
+    height: calc(78px + var(--safe-top));
+    background: linear-gradient(180deg, var(--rp-red) 0%, var(--rp-red-deep) 100%);
+    overflow: hidden;
+  }
+  .rp-arc-top::after {
+    content: "";
+    position: absolute;
+    left: -12%;
+    right: -12%;
+    bottom: -44px;
+    height: 76px;
+    background: var(--card);
+    border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+  }
+  .rp-arc-top.on-bg::after {
+    background: var(--bg);
+  }
+
+  .top-back-bar {
+    position: absolute;
+    top: var(--safe-top);
+    left: 0;
+    right: 0;
+    height: 44px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    z-index: 4;
+  }
+  .top-pill-btn {
+    border: 0;
+    background: rgba(0, 0, 0, 0.14);
+    color: var(--rp-cream);
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    padding: 5px 11px;
+    border-radius: 999px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .top-pill-btn:active { opacity: 0.72; }
+
+  /* ---- Loading & Error states ---- */
+  .state-wrap {
+    padding: 40px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 14px;
+  }
+  .skeleton-card {
+    width: 100%;
+    max-width: 340px;
+    height: 360px;
+    border-radius: 18px;
+    background: linear-gradient(180deg, var(--rp-red) 0%, var(--rp-red-deep) 100%);
+    opacity: 0.88;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    box-shadow: 0 14px 36px rgba(198, 61, 49, 0.22);
+  }
+  .skeleton-dot {
+    width: 72px;
+    height: 72px;
+    border-radius: 50%;
+    background: var(--rp-gold);
+    opacity: 0.85;
+    animation: rp-pulse 1.3s ease-in-out infinite;
+  }
+  .skeleton-line {
+    width: 140px;
+    height: 14px;
+    border-radius: 7px;
+    background: rgba(252, 232, 199, 0.28);
+  }
+  .skeleton-line.sm { width: 96px; height: 11px; opacity: 0.7; }
+  .loading-caption {
+    font-size: 14px;
+    color: var(--sub);
+  }
+  .error-card {
+    width: 100%;
+    max-width: 360px;
+    background: var(--card);
+    border-radius: 16px;
+    padding: 28px 22px;
+    border: 1px solid var(--divider);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .error-icon {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: var(--danger-bg);
+    color: var(--danger);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .error-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .error-desc {
+    font-size: 14px;
+    color: var(--sub);
+    line-height: 1.5;
+  }
+  .retry-btn {
+    margin-top: 4px;
+    border: 0;
+    border-radius: 10px;
+    padding: 9px 22px;
+    background: var(--rp-red);
+    color: #ffffff;
+    font: inherit;
+    font-size: 14.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .retry-btn:active { opacity: 0.84; }
+
+  /* ---- Avatar ---- */
+  .avatar {
+    flex: 0 0 auto;
+    border-radius: 8px;
+    overflow: hidden;
+    background: var(--avatar-bg);
+    border: 0.5px solid var(--avatar-ring);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 600;
+    color: #ffffff;
+    user-select: none;
+    position: relative;
+  }
+  .avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .avatar.av-cover { width: 32px; height: 32px; font-size: 14px; border-radius: 7px; border-color: rgba(255,255,255,0.22); }
+  .avatar.av-detail { width: 28px; height: 28px; font-size: 13px; border-radius: 6px; }
+  .avatar.av-row { width: 40px; height: 40px; font-size: 16px; border-radius: 8px; }
+
+  .kind-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.35;
+    background: var(--rp-gold);
+    color: var(--rp-gold-ink);
+    flex: 0 0 auto;
+  }
+  .kind-pill.on-light {
+    background: var(--rp-gold-soft);
+    color: var(--rp-gold-text);
+  }
+
+  /* ---- Cover state ---- */
+  .cover-stage {
+    min-height: calc(100vh - 24px - var(--safe-bottom));
+    min-height: calc(100dvh - 24px - var(--safe-bottom));
+    padding: calc(20px + var(--safe-top)) 20px 24px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+  }
+  .envelope {
+    width: 100%;
+    max-width: 348px;
+    min-height: 452px;
+    border-radius: 18px;
+    background: var(--rp-red-deep);
+    box-shadow: 0 18px 44px rgba(176, 48, 37, 0.28);
+    overflow: hidden;
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .envelope-flap {
+    position: relative;
+    background: linear-gradient(180deg, var(--rp-red-flap) 0%, var(--rp-red) 100%);
+    padding: 40px 24px 72px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    border-bottom-left-radius: 50% 42px;
+    border-bottom-right-radius: 50% 42px;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.14);
+  }
+  .cover-sender {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    max-width: 100%;
+    color: var(--rp-cream);
+    font-size: 15.5px;
+    font-weight: 600;
+  }
+  .cover-sender-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cover-wishing {
+    margin: 4px 0 0;
+    color: var(--rp-cream);
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.38;
+    letter-spacing: 0.01em;
+    max-width: 280px;
+  }
+  .cover-sub {
+    margin: 0;
+    color: var(--rp-cream-sub);
+    font-size: 13.5px;
+    line-height: 1.45;
+    max-width: 270px;
+  }
+  .seal-wrap {
+    position: relative;
+    margin-top: -44px;
+    z-index: 3;
+    display: flex;
+    justify-content: center;
+    min-height: 88px;
+    align-items: center;
+  }
+  .seal-btn {
+    width: 86px;
+    height: 86px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 245, 222, 0.55);
+    background: radial-gradient(circle at 32% 28%, var(--rp-gold-bright) 0%, var(--rp-gold) 78%);
+    color: var(--rp-gold-ink);
+    font-size: 34px;
+    font-weight: 700;
+    font-family: "Songti SC", "STSong", "Noto Serif SC", "PingFang SC", Georgia, serif;
+    cursor: pointer;
+    box-shadow: 0 8px 22px rgba(74, 24, 14, 0.34);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.14s ease, box-shadow 0.14s ease;
+  }
+  .seal-btn:active:not(:disabled) {
+    transform: scale(0.94);
+    box-shadow: 0 4px 12px rgba(74, 24, 14, 0.28);
+  }
+  .seal-btn:disabled {
+    cursor: default;
+  }
+  .seal-btn.spinning {
+    animation: rp-spin 0.72s linear infinite;
+  }
+  .envelope-foot {
+    padding: 16px 20px 22px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+    text-align: center;
+  }
+  .cover-link-btn {
+    border: 0;
+    background: transparent;
+    color: var(--rp-cream);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 8px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .cover-link-btn:active { background: rgba(255, 255, 255, 0.1); }
+  .cover-link-btn:disabled { opacity: 0.55; cursor: default; }
+
+  .cover-refresh-btn {
+    border: 1px solid rgba(252, 232, 199, 0.45);
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--rp-cream);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 8px 18px;
+    border-radius: 999px;
+    cursor: pointer;
+  }
+  .cover-refresh-btn:active { opacity: 0.78; }
+
+  /* ---- Callouts (refused / unknown / error) ---- */
+  .callout {
+    width: 100%;
+    max-width: 348px;
+    border-radius: 12px;
+    padding: 12px 14px;
+    font-size: 13.5px;
+    line-height: 1.5;
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    border: 1px solid transparent;
+  }
+  .callout.full { max-width: none; }
+  .callout.warn {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn);
+  }
+  .callout.danger {
+    background: var(--danger-bg);
+    border-color: var(--danger-border);
+    color: var(--danger);
+  }
+  .callout-icon {
+    flex: 0 0 auto;
+    margin-top: 2px;
+  }
+  .callout-body {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .callout-title {
+    font-weight: 600;
+    margin-bottom: 2px;
+  }
+  .callout-text {
+    color: var(--fg);
+    opacity: 0.88;
+  }
+
+  /* ---- Detail state ---- */
+  .detail-hero {
+    background: var(--card);
+    padding: 12px 20px 24px;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .detail-sender {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    max-width: 100%;
+    font-size: 16.5px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .detail-sender-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .detail-wishing {
+    margin-top: 6px;
+    font-size: 13.5px;
+    color: var(--sub);
+    max-width: 340px;
+  }
+  .amount-block {
+    margin-top: 22px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .amount-value {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 3px;
+    color: var(--rp-gold-text);
+    font-variant-numeric: tabular-nums;
+  }
+  .amount-num {
+    font-size: 46px;
+    font-weight: 700;
+    line-height: 1.08;
+    letter-spacing: -0.02em;
+  }
+  .amount-unit {
+    font-size: 15px;
+    font-weight: 600;
+  }
+  .amount-note {
+    font-size: 13px;
+    color: var(--rp-gold-text);
+  }
+  .amount-sys {
+    font-size: 12.5px;
+    color: var(--sub);
+  }
+  .detail-status-hint {
+    margin-top: 14px;
+    font-size: 14px;
+    color: var(--sub);
+  }
+  .open-banner {
+    margin-top: 16px;
+    width: 100%;
+    max-width: 340px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    background: var(--rp-gold-soft);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .open-banner-text {
+    font-size: 13.5px;
+    color: var(--fg);
+    text-align: left;
+  }
+  .open-banner-btn {
+    flex: 0 0 auto;
+    border: 0;
+    border-radius: 8px;
+    padding: 7px 14px;
+    background: var(--rp-red);
+    color: #ffffff;
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .open-banner-btn:active { opacity: 0.82; }
+  .detail-callout-wrap {
+    margin-top: 14px;
+    width: 100%;
+    text-align: left;
+  }
+
+  .stats-bar {
+    margin-top: 8px;
+    padding: 11px 16px;
+    background: var(--card);
+    border-bottom: 0.5px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .stats-text {
+    font-size: 13px;
+    color: var(--sub);
+    font-variant-numeric: tabular-nums;
+  }
+  .stats-refresh {
+    border: 0;
+    background: transparent;
+    color: var(--rp-gold-text);
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    padding: 3px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    flex: 0 0 auto;
+  }
+  .stats-refresh:active { background: var(--card-active); }
+  .stats-refresh:disabled { opacity: 0.5; cursor: default; }
+
+  .records-list {
+    background: var(--card);
+  }
+  .record-row {
+    padding: 12px 16px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    position: relative;
+  }
+  .record-row + .record-row::before {
+    content: "";
+    position: absolute;
+    left: 68px;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--divider);
+  }
+  .record-main {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .record-name {
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--fg);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .record-time {
+    font-size: 12.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+  }
+  .record-answer {
+    font-size: 12.5px;
+    color: var(--sub);
+    margin-top: 2px;
+  }
+  .record-right {
+    flex: 0 0 auto;
+    text-align: right;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+  }
+  .record-amount {
+    font-size: 15.5px;
+    font-weight: 600;
+    color: var(--fg);
+    font-variant-numeric: tabular-nums;
+  }
+  .luck-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--rp-gold-text);
+  }
+  .empty-records {
+    padding: 28px 16px;
+    text-align: center;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+
+  .more-wrap {
+    padding: 16px;
+    display: flex;
+    justify-content: center;
+    background: var(--card);
+    border-top: 0.5px solid var(--divider);
+  }
+  .more-btn {
+    width: 100%;
+    max-width: 240px;
+    border: 1px solid var(--divider);
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 10px 18px;
+    border-radius: 10px;
+    cursor: pointer;
+  }
+  .more-btn:active:not(:disabled) { background: var(--card-active); }
+  .more-btn:disabled { opacity: 0.55; cursor: default; }
+
+  @keyframes rp-spin {
+    0% { transform: rotateY(0deg); }
+    100% { transform: rotateY(360deg); }
+  }
+  @keyframes rp-pulse {
+    0%, 100% { opacity: 0.85; transform: scale(1); }
+    50% { opacity: 0.58; transform: scale(0.95); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .seal-btn.spinning, .skeleton-dot { animation: none; }
+    .seal-btn { transition: none; }
+  }
+</style>
 </head>
 <body>
-<div id="app"></div>
-<script nonce="__NONCE__">window.__RP_CFG__ = __CFG__;</script>
+<main class="app" id="app" aria-live="polite"></main>
+<script nonce="__NONCE__">
+(function () {
+  var CFG = __CFG__;
+  var base = CFG.base || '';
+  var eid = CFG.eid || '';
+  var sig = CFG.sig || '';
+
+  // Telegram Mini App initData & theme extraction (zero external SDK dependency)
+  var hp = {};
+  try {
+    location.hash.slice(1).split('&').forEach(function (kv) {
+      var i = kv.indexOf('=');
+      if (i > 0) hp[decodeURIComponent(kv.slice(0, i))] = decodeURIComponent(kv.slice(i + 1));
+    });
+  } catch (e) {}
+
+  var initData = hp.tgWebAppData || '';
+  try {
+    if (initData) sessionStorage.setItem('tgWebAppData', initData);
+    else initData = sessionStorage.getItem('tgWebAppData') || '';
+  } catch (e) {}
+
+  var tgVer = hp.tgWebAppVersion || '';
+  try {
+    if (tgVer) sessionStorage.setItem('tgWebAppVersion', tgVer);
+    else tgVer = sessionStorage.getItem('tgWebAppVersion') || '';
+  } catch (e) {}
+
+  var inTg = !!(initData || tgVer);
+  var theme = null;
+  try {
+    var rawTheme = hp.tgWebAppThemeParams || sessionStorage.getItem('tgWebAppThemeParams');
+    if (rawTheme) {
+      sessionStorage.setItem('tgWebAppThemeParams', rawTheme);
+      theme = JSON.parse(rawTheme);
+    }
+  } catch (e) {}
+
+  var root = document.documentElement;
+  function okColor(c) { return typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c); }
+  function isDarkHex(c) {
+    if (!okColor(c)) return false;
+    var r = parseInt(c.slice(1, 3), 16), g = parseInt(c.slice(3, 5), 16), b = parseInt(c.slice(5, 7), 16);
+    return (r * 0.299 + g * 0.587 + b * 0.114) < 138;
+  }
+  var qsTheme = '';
+  try { qsTheme = new URLSearchParams(location.search).get('theme') || ''; } catch (e) {}
+  var sysDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  var dark = (!inTg && (qsTheme === 'dark' || qsTheme === 'light'))
+    ? (qsTheme === 'dark')
+    : ((theme && okColor(theme.bg_color)) ? isDarkHex(theme.bg_color) : sysDark);
+  root.setAttribute('data-theme', dark ? 'dark' : 'light');
+
+  function postTg(type, data) {
+    try {
+      if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
+        window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || ''));
+      } else if (window.external && 'notify' in window.external) {
+        window.external.notify(JSON.stringify({eventType: type, eventData: data || ''}));
+      } else if (window.chrome && window.chrome.webview && window.chrome.webview.postMessage) {
+        window.chrome.webview.postMessage(JSON.stringify({eventType: type, eventData: data || ''}));
+      } else if (window.parent !== window) {
+        window.parent.postMessage(JSON.stringify({eventType: type, eventData: data || ''}), '*');
+      } else { return false; }
+      return true;
+    } catch (e) { return false; }
+  }
+  function haptic(style) {
+    if (inTg) postTg('web_app_trigger_haptic_feedback', {type: 'impact', impact_style: style || 'light'});
+  }
+
+  var lastHeaderColor = '';
+  var lastBgColor = '';
+  var lastBackVis = null;
+  function syncTgChrome(mode, showBack, force) {
+    if (!inTg) return;
+    var headerColor = mode === 'detail' ? (dark ? '#b93b30' : '#d94b3d') : (dark ? '#0d0d0f' : '#f5f5f7');
+    var bgColor = dark ? '#0d0d0f' : '#f5f5f7';
+    if (force || headerColor !== lastHeaderColor) {
+      lastHeaderColor = headerColor;
+      postTg('web_app_set_header_color', {color: headerColor});
+    }
+    if (force || bgColor !== lastBgColor) {
+      lastBgColor = bgColor;
+      postTg('web_app_set_background_color', {color: bgColor});
+    }
+    var vis = !!showBack;
+    if (force || vis !== lastBackVis) {
+      lastBackVis = vis;
+      postTg('web_app_setup_back_button', {is_visible: vis});
+    }
+  }
+
+  if (inTg) {
+    syncTgChrome('cover', false, true);
+    postTg('web_app_setup_swipe_behavior', {allow_vertical_swipe: false});
+    postTg('web_app_expand');
+    postTg('web_app_ready');
+  }
+
+  // ---- Pure formatting & state merge helpers ----
+  function formatYuanParts(cents) {
+    var n = Number(cents);
+    if (!isFinite(n)) n = 0;
+    n = Math.trunc(n);
+    var sign = n < 0 ? '-' : '';
+    var abs = Math.abs(n);
+    var yuan = Math.floor(abs / 100);
+    var fen = String(abs % 100);
+    if (fen.length < 2) fen = '0' + fen;
+    return sign + yuan + '.' + fen;
+  }
+
+  function formatFen(cents) {
+    return '¥' + formatYuanParts(cents);
+  }
+
+  function formatClaimTime(value) {
+    var s = String(value || '').trim();
+    if (!s) return '';
+    if (/^\d+$/.test(s)) {
+      var ts = parseInt(s, 10);
+      if (ts > 10000000000) ts = Math.floor(ts / 1000);
+      if (ts <= 0) return '';
+      var d = new Date(ts * 1000);
+      var now = new Date();
+      var pad = function (v) { return v < 10 ? '0' + v : String(v); };
+      var hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+      if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+        return hm;
+      }
+      return pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm;
+    }
+    return s;
+  }
+
+  function isSettledStatus(status) {
+    return status === 'opened' || status === 'all_opened' || status === 'expired';
+  }
+
+  function mergeDetailPage(previous, next) {
+    if (!previous) return next;
+    if (!next) return previous;
+    var prevRecs = Array.isArray(previous.records) ? previous.records : [];
+    var nextRecs = Array.isArray(next.records) ? next.records : [];
+    return {
+      amountCents: next.amountCents || previous.amountCents || 0,
+      receivedCount: next.receivedCount || previous.receivedCount || 0,
+      receivedAmountCents: next.receivedAmountCents || previous.receivedAmountCents || 0,
+      totalCount: next.totalCount || previous.totalCount || 0,
+      totalAmountCents: next.totalAmountCents || previous.totalAmountCents || 0,
+      headTitle: next.headTitle || previous.headTitle || null,
+      changeWording: next.changeWording || previous.changeWording || null,
+      records: prevRecs.concat(nextRecs),
+      nextOffset: next.nextOffset != null ? next.nextOffset : null,
+      beforeTimestamp: next.beforeTimestamp || null
+    };
+  }
+
+  function mergeOpenIntoView(view, result) {
+    var baseView = view || {};
+    var status = result.redPacketStatus || baseView.redPacketStatus || 'unknown';
+    var settled = result.outcome === 'done' || result.outcome === 'settled';
+    return {
+      messageId: result.messageId || baseView.messageId || '',
+      kind: result.kind || baseView.kind || 'other',
+      redPacketStatus: status,
+      canOpen: (settled || result.outcome === 'unknown') ? false : !!baseView.canOpen,
+      canViewDetails: !!(baseView.canViewDetails || result.detail || result.outcome === 'done'),
+      isSender: !!baseView.isSender,
+      senderName: result.senderName || baseView.senderName || null,
+      senderUsername: result.senderUsername || baseView.senderUsername || null,
+      wishing: result.wishing || baseView.wishing || null,
+      statusMessage: result.statusMessage || baseView.statusMessage || null,
+      extraMessage: baseView.extraMessage || null,
+      detail: result.detail || baseView.detail || null
+    };
+  }
+
+  function refusalNotice(res) {
+    var ref = (res && res.refusal) || 'other';
+    var wxMsg = String((res && res.errorMessage) || '').trim();
+    var retcode = (res && res.retcode && res.retcode !== 0) ? ('（错误码 ' + res.retcode + '）') : '';
+    if (ref === 'real_name_required') {
+      return {
+        tone: 'warn',
+        title: '需要完成微信支付实名认证',
+        text: wxMsg || '请在手机微信「我 → 服务 → 钱包 → 身份信息」完成认证后再试。'
+      };
+    }
+    if (ref === 'intercepted') {
+      return {
+        tone: 'danger',
+        title: '微信支付风控拦截了本次领取',
+        text: (wxMsg || '请前往手机微信查看安全提示。') + retcode
+      };
+    }
+    if (ref === 'phone_required') {
+      return {
+        tone: 'warn',
+        title: '请在手机微信继续操作',
+        text: (wxMsg || '微信要求在手机端完成后续步骤。') + retcode
+      };
+    }
+    return {
+      tone: 'danger',
+      title: '微信拒绝了拆红包',
+      text: (wxMsg || '请稍后在手机微信确认。') + retcode
+    };
+  }
+
+  function kindLabel(kind) {
+    if (kind === 'lucky_draw') return '拼';
+    if (kind === 'exclusive') return '专属';
+    return '';
+  }
+
+  function progressLabel(detail) {
+    if (!detail) return '';
+    if (detail.headTitle) return String(detail.headTitle);
+    var tot = Number(detail.totalCount || 0);
+    var rec = Number(detail.receivedCount || 0);
+    if (tot > 0) {
+      var totAmt = Number(detail.totalAmountCents || 0);
+      var recAmt = Number(detail.receivedAmountCents || 0);
+      if (totAmt > 0) {
+        if (recAmt > 0 && rec < tot) {
+          return '已领取 ' + rec + '/' + tot + ' 个，共 ' + formatFen(recAmt) + '/' + formatFen(totAmt);
+        }
+        return '已领取 ' + rec + '/' + tot + ' 个，共 ' + formatFen(totAmt);
+      }
+      return '已领取 ' + rec + '/' + tot + ' 个';
+    }
+    return '';
+  }
+
+  // ---- DOM helpers (strictly textContent-based) ----
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = String(text);
+    return node;
+  }
+
+  function svgIcon(kind, size) {
+    var s = size || 16;
+    var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', String(s));
+    svg.setAttribute('height', String(s));
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('aria-hidden', 'true');
+    var p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    if (kind === 'warn') {
+      p.setAttribute('d', 'M12 9v4m0 4h.01M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '2');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+    } else if (kind === 'crown') {
+      p.setAttribute('d', 'M3 18h18v2H3v-2zm0-2L5 7l4.5 4L12 5l2.5 6L19 7l2 9H3z');
+      p.setAttribute('fill', 'currentColor');
+    } else if (kind === 'chevron') {
+      p.setAttribute('d', 'M9 6l6 6-6 6');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '2');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+    } else if (kind === 'back') {
+      p.setAttribute('d', 'M15 6l-6 6 6 6');
+      p.setAttribute('stroke', 'currentColor');
+      p.setAttribute('stroke-width', '2');
+      p.setAttribute('stroke-linecap', 'round');
+      p.setAttribute('stroke-linejoin', 'round');
+    }
+    svg.appendChild(p);
+    return svg;
+  }
+
+  var AVATAR_PALETTE = ['#d97757', '#c46b5c', '#c98a3b', '#6d8c6e', '#5d82a8', '#8b72a6'];
+  function avatarHue(name) {
+    var s = String(name || '微');
+    var h = 0;
+    for (var i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) | 0;
+    return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
+  }
+  function makeAvatar(username, displayName, sizeCls) {
+    var box = el('span', 'avatar ' + sizeCls);
+    var label = String(displayName || '').trim() || '微';
+    box.style.background = avatarHue(label);
+    var initial = Array.from(label)[0] || '微';
+    box.textContent = initial;
+    if (username && state.ticket && eid) {
+      var img = document.createElement('img');
+      img.alt = '';
+      img.decoding = 'async';
+      img.src = base + '/red-packet/' + encodeURIComponent(eid) + '/avatar/' +
+        encodeURIComponent(username) + '?ticket=' + encodeURIComponent(state.ticket);
+      img.addEventListener('load', function () {
+        box.textContent = '';
+        box.style.background = 'var(--avatar-bg)';
+        box.appendChild(img);
+      });
+    }
+    return box;
+  }
+
+  function makeCallout(tone, title, text, fullWidth) {
+    var box = el('div', 'callout ' + tone + (fullWidth ? ' full' : ''));
+    box.setAttribute('role', 'alert');
+    var ic = el('span', 'callout-icon');
+    ic.appendChild(svgIcon('warn', 17));
+    var body = el('div', 'callout-body');
+    if (title) body.appendChild(el('div', 'callout-title', title));
+    if (text) body.appendChild(el('div', 'callout-text', text));
+    box.appendChild(ic);
+    box.appendChild(body);
+    return box;
+  }
+
+  // ---- App state & RPC ----
+  var state = {
+    phase: 'loading', // loading | error | ready
+    errorMsg: '',
+    canRetry: true,
+    ticket: '',
+    fallbackGreeting: '',
+    view: null,
+    viewingDetail: false,
+    cameFromCover: false,
+    opening: false,
+    loadingDetail: false,
+    loadingMore: false,
+    refreshing: false,
+    openResult: null,
+    actionError: ''
+  };
+  var generation = 0;
+
+  async function rpc(action, extra) {
+    if (!eid) {
+      var bad = new Error('红包链接无效或已过期');
+      bad.status = 404;
+      throw bad;
+    }
+    var req = {action: action};
+    if (initData) req.initData = initData;
+    if (state.ticket) req.ticket = state.ticket;
+    if (sig) req.sig = sig;
+    if (extra) {
+      Object.keys(extra).forEach(function (k) { req[k] = extra[k]; });
+    }
+    var res = await fetch(base + '/red-packet/' + encodeURIComponent(eid) + '/data', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(req),
+      cache: 'no-store'
+    });
+    var data = null;
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) {
+      var err = new Error((data && data.error) || ('请求失败（HTTP ' + res.status + '）'));
+      err.status = res.status;
+      err.code = (data && data.code) || '';
+      throw err;
+    }
+    if (data && data.ticket) state.ticket = data.ticket;
+    return data || {};
+  }
+
+  async function loadInspect(asRefresh) {
+    var gen = ++generation;
+    if (!asRefresh) {
+      state.phase = 'loading';
+      state.errorMsg = '';
+    } else {
+      state.refreshing = true;
+    }
+    state.actionError = '';
+    render();
+    try {
+      var data = await rpc('inspect');
+      if (gen !== generation) return;
+      state.phase = 'ready';
+      state.refreshing = false;
+      state.view = data.view || {};
+      if (data.fallbackGreeting) state.fallbackGreeting = data.fallbackGreeting;
+      state.openResult = null;
+      state.cameFromCover = false;
+      state.viewingDetail = !!(state.view && state.view.detail);
+      render();
+    } catch (e) {
+      if (gen !== generation) return;
+      state.refreshing = false;
+      if (!asRefresh || !state.view) {
+        state.phase = 'error';
+        state.errorMsg = e.message || '加载失败';
+        state.canRetry = !(e.status === 403 || e.status === 404);
+      } else {
+        state.actionError = e.message || '刷新失败';
+      }
+      render();
+    }
+  }
+
+  async function doOpen() {
+    if (state.phase !== 'ready' || state.opening || !state.view || !state.view.canOpen) return;
+    var gen = ++generation;
+    state.opening = true;
+    state.actionError = '';
+    haptic('medium');
+    render();
+    try {
+      var data = await rpc('open');
+      if (gen !== generation) return;
+      var result = data.openResult || {outcome: 'unknown', sent: true};
+      state.opening = false;
+      state.openResult = result;
+      state.view = mergeOpenIntoView(state.view, result);
+      if (result.outcome === 'done' && state.view.detail) {
+        state.viewingDetail = true;
+        state.cameFromCover = false;
+      } else if (result.outcome === 'settled' && state.view.detail) {
+        state.viewingDetail = true;
+        state.cameFromCover = false;
+      } else {
+        state.viewingDetail = false;
+      }
+      render();
+    } catch (e) {
+      if (gen !== generation) return;
+      state.opening = false;
+      // Known pre-send API error (4xx or 502/503 pre-send from backend) keeps cover openable;
+      // network/timeout/non-API failure switches to unknown anti-reentry state.
+      if (e && e.status && (e.status < 500 || e.code === 'red_packet_status_unavailable' || e.code === 'service_stopping' || e.code === 'media_disconnected')) {
+        state.actionError = e.message || '拆红包失败';
+      } else {
+        var unk = {messageId: (state.view && state.view.messageId) || '', outcome: 'unknown', sent: true};
+        state.openResult = unk;
+        state.view = mergeOpenIntoView(state.view, unk);
+        state.viewingDetail = false;
+      }
+      render();
+    }
+  }
+
+  async function loadDetail() {
+    if (state.phase !== 'ready' || state.opening || state.loadingDetail) return;
+    var gen = ++generation;
+    state.loadingDetail = true;
+    state.actionError = '';
+    render();
+    try {
+      var data = await rpc('detail');
+      if (gen !== generation) return;
+      var cur = state.view || {};
+      var next = data.view || {};
+      var settled = isSettledStatus(next.redPacketStatus);
+      state.view = {
+        messageId: next.messageId || cur.messageId || '',
+        kind: (next.kind === 'direct' && cur.kind && cur.kind !== 'direct') ? cur.kind : (next.kind || cur.kind || 'other'),
+        redPacketStatus: (next.redPacketStatus === 'unknown' && cur.redPacketStatus) ? cur.redPacketStatus : (next.redPacketStatus || cur.redPacketStatus || 'unknown'),
+        canOpen: !!cur.canOpen && !settled,
+        canViewDetails: !!(next.canViewDetails || cur.canViewDetails || next.detail),
+        isSender: !!(next.isSender || cur.isSender),
+        senderName: next.senderName || cur.senderName || null,
+        senderUsername: next.senderUsername || cur.senderUsername || null,
+        wishing: next.wishing || cur.wishing || null,
+        statusMessage: next.statusMessage || cur.statusMessage || null,
+        extraMessage: next.extraMessage || cur.extraMessage || null,
+        detail: next.detail || cur.detail || null
+      };
+      state.loadingDetail = false;
+      if (state.view.detail) {
+        state.cameFromCover = !state.viewingDetail;
+        state.viewingDetail = true;
+      } else {
+        state.actionError = '当前暂无领取明细可查看';
+      }
+      render();
+    } catch (e) {
+      if (gen !== generation) return;
+      state.loadingDetail = false;
+      state.actionError = e.message || '加载领取详情失败';
+      render();
+    }
+  }
+
+  async function refreshDetail() {
+    if (state.phase !== 'ready' || state.opening || state.refreshing || state.loadingMore) return;
+    var gen = ++generation;
+    state.refreshing = true;
+    state.actionError = '';
+    render();
+    try {
+      var data = await rpc('detail');
+      if (gen !== generation) return;
+      var cur = state.view || {};
+      var next = data.view || {};
+      var settled = isSettledStatus(next.redPacketStatus);
+      state.view = {
+        messageId: next.messageId || cur.messageId || '',
+        kind: (next.kind === 'direct' && cur.kind && cur.kind !== 'direct') ? cur.kind : (next.kind || cur.kind || 'other'),
+        redPacketStatus: (next.redPacketStatus === 'unknown' && cur.redPacketStatus) ? cur.redPacketStatus : (next.redPacketStatus || cur.redPacketStatus || 'unknown'),
+        canOpen: !!cur.canOpen && !settled,
+        canViewDetails: !!(next.canViewDetails || cur.canViewDetails || next.detail),
+        isSender: !!(next.isSender || cur.isSender),
+        senderName: next.senderName || cur.senderName || null,
+        senderUsername: next.senderUsername || cur.senderUsername || null,
+        wishing: next.wishing || cur.wishing || null,
+        statusMessage: next.statusMessage || cur.statusMessage || null,
+        extraMessage: next.extraMessage || cur.extraMessage || null,
+        detail: next.detail || cur.detail || null
+      };
+      state.refreshing = false;
+      render();
+    } catch (e) {
+      if (gen !== generation) return;
+      state.refreshing = false;
+      state.actionError = e.message || '刷新领取详情失败';
+      render();
+    }
+  }
+
+  async function loadMore() {
+    if (state.phase !== 'ready' || state.opening || state.loadingDetail || state.loadingMore) return;
+    var det = state.view && state.view.detail;
+    if (!det || det.nextOffset == null || !det.beforeTimestamp) return;
+    var gen = ++generation;
+    state.loadingMore = true;
+    state.actionError = '';
+    render();
+    try {
+      var data = await rpc('more', {offset: det.nextOffset, beforeTimestamp: det.beforeTimestamp});
+      if (gen !== generation) return;
+      var next = data.view || {};
+      state.view = Object.assign({}, state.view, {
+        senderName: state.view.senderName || next.senderName || null,
+        senderUsername: state.view.senderUsername || next.senderUsername || null,
+        wishing: state.view.wishing || next.wishing || null,
+        detail: next.detail ? mergeDetailPage(state.view.detail, next.detail) : state.view.detail
+      });
+      state.loadingMore = false;
+      render();
+    } catch (e) {
+      if (gen !== generation) return;
+      state.loadingMore = false;
+      state.actionError = e.message || '加载更多记录失败';
+      render();
+    }
+  }
+
+  function backToCover() {
+    if (state.phase === 'ready' && state.viewingDetail && (state.cameFromCover || (state.view && state.view.canOpen))) {
+      state.viewingDetail = false;
+      state.cameFromCover = false;
+      render();
+      return true;
+    }
+    return false;
+  }
+
+  // ---- Telegram BackButton hook ----
+  (function bindBack(fn) {
+    var last = 0;
+    function fire() {
+      var now = Date.now();
+      if (now - last < 220) return;
+      last = now;
+      fn();
+    }
+    window.Telegram = window.Telegram || {};
+    window.Telegram.WebView = window.Telegram.WebView || {};
+    var prevWv = window.Telegram.WebView.receiveEvent;
+    window.Telegram.WebView.receiveEvent = function (t, d) {
+      if (t === 'back_button_pressed') fire();
+      if (typeof prevWv === 'function') prevWv(t, d);
+    };
+    window.TelegramGameProxy = window.TelegramGameProxy || {};
+    var prevProxy = window.TelegramGameProxy.receiveEvent;
+    window.TelegramGameProxy.receiveEvent = function (t, d) {
+      if (t === 'back_button_pressed') fire();
+      if (typeof prevProxy === 'function') prevProxy(t, d);
+    };
+    window.addEventListener('message', function (ev) {
+      try {
+        var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        if (d && d.eventType === 'back_button_pressed') fire();
+      } catch (e) {}
+    });
+    if (window.Telegram.WebApp && window.Telegram.WebApp.onEvent) {
+      try { window.Telegram.WebApp.onEvent('backButtonClicked', fire); } catch (e) {}
+    }
+  })(backToCover);
+
+  // ---- Renderers ----
+  var appEl = document.getElementById('app');
+
+  function renderLoading() {
+    syncTgChrome('cover', false, false);
+    var wrap = el('div', 'state-wrap');
+    var sk = el('div', 'skeleton-card');
+    sk.appendChild(el('div', 'skeleton-line'));
+    sk.appendChild(el('div', 'skeleton-line sm'));
+    sk.appendChild(el('div', 'skeleton-dot'));
+    wrap.appendChild(sk);
+    wrap.appendChild(el('div', 'loading-caption', '正在加载红包…'));
+    appEl.appendChild(wrap);
+  }
+
+  function renderError() {
+    syncTgChrome('cover', false, false);
+    var wrap = el('div', 'state-wrap');
+    var card = el('div', 'error-card');
+    var ic = el('div', 'error-icon');
+    ic.appendChild(svgIcon('warn', 22));
+    card.appendChild(ic);
+    card.appendChild(el('div', 'error-title', '无法打开红包'));
+    card.appendChild(el('div', 'error-desc', state.errorMsg || '请稍后重试'));
+    if (state.canRetry) {
+      var btn = el('button', 'retry-btn', '重新加载');
+      btn.type = 'button';
+      btn.addEventListener('click', function () { loadInspect(false); });
+      card.appendChild(btn);
+    }
+    wrap.appendChild(card);
+    appEl.appendChild(wrap);
+  }
+
+  function renderCover() {
+    syncTgChrome('cover', false, false);
+    var v = state.view || {};
+    var stage = el('section', 'cover-stage');
+    var env = el('div', 'envelope');
+
+    var flap = el('div', 'envelope-flap');
+    var senderRow = el('div', 'cover-sender');
+    var sName = String(v.senderName || '微信好友').trim() || '微信好友';
+    senderRow.appendChild(makeAvatar(v.senderUsername, sName, 'av-cover'));
+    senderRow.appendChild(el('span', 'cover-sender-name', sName + '的红包'));
+    var kl = kindLabel(v.kind);
+    if (kl) senderRow.appendChild(el('span', 'kind-pill', kl));
+    flap.appendChild(senderRow);
+
+    var wishing = String(v.wishing || state.fallbackGreeting || '恭喜发财，大吉大利').trim();
+    flap.appendChild(el('h1', 'cover-wishing', wishing));
+
+    if (v.statusMessage) {
+      flap.appendChild(el('p', 'cover-sub', v.statusMessage));
+    } else if (!v.canOpen && v.redPacketStatus === 'expired') {
+      flap.appendChild(el('p', 'cover-sub', '该红包已超过 24 小时过期'));
+    } else if (!v.canOpen && v.redPacketStatus === 'all_opened') {
+      flap.appendChild(el('p', 'cover-sub', '手慢了，红包派完了'));
+    }
+    if (v.extraMessage && v.extraMessage !== v.statusMessage) {
+      flap.appendChild(el('p', 'cover-sub', v.extraMessage));
+    }
+    env.appendChild(flap);
+
+    var isUnknown = !!(state.openResult && state.openResult.outcome === 'unknown');
+    var sealWrap = el('div', 'seal-wrap');
+    if (v.canOpen && !isUnknown) {
+      var seal = el('button', 'seal-btn' + (state.opening ? ' spinning' : ''), '開');
+      seal.type = 'button';
+      seal.disabled = state.opening;
+      seal.setAttribute('aria-label', state.opening ? '正在拆开红包' : '拆开红包');
+      seal.addEventListener('click', doOpen);
+      sealWrap.appendChild(seal);
+    }
+    env.appendChild(sealWrap);
+
+    var foot = el('div', 'envelope-foot');
+    if (isUnknown) {
+      var refBtn = el('button', 'cover-refresh-btn', state.refreshing ? '正在刷新状态…' : '刷新状态');
+      refBtn.type = 'button';
+      refBtn.disabled = state.refreshing;
+      refBtn.addEventListener('click', function () { loadInspect(true); });
+      foot.appendChild(refBtn);
+    }
+    if (v.canViewDetails) {
+      var detBtn = el('button', 'cover-link-btn');
+      detBtn.type = 'button';
+      detBtn.disabled = state.loadingDetail || state.opening;
+      detBtn.appendChild(document.createTextNode(state.loadingDetail ? '正在加载详情…' : '查看领取详情'));
+      if (!state.loadingDetail) detBtn.appendChild(svgIcon('chevron', 15));
+      detBtn.addEventListener('click', loadDetail);
+      foot.appendChild(detBtn);
+    }
+    env.appendChild(foot);
+    stage.appendChild(env);
+
+    // Notice callouts below the envelope for crisp contrast in both light & dark themes
+    if (isUnknown) {
+      stage.appendChild(makeCallout(
+        'warn',
+        '未收到微信回执，请先在手机微信确认',
+        '拆红包请求已发出，系统不会自动重复提交。请在手机端核对后再点上方「刷新状态」。',
+        false
+      ));
+    } else if (state.openResult && state.openResult.outcome === 'refused') {
+      var rn = refusalNotice(state.openResult);
+      stage.appendChild(makeCallout(rn.tone, rn.title, rn.text, false));
+    } else if (state.actionError) {
+      stage.appendChild(makeCallout('danger', '操作未完成', state.actionError, false));
+    }
+
+    appEl.appendChild(stage);
+  }
+
+  function renderDetail() {
+    var v = state.view || {};
+    var det = v.detail || {};
+    var canGoBack = !!(state.cameFromCover || v.canOpen);
+    syncTgChrome('detail', canGoBack, false);
+
+    var arc = el('div', 'rp-arc-top');
+    if (canGoBack && !inTg) {
+      var bar = el('div', 'top-back-bar');
+      var bk = el('button', 'top-pill-btn');
+      bk.type = 'button';
+      bk.appendChild(svgIcon('back', 15));
+      bk.appendChild(document.createTextNode('返回封面'));
+      bk.addEventListener('click', backToCover);
+      bar.appendChild(bk);
+      arc.appendChild(bar);
+    }
+    appEl.appendChild(arc);
+
+    var hero = el('section', 'detail-hero');
+    var sName = String(v.senderName || '微信好友').trim() || '微信好友';
+    var senderRow = el('div', 'detail-sender');
+    senderRow.appendChild(makeAvatar(v.senderUsername, sName, 'av-detail'));
+    senderRow.appendChild(el('span', 'detail-sender-name', sName + '的红包'));
+    var kl = kindLabel(v.kind);
+    if (kl) senderRow.appendChild(el('span', 'kind-pill on-light', kl));
+    hero.appendChild(senderRow);
+
+    var wishing = String(v.wishing || state.fallbackGreeting || '').trim();
+    if (wishing) hero.appendChild(el('div', 'detail-wishing', wishing));
+
+    var ownCents = Number(det.amountCents || 0);
+    if (ownCents > 0) {
+      var amtBlock = el('div', 'amount-block');
+      var amtVal = el('div', 'amount-value');
+      amtVal.appendChild(el('span', 'amount-num', formatYuanParts(ownCents)));
+      amtVal.appendChild(el('span', 'amount-unit', '元'));
+      amtBlock.appendChild(amtVal);
+      if (det.changeWording) {
+        amtBlock.appendChild(el('div', 'amount-note', det.changeWording));
+      }
+      if (state.openResult && state.openResult.systemMessage && state.openResult.systemMessage !== det.changeWording) {
+        amtBlock.appendChild(el('div', 'amount-sys', state.openResult.systemMessage));
+      }
+      hero.appendChild(amtBlock);
+    } else if (v.statusMessage) {
+      hero.appendChild(el('div', 'detail-status-hint', v.statusMessage));
+    }
+
+    var isUnknown = !!(state.openResult && state.openResult.outcome === 'unknown');
+    if (v.canOpen && ownCents <= 0 && !isUnknown) {
+      var banner = el('div', 'open-banner');
+      banner.appendChild(el('span', 'open-banner-text', '红包尚未领取，可以返回封面拆开'));
+      var ob = el('button', 'open-banner-btn', '去拆红包');
+      ob.type = 'button';
+      ob.addEventListener('click', backToCover);
+      banner.appendChild(ob);
+      hero.appendChild(banner);
+    }
+
+    if (state.actionError) {
+      var cw = el('div', 'detail-callout-wrap');
+      cw.appendChild(makeCallout('danger', '加载提示', state.actionError, true));
+      hero.appendChild(cw);
+    }
+    appEl.appendChild(hero);
+
+    // Stats bar
+    var statsBar = el('div', 'stats-bar');
+    statsBar.appendChild(el('div', 'stats-text', progressLabel(det) || '领取明细'));
+    var refreshBtn = el('button', 'stats-refresh', state.refreshing ? '刷新中…' : '刷新');
+    refreshBtn.type = 'button';
+    refreshBtn.disabled = state.refreshing || state.loadingMore;
+    refreshBtn.addEventListener('click', refreshDetail);
+    statsBar.appendChild(refreshBtn);
+    appEl.appendChild(statsBar);
+
+    // Claim records list
+    var list = el('section', 'records-list');
+    var records = Array.isArray(det.records) ? det.records : [];
+    if (records.length === 0) {
+      list.appendChild(el('div', 'empty-records', '暂无领取记录'));
+    } else {
+      records.forEach(function (rec) {
+        if (!rec) return;
+        var row = el('div', 'record-row');
+        var rName = String(rec.recipientName || '微信用户').trim() || '微信用户';
+        row.appendChild(makeAvatar(rec.recipientUsername, rName, 'av-row'));
+
+        var main = el('div', 'record-main');
+        main.appendChild(el('div', 'record-name', rName));
+        var tStr = formatClaimTime(rec.receivedAtText);
+        if (tStr) main.appendChild(el('div', 'record-time', tStr));
+        if (rec.answer) main.appendChild(el('div', 'record-answer', rec.answer));
+        row.appendChild(main);
+
+        var right = el('div', 'record-right');
+        right.appendChild(el('div', 'record-amount', formatYuanParts(rec.amountCents) + '元'));
+        if (rec.gameTips) {
+          var badge = el('div', 'luck-badge');
+          badge.appendChild(svgIcon('crown', 13));
+          badge.appendChild(document.createTextNode(String(rec.gameTips)));
+          right.appendChild(badge);
+        }
+        row.appendChild(right);
+        list.appendChild(row);
+      });
+    }
+    appEl.appendChild(list);
+
+    if (det.nextOffset != null && det.beforeTimestamp) {
+      var mw = el('div', 'more-wrap');
+      var mb = el('button', 'more-btn', state.loadingMore ? '正在加载更多…' : '加载更多');
+      mb.type = 'button';
+      mb.disabled = state.loadingMore || state.refreshing;
+      mb.addEventListener('click', loadMore);
+      mw.appendChild(mb);
+      appEl.appendChild(mw);
+    }
+  }
+
+  function render() {
+    appEl.textContent = '';
+    if (state.phase === 'loading') {
+      renderLoading();
+    } else if (state.phase === 'error') {
+      renderError();
+    } else if (state.viewingDetail && state.view && state.view.detail) {
+      renderDetail();
+    } else {
+      renderCover();
+    }
+  }
+
+  // Expose pure helpers on window for optional test harnesses without polluting global flow
+  loadInspect(false);
+})();
+</script>
 </body>
 </html>

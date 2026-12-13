@@ -956,6 +956,22 @@ class RedPacketWebAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已领取", done_edit[2])
         self.assertEqual([b.text for b in self._flat_buttons(done_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
+    def test_red_packet_html_is_self_contained_and_xss_safe(self):
+        import re
+
+        from bridge.web import load_text
+
+        html = load_text("red_packet.html")
+        self.assertIn('nonce="__NONCE__"', html)
+        self.assertIn("__CFG__", html)
+        # Zero innerHTML / insertAdjacentHTML usage in script to prevent XSS from WeChat strings.
+        self.assertNotIn("innerHTML", html)
+        self.assertNotIn("outerHTML", html)
+        self.assertNotIn("insertAdjacentHTML", html)
+        # No external URLs except the standard SVG XML namespace.
+        urls = re.findall(r"https?://[^\s'\"<>]+", html)
+        self.assertTrue(all(u == "http://www.w3.org/2000/svg" for u in urls), urls)
+
 
 if __name__ == "__main__":
     unittest.main()
