@@ -12,6 +12,7 @@ SENT_MAX_ROWS = 5_000
 MSGMAP_MAX_ROWS = 100_000
 ARTICLES_MAX_ROWS = 20_000
 HISTORIES_MAX_ROWS = 20_000
+RED_PACKETS_MAX_ROWS = 5_000
 MOMENT_NOTICES_MAX_ROWS = 2_000
 PRUNE_EVERY_WRITES = 200
 
@@ -83,6 +84,15 @@ CREATE TABLE IF NOT EXISTS chat_histories (
     created_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chat_histories_server ON chat_histories (wx_thread, wx_server);
+-- Ordinary WeChat red packets (`49/2001`, `sceneid=1002`) opened via inline callbacks or Mini App (`?startapp=p_<id>`).
+CREATE TABLE IF NOT EXISTS red_packets (
+    id         TEXT PRIMARY KEY,
+    wx_msg     TEXT NOT NULL UNIQUE,
+    wx_thread  TEXT NOT NULL,
+    wx_server  TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS red_packets_server ON red_packets (wx_thread, wx_server);
 CREATE INDEX IF NOT EXISTS msgmap_wx_msg ON msgmap (wx_msg);
 CREATE INDEX IF NOT EXISTS msgmap_wx_server ON msgmap (wx_thread, wx_server);
 CREATE INDEX IF NOT EXISTS msgmap_chat_thread ON msgmap (tg_chat, wx_thread, tg_msg);
@@ -122,6 +132,7 @@ class Store:
     def __init__(self, path: Path, *, max_sent: int = SENT_MAX_ROWS,
                  max_msgmap: int = MSGMAP_MAX_ROWS, max_articles: int = ARTICLES_MAX_ROWS,
                  max_histories: int = HISTORIES_MAX_ROWS,
+                 max_red_packets: int = RED_PACKETS_MAX_ROWS,
                  max_moment_notices: int = MOMENT_NOTICES_MAX_ROWS,
                  prune_interval: int = PRUNE_EVERY_WRITES):
         self.db = sqlite3.connect(path, isolation_level=None)
@@ -139,6 +150,7 @@ class Store:
         self._max_msgmap = max(0, int(max_msgmap))
         self._max_articles = max(0, int(max_articles))
         self._max_histories = max(0, int(max_histories))
+        self._max_red_packets = max(0, int(max_red_packets))
         self._max_moment_notices = max(0, int(max_moment_notices))
         self._prune_interval = max(0, int(prune_interval))
         self._write_count = 0
@@ -188,6 +200,7 @@ class Store:
 
     def prune(self, *, max_sent: int | None = None, max_msgmap: int | None = None,
               max_articles: int | None = None, max_histories: int | None = None,
+              max_red_packets: int | None = None,
               max_moment_notices: int | None = None) -> dict[str, int]:
         """Trim unbounded history tables down to their latest `rowid` high-water marks."""
         limits = (
@@ -196,6 +209,7 @@ class Store:
             ("tg_fwd_index", self._max_msgmap if max_msgmap is None else max(0, int(max_msgmap))),
             ("articles", self._max_articles if max_articles is None else max(0, int(max_articles))),
             ("chat_histories", self._max_histories if max_histories is None else max(0, int(max_histories))),
+            ("red_packets", self._max_red_packets if max_red_packets is None else max(0, int(max_red_packets))),
             (
                 "moment_notices",
                 self._max_moment_notices if max_moment_notices is None else max(0, int(max_moment_notices)),
@@ -768,6 +782,74 @@ class Store:
             "wx_server": row[3],
             "sources": sources,
             "created_at": row[5],
+        }
+
+    # --- ordinary red packets (`49/2001`, `sceneid=1002`) -----------------
+    def _mint_red_packet_id(self, wx_msg: str, wx_thread: str, wx_server: str = "") -> str:
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        while True:
+            rpid = "".join(secrets.choice(alphabet) for _ in range(16))
+            try:
+                self.db.execute(
+                    "INSERT INTO red_packets(id, wx_msg, wx_thread, wx_server, created_at) "
+                    "VALUES(?,?,?,?,?)",
+                    (rpid, wx_msg, wx_thread, wx_server, int(time.time())),
+                )
+                self._maybe_prune()
+                return rpid
+            except sqlite3.IntegrityError:
+                row = self.db.execute("SELECT id FROM red_packets WHERE wx_msg=?", (wx_msg,)).fetchone()
+                if row:
+                    return row[0]
+
+    def find_red_packet_id(self, wx_msg: str, wx_thread: str, wx_server: str | int | None = None) -> str | None:
+        """Look up an existing red-packet short ID without creating a new row."""
+        row = self.db.execute("SELECT id FROM red_packets WHERE wx_msg=?", (wx_msg,)).fetchone()
+        if row:
+            return row[0]
+        norm_srv = self._norm_id(wx_server) or ""
+        if norm_srv:
+            srv_row = self.db.execute(
+                "SELECT id FROM red_packets WHERE wx_thread=? AND wx_server=? LIMIT 1",
+                (wx_thread, norm_srv),
+            ).fetchone()
+            if srv_row:
+                return srv_row[0]
+        return None
+
+    def red_packet_id(self, wx_msg: str, wx_thread: str, wx_server: str | int | None = None) -> str:
+        """Stable 16-char alphanumeric ID for an ordinary WeChat red-packet message."""
+        norm_srv = self._norm_id(wx_server) or ""
+        row = self.db.execute("SELECT id, wx_server FROM red_packets WHERE wx_msg=?", (wx_msg,)).fetchone()
+        if row:
+            if norm_srv and not row[1]:
+                self.db.execute("UPDATE red_packets SET wx_server=? WHERE id=?", (norm_srv, row[0]))
+            return row[0]
+        if norm_srv:
+            srv_row = self.db.execute(
+                "SELECT id, wx_msg FROM red_packets WHERE wx_thread=? AND wx_server=? LIMIT 1",
+                (wx_thread, norm_srv),
+            ).fetchone()
+            if srv_row:
+                if wx_msg and srv_row[1] != wx_msg:
+                    with contextlib.suppress(sqlite3.IntegrityError):
+                        self.db.execute("UPDATE red_packets SET wx_msg=? WHERE id=?", (wx_msg, srv_row[0]))
+                return srv_row[0]
+        return self._mint_red_packet_id(wx_msg, wx_thread, norm_srv)
+
+    def get_red_packet(self, rpid: str) -> dict | None:
+        row = self.db.execute(
+            "SELECT id, wx_msg, wx_thread, wx_server, created_at FROM red_packets WHERE id=?",
+            (rpid,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "wx_msg": row[1],
+            "wx_thread": row[2],
+            "wx_server": row[3],
+            "created_at": row[4],
         }
 
     # --- Moments real-time interaction notifications (agent-wechat >= 4.4.0) ---

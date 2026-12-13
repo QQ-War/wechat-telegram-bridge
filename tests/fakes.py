@@ -142,6 +142,14 @@ class FakeDaemon:
         self.daemon_version: str = "3.6.0"
         self.thread_list_queries: list[dict[str, str]] = []
         self.reject_folded_query: bool = False
+        # red packets (agent-wechat >= 4.7.0)
+        self.red_packet_views: dict[str, dict] = {}
+        self.red_packet_details: dict[tuple[str, int, str], dict] = {}
+        self.red_packet_open_results: dict[str, dict] = {}
+        self.red_packet_inspect_errors: dict[str, tuple[int, str] | Exception] = {}
+        self.red_packet_open_errors: dict[str, tuple[int, str] | Exception] = {}
+        self.red_packet_inspects: list[tuple[str, dict[str, str]]] = []
+        self.red_packet_opens: list[str] = []
 
     def add_thread(self, tid, name, kind="direct"):
         self.threads[tid] = {"id": tid, "accountId": ACC, "peerId": tid, "kind": kind, "displayName": name,
@@ -196,6 +204,50 @@ class FakeDaemon:
                 return httpx.Response(entry[0], json={"error": {"code": entry[1]}})
             raw, ctype = entry
             return httpx.Response(200, content=raw, headers={"content-type": ctype})
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "red-packet" and m == "GET":
+            mid = rest[1]
+            params = dict(request.url.params)
+            self.red_packet_inspects.append((mid, params))
+            err = self.red_packet_inspect_errors.get(mid)
+            if isinstance(err, Exception):
+                raise err
+            if isinstance(err, tuple):
+                st, code = err
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            offset_raw = params.get("offset")
+            before_ts = params.get("beforeTimestamp") or ""
+            limit_raw = params.get("limit")
+            if offset_raw is not None:
+                if not offset_raw.isdigit() or not before_ts:
+                    return httpx.Response(400, json={"error": {"code": "invalid_request", "retryable": False}})
+            if limit_raw is not None:
+                if not limit_raw.isdigit() or not (1 <= int(limit_raw) <= 50):
+                    return httpx.Response(400, json={"error": {"code": "invalid_request", "retryable": False}})
+            if params.get("detail") == "true" or offset_raw is not None:
+                off = int(offset_raw) if offset_raw is not None else 0
+                det = self.red_packet_details.get((mid, off, before_ts))
+                if det is None and off == 0 and not before_ts:
+                    det = self.red_packet_views.get(mid)
+                if det is not None:
+                    return httpx.Response(200, json=det)
+                return httpx.Response(404, json={"error": {"code": "not_found", "retryable": False}})
+            view = self.red_packet_views.get(mid)
+            if view is not None:
+                return httpx.Response(200, json=view)
+            return httpx.Response(404, json={"error": {"code": "not_found", "retryable": False}})
+        if rest[0] == "messages" and len(rest) == 4 and rest[2] == "red-packet" and rest[3] == "open" and m == "POST":
+            mid = rest[1]
+            self.red_packet_opens.append(mid)
+            err = self.red_packet_open_errors.get(mid)
+            if isinstance(err, Exception):
+                raise err
+            if isinstance(err, tuple):
+                st, code = err
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            res = self.red_packet_open_results.get(mid)
+            if res is not None:
+                return httpx.Response(200, json=res)
+            return httpx.Response(404, json={"error": {"code": "not_found", "retryable": False}})
         if rest[0] == "messages" and len(rest) == 3 and rest[2] == "recall" and m == "POST":
             if self.recall_error:
                 st, code = self.recall_error

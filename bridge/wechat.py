@@ -189,6 +189,22 @@ def is_transfer_message(msg: dict | None) -> bool:
     return isinstance(summary, dict) and summary.get("kind") == "transfer"
 
 
+def is_red_packet_message(msg: dict | None) -> bool:
+    """True when `msg` carries a structured WeChat Red Packet summary (type 49, subtype 2001)."""
+    if not isinstance(msg, dict):
+        return False
+    summary = msg.get("summary")
+    return isinstance(summary, dict) and summary.get("kind") == "red_packet"
+
+
+def is_ordinary_red_packet(msg: dict | None) -> bool:
+    """True when `msg` is an ordinary (non-WeCom) WeChat Red Packet (`scene == 'ordinary'`, `sceneid=1002`)."""
+    if not is_red_packet_message(msg):
+        return False
+    summary = msg.get("summary")
+    return isinstance(summary, dict) and summary.get("scene") == "ordinary"
+
+
 def is_call_record_message(msg: dict | None) -> bool:
     """True for WeChat 1-on-1 voice/video call records (type 50 or summary.kind == 'call', v4.4.0 #1160)."""
     if not isinstance(msg, dict):
@@ -1064,6 +1080,43 @@ class WeChatClient:
         """Send back (refuse) a received pending transfer (admin scope). Checks status before and after."""
         res = await self._req(
             "POST", self._a(f"messages/{_id(message_id)}/transfer/refuse"), timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    # --- red packets (agent-wechat >= 4.7.0) -------------------------------
+    async def red_packet(
+        self,
+        message_id: str,
+        *,
+        detail: bool = False,
+        offset: int | None = None,
+        before_timestamp: str | None = None,
+        limit: int | None = None,
+    ) -> dict:
+        """Inspect an ordinary red packet's cover state, receipt details, or paginated claims (`read` scope)."""
+        params: dict[str, Any] = {}
+        if detail:
+            params["detail"] = "true"
+        if offset is not None:
+            params["offset"] = str(int(offset))
+        if before_timestamp:
+            params["beforeTimestamp"] = str(before_timestamp)
+        if limit is not None:
+            params["limit"] = str(int(limit))
+        res = await self._req(
+            "GET",
+            self._a(f"messages/{_id(message_id)}/red-packet"),
+            params=params or None,
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def open_red_packet(self, message_id: str) -> dict:
+        """Open an eligible ordinary red packet (`admin` scope). Moves real money; POST is never retried."""
+        res = await self._req(
+            "POST",
+            self._a(f"messages/{_id(message_id)}/red-packet/open"),
+            timeout=_SEND_TIMEOUT,
         )
         return res if isinstance(res, dict) else {}
 
