@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
-
 from types import SimpleNamespace
+from urllib.parse import urlencode
 
+import aiohttp
 import httpx
 
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
@@ -24,7 +29,7 @@ from bridge.wechat import (
     is_ordinary_red_packet,
     is_red_packet_message,
 )
-from tests.fakes import ACC, FakeBot, FakeDaemon, FakeUser, _CallbackEvent
+from tests.fakes import ACC, AVATAR, FakeBot, FakeDaemon, FakeUser, _CallbackEvent
 
 BOB = "wxid_bob"
 ALICE = "wxid_alice"
@@ -661,6 +666,295 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([b.text for b in self._flat_buttons(btn_only_calls[0][2])], ["🧧 拆红包", "📋 查看详情"])
         finally:
             self.b.bot.edit_message = orig_edit
+
+
+def _make_init_data(bot_token: str, user_id: int) -> str:
+    pairs = {
+        "auth_date": str(int(time.time())),
+        "user": json.dumps({"id": user_id, "first_name": "Owner"}, separators=(",", ":")),
+    }
+    check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
+    pairs["hash"] = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
+    return urlencode(pairs)
+
+
+class RedPacketWebAppTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.bot_token = "123456:TEST_RP_TOKEN"
+        cfg = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
+            BridgeConfig(
+                create_interval_seconds=0,
+                sync_avatar=False,
+                web_app_url="https://example.com/wxcall",
+                web_app_listen="127.0.0.1:0",
+                web_app_name="app",
+            ),
+            Path(self.tmp.name) / "config.toml",
+        )
+        self.daemon = FakeDaemon()
+        self.daemon.avatar_refreshed.extend([BOB, ALICE])
+        self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        self.b.wx._read_retry_delays = ()
+        self.b.wx._poll_initial_delay = 0.0
+        self.b._bot_pair_wait = 0.0
+        self.b.bot_input = object()
+        self.b.bot_me = SimpleNamespace(id=777, username="mybot")
+        self.b.owner_id = 999
+        self.b.wx_ready = True
+        self.b.tg_ready.set()
+        self.b._self_wxid = "wxid_me"
+        await self.b.wx.resolve_account()
+        assert self.b.web_app is not None
+        await self.b.web_app.start()
+        self.base = f"http://127.0.0.1:{self.b.web_app.bound_port}/wxcall"
+        self.http = aiohttp.ClientSession()
+
+        self.daemon.add_thread(ROOM, "读书群", kind="group")
+        self.daemon.add_contact(BOB, "小王", relation="friend")
+        self.daemon.add_contact(ALICE, "老李", relation="friend")
+        self.daemon.group_members[ROOM] = [
+            {"id": "wxid_me", "displayName": "我"},
+            {"id": BOB, "displayName": "小王"},
+            {"id": ALICE, "displayName": "老李"},
+        ]
+        self.daemon.add_message("init_room", ROOM, "大家好", sender=BOB)
+        await self.b.handle_event({"cursor": "1", "kind": "message.committed",
+                                   "data": {"messageId": "init_room", "threadId": ROOM, "origin": "live"}})
+        self.room_chat = self.b.store.chat_for_thread(ROOM)
+
+    async def asyncTearDown(self):
+        await self.http.close()
+        await self.b.close()
+        self.b.store.db.close()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _flat_buttons(buttons) -> list:
+        return [btn for row in (buttons or []) for btn in row]
+
+    async def test_shell_links_auth_inspect_more_and_avatar_whitelist(self):
+        from bridge.webapp.auth import make_red_packet_sig
+
+        mid = "rp_web_1"
+        self.daemon.add_message(
+            mid, ROOM, body="", type_=49, appMessageType=2001, direction="incoming", sender=BOB, server="8101",
+            summary={"kind": "red_packet", "scene": "ordinary", "status": "unopened", "greeting": "新春快乐"},
+        )
+        await self.b.handle_event({"cursor": "2", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": ROOM, "origin": "live"}})
+        rpid = self.b.store.find_red_packet_id(mid, ROOM, "8101")
+        self.assertIsNotNone(rpid)
+        assert rpid is not None
+
+        # Link formats (Mini App startapp vs signed URL)
+        app_link = self.b.web_app.red_packet_link(rpid)
+        self.assertEqual(app_link, f"https://t.me/mybot/app?startapp=p_{rpid}")
+        self.b.web_app.app_name = ""
+        signed_link = self.b.web_app.red_packet_link(rpid)
+        sig = make_red_packet_sig(rpid, self.bot_token)
+        self.assertEqual(signed_link, f"https://example.com/wxcall/red-packet/{rpid}?sig={sig}")
+        self.b.web_app.app_name = "app"
+
+        # Shell via ?tgWebAppStartParam=p_<rpid> and direct /red-packet/<rpid>
+        async with self.http.get(f"{self.base}/?tgWebAppStartParam=p_{rpid}") as r:
+            self.assertEqual(r.status, 200)
+            csp = r.headers.get("Content-Security-Policy", "")
+            self.assertIn("default-src 'none'", csp)
+            self.assertIn("connect-src 'self'", csp)
+            html = await r.text()
+            self.assertIn(rpid, html)
+
+        # Auth checks: no auth 403, wrong owner 403, bad eid 404
+        async with self.http.post(f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect"}) as r:
+            self.assertEqual(r.status, 403)
+        wrong_init = _make_init_data(self.bot_token, 555)
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect", "initData": wrong_init},
+        ) as r:
+            self.assertEqual(r.status, 403)
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(
+            f"{self.base}/red-packet/unknown123456789/data", json={"action": "inspect", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 404)
+
+        # Inspect falls back to local senderId when senderUsername omitted & whitelists avatars
+        self.daemon.red_packet_views[mid] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "wishing": None,
+            "detail": None,
+        }
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            body = await r.json()
+            self.assertEqual(body["view"]["senderUsername"], BOB)
+            self.assertEqual(body["fallbackGreeting"], "新春快乐")
+            ticket = body["ticket"]
+            self.assertTrue(ticket)
+
+        # Invalid pagination on `more` returns 400
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "more", "offset": 11, "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 400)
+
+        # `detail` returns page 1 and whitelists ALICE
+        self.daemon.red_packet_details[(mid, 0, "")] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "senderUsername": BOB,
+            "wishing": "新春快乐",
+            "detail": {
+                "amountCents": 0,
+                "receivedCount": 1,
+                "receivedAmountCents": 500,
+                "totalCount": 3,
+                "totalAmountCents": 0,
+                "records": [{"recipientName": "老李", "recipientUsername": ALICE, "amountCents": 500}],
+                "nextOffset": 1,
+                "beforeTimestamp": "cur1",
+            },
+        }
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "detail", "sig": sig},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            det_body = await r.json()
+            self.assertEqual(det_body["view"]["detail"]["records"][0]["recipientName"], "老李")
+
+        # Avatar proxy enforces ticket and allowlist
+        async with self.http.get(f"{self.base}/red-packet/{rpid}/avatar/{BOB}?ticket=bad") as r:
+            self.assertEqual(r.status, 403)
+        async with self.http.get(f"{self.base}/red-packet/{rpid}/avatar/wxid_stranger?ticket={ticket}") as r:
+            self.assertEqual(r.status, 403)
+        async with self.http.get(f"{self.base}/red-packet/{rpid}/avatar/{BOB}?ticket={ticket}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), AVATAR)
+        async with self.http.get(f"{self.base}/red-packet/{rpid}/avatar/{ALICE}?ticket={ticket}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), AVATAR)
+
+    async def test_webapp_open_cross_surface_sync_busy_unknown_and_restore(self):
+        mid = "rp_web_sync"
+        self.daemon.add_message(
+            mid, ROOM, body="", type_=49, appMessageType=2001, direction="incoming", sender=BOB, server="8201",
+            summary={"kind": "red_packet", "scene": "ordinary", "status": "unopened", "greeting": "抢抢抢"},
+        )
+        await self.b.handle_event({"cursor": "10", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": ROOM, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        rpid = self.b.store.find_red_packet_id(mid, ROOM, "8201")
+        assert rpid is not None
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 1) Shared busy lock returns 409
+        self.b._red_packet_busy.add(mid)
+        try:
+            async with self.http.post(
+                f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+            ) as r:
+                self.assertEqual(r.status, 409)
+        finally:
+            self.b._red_packet_busy.discard(mid)
+
+        # 2) Pre-send 502 red_packet_status_unavailable -> 502 error, NOT uncertain
+        self.daemon.red_packet_open_errors[mid] = (502, "red_packet_status_unavailable")
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 502)
+            self.assertNotIn(mid, self.b._red_packet_uncertain)
+
+        # 3) Post-send timeout -> 200 with outcome=unknown AND cross-surface switches Telegram buttons to [刷新状态, 查看详情]
+        self.daemon.red_packet_open_errors[mid] = httpx.ReadTimeout("drop")
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            body = await r.json()
+            self.assertEqual(body["openResult"]["outcome"], "unknown")
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertEqual([b.text for b in self._flat_buttons(last_edit[3]["buttons"])], ["🔄 刷新状态", "📋 查看详情"])
+
+        # 4) Subsequent inspect confirming canOpen=True clears uncertain AND restores [拆红包, 查看详情] on Telegram
+        self.daemon.red_packet_open_errors.pop(mid)
+        self.daemon.red_packet_views[mid] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "senderUsername": BOB,
+            "wishing": "抢抢抢",
+            "detail": None,
+        }
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+        await asyncio.sleep(0.05)
+        self.assertNotIn(mid, self.b._red_packet_uncertain)
+        restored_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertEqual([b.text for b in self._flat_buttons(restored_edit[3]["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+
+        # 5) Mini App `open` succeeding (`done`) updates Telegram message to 已领取 + [查看红包详情]
+        self.daemon.red_packet_open_results[mid] = {
+            "messageId": mid,
+            "outcome": "done",
+            "sent": True,
+            "kind": "lucky_draw",
+            "redPacketStatus": "opened",
+            "senderName": "小王",
+            "senderUsername": BOB,
+            "wishing": "抢抢抢",
+            "systemMessage": "你领取了小王的红包",
+            "detail": {
+                "amountCents": 666,
+                "receivedCount": 1,
+                "receivedAmountCents": 666,
+                "totalCount": 3,
+                "totalAmountCents": 1000,
+                "changeWording": "已存入零钱",
+                "records": [{"recipientName": "我", "recipientUsername": "wxid_me", "amountCents": 666}],
+                "nextOffset": None,
+                "beforeTimestamp": None,
+            },
+        }
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            done_body = await r.json()
+            self.assertEqual(done_body["openResult"]["outcome"], "done")
+            self.assertEqual(done_body["openResult"]["detail"]["amountCents"], 666)
+        done_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[2] is not None)
+        self.assertIn("已领取", done_edit[2])
+        self.assertEqual([b.text for b in self._flat_buttons(done_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
 
 if __name__ == "__main__":

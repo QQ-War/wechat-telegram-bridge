@@ -30,6 +30,7 @@ from .auth import (
     HISTORY_PREFIX,
     MOMENTS_PREFIX,
     READER_PREFIX,
+    RED_PACKET_PREFIX,
 )
 from .calls import CallSession, CallsWebMixin
 from .contacts import ContactsWebMixin
@@ -40,6 +41,7 @@ from .history import HistoryWebMixin
 from .media import WebAvatarMixin
 from .moments import MomentsWebMixin
 from .reader import ReaderWebMixin
+from .red_packets import RedPacketsWebMixin
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..core import Bridge
@@ -56,6 +58,7 @@ class WebApp(
     GroupsWebMixin,
     DirectoryWebMixin,
     ReaderWebMixin,
+    RedPacketsWebMixin,
     WebAvatarMixin,
 ):
     """Unified aiohttp server backing Telegram Mini App & web endpoints."""
@@ -121,6 +124,7 @@ class WebApp(
         self._group_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._group_allowed_avatars: OrderedDict[str, set[str]] = OrderedDict()
         self._directory_allowed_avatars: OrderedDict[str, set[str]] = OrderedDict()
+        self._red_packet_allowed_avatars: OrderedDict[str, tuple[set[str], str]] = OrderedDict()
         # In-memory TTL caches & singleflight tasks for instant Mini App loading
         self._bg_prewarm_enabled: bool = False
         self._bg_cache_task: asyncio.Task | None = None
@@ -168,6 +172,9 @@ class WebApp(
         app.router.add_get(p + "/directory/{eid}", self._directory_page)
         app.router.add_post(p + "/directory/{eid}/data", self._directory_data)
         app.router.add_get(p + "/directory/{eid}/avatar/{uid}", self._directory_avatar)
+        app.router.add_get(p + "/red-packet/{eid}", self._red_packet_page)
+        app.router.add_post(p + "/red-packet/{eid}/data", self._red_packet_data)
+        app.router.add_get(p + "/red-packet/{eid}/avatar/{uid}", self._red_packet_avatar)
         app.router.add_get(p + "/ws", self._ws)
         app.router.add_get(p + "/healthz", self._health)
         return app
@@ -303,6 +310,8 @@ class WebApp(
             return self._group_shell(start[len(GROUP_PREFIX):])
         if start.startswith(DIRECTORY_PREFIX):  # Address book / directory links share the Mini App's single URL
             return self._directory_shell(start[len(DIRECTORY_PREFIX):])
+        if start.startswith(RED_PACKET_PREFIX):  # Ordinary red packet viewer/opener shares the Mini App's single URL
+            return self._red_packet_shell(start[len(RED_PACKET_PREFIX):])
         return self._call_page_response()
 
     def _spawn(self, coro) -> None:
