@@ -721,5 +721,26 @@ CREATE INDEX IF NOT EXISTS red_packets_server ON red_packets (wx_thread, wx_serv
     </li>
     <li id="KRctiQfi"><b>视觉与浏览器实测</b>：运行全套 <code>pytest</code> 后，启动本地测试服务并在桌面宽屏与手机窄屏（390px）下渲染 <code>red_packet.html</code> 的浅色/深色主题及封面/详情/风控/未知回执状态，实图核对无裁切、无重叠、对比度达标、数字对齐。</li>
   </ul>
+  <h2 id="bBcpzB7N">9. 实现结论</h2>
+  <p id="QgCkbIzV"><ref verify="red-packets" to="EZrt5inKzYJr42MYd3ErB" /></p>
+  <p id="OEki5bVa">实现完全按本设计完成（提交 <code>7b9409e</code>、<code>90b9217</code>、<code>4ba49d6</code>、<code>37eb213</code>、<code>b3fd744</code>、<code>eec4d4f</code>），无偏离核心约定的改动；实现者补定细节及评审修复的坑点如下：</p>
+  <ul id="4IWFWQUB">
+    <li id="eKeJqXdT">
+      <b>实现者补定细节</b>：
+      <ul>
+        <li id="G4qoSswo">纯 Bot 详情分页（<code>rp_more</code>）将下一页游标 <code>(mid, offset, before_ts)</code> 存入 <code>_make_ui_token</code>，按页原地编辑卡片并附「返回首页 / 刷新」按钮。</li>
+        <li id="Pl9ikpnc">Mini App 封面态 Telegram 顶栏设背景色（与居中封套衔接）、详情态设朱红色（与顶部弧形红盖无缝衔接）；详情页内点击「刷新」走 <code>action=&quot;detail&quot;</code> 就地刷新榜单，避免把未领/未领到的群红包踢回封面。</li>
+      </ul>
+    </li>
+    <li id="xCa1fHX8">
+      <b>实现与评审阶段踩到的坑及修复</b>：
+      <ul>
+        <li id="tYKN8YTQ"><b><code>_red_packet_uncertain</code> 防重入与锁范围</b>：初版未在 <code>rpo:</code> 与 Mini App <code>action=&quot;open&quot;</code> 入口强拦截已处于 <code>_red_packet_uncertain</code> 的红包，且释放 <code>_red_packet_busy</code> 早于更新 <code>_red_packet_uncertain</code>；已在 <code>eec4d4f</code> 修复为入口直接阻断并将锁覆盖到状态更新完成。</li>
+        <li id="PPyt8lFE"><b>发后超时 / 503 下同步函数崩溃与误删按钮</b>：初版 <code>_sync_bridged_red_packet_msg</code> 仅捕获 <code>WeChatError</code> 未捕获 <code>httpx.HTTPError</code>，且 <code>msg is None</code> 时既未从 <code>store.red_packets</code> 反查 Mini App 对应的桥接消息，又会在预发 503 时回退成仅查看详情按钮；已在 <code>eec4d4f</code> 修复并加回归测试。</li>
+        <li id="9m90MzL2"><b><code>inspect</code> 未确认 <code>canOpen == true</code> 时过早清除 <code>uncertain</code></b>：初版在 <code>rpv:</code> / <code>rpr:</code> / <code>rp_refresh(detail=True)</code> / Mini App <code>inspect</code> 中无条件清空 <code>_red_packet_uncertain</code>；已抽离 <code>reconcile_red_packet_uncertain</code>，仅在终态或封面 <code>inspect</code> 明确返回 <code>canOpen is True</code> 时清除。</li>
+        <li id="4MQP0iTO"><b>移动端封面 28px 多余滚动条</b>：初版同时对 <code>body</code> 设 <code>padding-bottom: 28px</code> 与对 <code>.app</code> 设 <code>min-height: 100vh</code> 导致单屏封面多出 28px 滚动条；已把 <code>padding-bottom</code> 移至 <code>.app</code>（配合 <code>100dvh</code>），浏览器复测 390×844 下零滚动条。</li>
+      </ul>
+    </li>
+  </ul>
 </doc>
 
