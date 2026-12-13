@@ -973,5 +973,392 @@ class RedPacketWebAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(u == "http://www.w3.org/2000/svg" for u in urls), urls)
 
 
+class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.bot_token = "123456:REVIEW_RP_TOKEN"
+        cfg = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
+            BridgeConfig(
+                create_interval_seconds=0,
+                sync_avatar=False,
+                web_app_url="https://example.com/wxcall",
+                web_app_listen="127.0.0.1:0",
+                web_app_name="app",
+            ),
+            Path(self.tmp.name) / "config.toml",
+        )
+        self.daemon = FakeDaemon()
+        self.daemon.avatar_refreshed.extend([BOB, ALICE, "wxid_page2"])
+        self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        self.b.wx._read_retry_delays = ()
+        self.b.wx._poll_initial_delay = 0.0
+        self.b._bot_pair_wait = 0.0
+        self.b.bot_input = object()
+        self.b.bot_me = SimpleNamespace(id=777, username="mybot")
+        self.b.owner_id = 999
+        self.b.wx_ready = True
+        self.b.tg_ready.set()
+        self.b._self_wxid = "wxid_me"
+        await self.b.wx.resolve_account()
+        assert self.b.web_app is not None
+        await self.b.web_app.start()
+        self.base = f"http://127.0.0.1:{self.b.web_app.bound_port}/wxcall"
+        self.http = aiohttp.ClientSession()
+
+        self.daemon.add_thread(ROOM, "读书群", kind="group")
+        self.daemon.add_contact(BOB, "小王", relation="friend")
+        self.daemon.add_contact(ALICE, "老李", relation="friend")
+        self.daemon.group_members[ROOM] = [
+            {"id": "wxid_me", "displayName": "我"},
+            {"id": BOB, "displayName": "小王"},
+            {"id": ALICE, "displayName": "老李"},
+        ]
+        self.daemon.add_message("init_room", ROOM, "大家好", sender=BOB)
+        await self.b.handle_event({"cursor": "1", "kind": "message.committed",
+                                   "data": {"messageId": "init_room", "threadId": ROOM, "origin": "live"}})
+        self.room_chat = self.b.store.chat_for_thread(ROOM)
+
+    async def asyncTearDown(self):
+        await self.http.close()
+        await self.b.close()
+        self.b.store.db.close()
+        self.tmp.cleanup()
+
+    @staticmethod
+    def _flat(buttons) -> list:
+        return [btn for row in (buttons or []) for btn in row]
+
+    @staticmethod
+    def _btn_data(btn) -> bytes:
+        if hasattr(btn, "type") and hasattr(btn.type, "data"):
+            return btn.type.data
+        if hasattr(btn, "button") and hasattr(btn.button, "data"):
+            return btn.button.data
+        return btn.data
+
+    async def _deliver_rp(self, mid: str, *, status: str = "unopened", server: str = "9501"):
+        self.daemon.add_message(
+            mid, ROOM, body="", type_=49, appMessageType=2001, direction="incoming", sender=BOB, server=server,
+            summary={"kind": "red_packet", "scene": "ordinary", "status": status, "greeting": "发红包"},
+        )
+        await self.b.handle_event({"cursor": server, "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": ROOM, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        rpid = self.b.store.find_red_packet_id(mid, ROOM, server)
+        assert rpid is not None
+        return bridged, rpid
+
+    async def test_uncertain_guard_blocks_duplicate_open_on_both_bot_and_webapp(self):
+        mid = "rp_c1_unc"
+        bridged, rpid = await self._deliver_rp(mid, server="9501")
+        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+        self.b._red_packet_uncertain.add(mid)
+
+        # Bot callback refuses to issue POST /open while uncertain.
+        ev = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev)
+        self.assertEqual(self.daemon.red_packet_opens, [])
+        self.assertTrue(ev.answers[-1][1])
+        self.assertIn("刷新状态", ev.answers[-1][0])
+
+        # Mini App `action=open` also refuses to issue POST /open while uncertain.
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            body = await r.json()
+            self.assertEqual(body["openResult"]["outcome"], "unknown")
+        self.assertEqual(self.daemon.red_packet_opens, [])
+
+    async def test_daemon_down_during_open_timeout_and_presend_503_never_crashes_or_strips_open(self):
+        mid = "rp_c2_down"
+        bridged, rpid = await self._deliver_rp(mid, server="9502")
+        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # Make wx.message(mid) ALSO fail with ReadTimeout (simulating hung daemon)
+        orig_handler = self.daemon.handler
+
+        def failing_msg_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith(f"/messages/{mid}"):
+                raise httpx.ReadTimeout("daemon hung on message get")
+            return orig_handler(request)
+
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(failing_msg_handler),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+
+        # 1) Pre-send 503 service_stopping when wx.message also fails -> MUST preserve [拆红包]
+        self.daemon.red_packet_open_errors[mid] = (503, "service_stopping")
+        ev_503 = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_503)
+        self.assertNotIn(mid, self.b._red_packet_uncertain)
+        last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertEqual([b.text for b in self._flat(last_edit[3]["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+
+        # 2) Mini App open hitting ReadTimeout while wx.message ALSO times out ->
+        #    MUST return 200 unknown (NOT 500) AND cross-surface update Telegram bridged buttons to [刷新状态, 查看详情]
+        self.daemon.red_packet_open_errors[mid] = httpx.ReadTimeout("open timeout")
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            body = await r.json()
+            self.assertEqual(body["openResult"]["outcome"], "unknown")
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        unc_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertEqual([b.text for b in self._flat(unc_edit[3]["buttons"])], ["🔄 刷新状态", "📋 查看详情"])
+
+        # 3) Bot open hitting ReadTimeout while wx.message ALSO times out -> does not crash, answers & warns
+        self.b._red_packet_uncertain.discard(mid)
+        ev_to = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_to)
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        self.assertTrue(ev_to.answers)
+        self.assertIn("未收到微信回执", self.b.bot.sent[-1].text)
+        unc_edit2 = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertEqual([b.text for b in self._flat(unc_edit2[3]["buttons"])], ["🔄 刷新状态", "📋 查看详情"])
+
+    async def test_uncertain_not_cleared_when_inspect_cannot_confirm_openable_or_detail_only(self):
+        mid = "rp_c3_keep"
+        bridged, rpid = await self._deliver_rp(mid, server="9503")
+        owner_init = _make_init_data(self.bot_token, 999)
+        self.b._red_packet_uncertain.add(mid)
+
+        # Cover inspect returning unknown + canOpen=False MUST NOT clear uncertain!
+        self.daemon.red_packet_views[mid] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unknown",
+            "canOpen": False,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "detail": None,
+        }
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+        await asyncio.sleep(0.02)
+        self.assertIn(mid, self.b._red_packet_uncertain)
+
+        # Bot `rpr:` returning unknown + canOpen=False ALSO must keep uncertain!
+        ev_rpr = _CallbackEvent(999, f"rpr:{rpid}".encode(), chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_rpr)
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertEqual([b.text for b in self._flat(last_edit[3]["buttons"])], ["🔄 刷新状态", "📋 查看详情"])
+
+        # Pure-Bot `rp_refresh` with detail=True MUST NOT clear uncertain!
+        self.daemon.red_packet_details[(mid, 0, "")] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unknown",
+            "canOpen": False,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "detail": {"amountCents": 0, "receivedCount": 1, "receivedAmountCents": 100, "totalCount": 3, "totalAmountCents": 0, "records": []},
+        }
+        tok = self.b._make_ui_token({"action": "rp_refresh", "mid": mid, "rpid": rpid, "detail": True, "can_open": True})
+        ev_ref = _CallbackEvent(999, tok, chat_id=self.room_chat, msg_id=9999)
+        await self.b.on_bot_callback(ev_ref)
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        # Detail card must NOT show [拆红包] while uncertain!
+        _, ref_kw = ev_ref.edits[-1]
+        self.assertNotIn("🧧 拆红包", [b.text for b in self._flat(ref_kw.get("buttons"))])
+
+    async def test_non_bridged_rpr_settled_and_pure_bot_settled_and_refresh_buttons(self):
+        # Switch to pure-Bot mode (no web_app) for pure-Bot card tests
+        saved_web_app = self.b.web_app
+        self.b.web_app = None
+        try:
+            mid = "rp_i1_i3_i5"
+            bridged, rpid = await self._deliver_rp(mid, server="9504")
+
+            # 1) Important #1: `rpr:` on a non-bridged card when settled replaces buttons with view-only (NOT [拆红包])
+            non_bridged_msg_id = bridged.id + 50
+            self.b._red_packet_uncertain.add(mid)
+            self.daemon.red_packet_views[mid] = {
+                "messageId": mid,
+                "kind": "lucky_draw",
+                "redPacketStatus": "all_opened",
+                "canOpen": False,
+                "canViewDetails": True,
+                "isSender": False,
+                "senderName": "小王",
+                "statusMessage": "手慢了，红包派完了",
+                "detail": None,
+            }
+            ev_nb = _CallbackEvent(999, f"rpr:{rpid}".encode(), chat_id=self.room_chat, msg_id=non_bridged_msg_id)
+            await self.b.on_bot_callback(ev_nb)
+            nb_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == non_bridged_msg_id)
+            self.assertEqual([b.text for b in self._flat(nb_edit[3]["buttons"])], ["🧧 查看红包详情"])
+
+            # 2) Important #3: pure-Bot `settled` with nextOffset attaches [查看领取详情], NOT [下一页];
+            #    and `done` with detail=None also attaches [查看领取详情]
+            mid_s = "rp_i3_settled"
+            bridged_s, rpid_s = await self._deliver_rp(mid_s, server="9505")
+            self.daemon.red_packet_open_results[mid_s] = {
+                "messageId": mid_s,
+                "outcome": "settled",
+                "sent": False,
+                "redPacketStatus": "all_opened",
+                "statusMessage": "手慢了，红包派完了",
+                "detail": {
+                    "amountCents": 0, "receivedCount": 11, "receivedAmountCents": 1000,
+                    "totalCount": 20, "totalAmountCents": 2000,
+                    "records": [{"recipientName": "老李", "amountCents": 100}],
+                    "nextOffset": 11, "beforeTimestamp": "ts11",
+                },
+            }
+            ev_s = _CallbackEvent(999, f"rpo:{rpid_s}".encode(), chat_id=self.room_chat, msg_id=bridged_s.id)
+            await self.b.on_bot_callback(ev_s)
+            s_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
+            self.assertEqual(s_btns, ["📋 查看领取详情"])
+
+            mid_d = "rp_i3_done_nodet"
+            bridged_d, rpid_d = await self._deliver_rp(mid_d, server="9506")
+            self.daemon.red_packet_open_results[mid_d] = {
+                "messageId": mid_d,
+                "outcome": "done",
+                "sent": True,
+                "redPacketStatus": "opened",
+                "systemMessage": "你领取了小王的红包",
+                "detail": None,
+            }
+            ev_d = _CallbackEvent(999, f"rpo:{rpid_d}".encode(), chat_id=self.room_chat, msg_id=bridged_d.id)
+            await self.b.on_bot_callback(ev_d)
+            d_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
+            self.assertEqual(d_btns, ["📋 查看领取详情"])
+
+            # 3) Important #5: `rp_refresh` on unopened group detail card preserves [拆红包]
+            mid_g = "rp_i5_grp"
+            _, rpid_g = await self._deliver_rp(mid_g, server="9507")
+            self.daemon.red_packet_details[(mid_g, 0, "")] = {
+                "messageId": mid_g,
+                "kind": "lucky_draw",
+                "redPacketStatus": "unopened",
+                "canOpen": False,  # qrydetailwxhb does not return canOpen=True
+                "canViewDetails": True,
+                "isSender": False,
+                "senderName": "小王",
+                "detail": {"amountCents": 0, "receivedCount": 1, "receivedAmountCents": 100, "totalCount": 3, "totalAmountCents": 0, "records": []},
+            }
+            tok_det = self.b._make_ui_token({"action": "rp_detail", "mid": mid_g, "rpid": rpid_g, "can_open": True})
+            ev_det = _CallbackEvent(999, tok_det, chat_id=self.room_chat, msg_id=8888)
+            await self.b.on_bot_callback(ev_det)
+            det_btns = self._flat(ev_det.edits[-1][1]["buttons"])
+            self.assertIn("🧧 拆红包", [b.text for b in det_btns])
+            ref_tok = next(self._btn_data(b) for b in det_btns if b.text == "🔄 刷新")
+            ev_ref = _CallbackEvent(999, ref_tok, chat_id=self.room_chat, msg_id=8888)
+            await self.b.on_bot_callback(ev_ref)
+            self.assertIn("🧧 拆红包", [b.text for b in self._flat(ev_ref.edits[-1][1]["buttons"])])
+        finally:
+            self.b.web_app = saved_web_app
+
+    async def test_webapp_wx_offline_code_409_target_sync_more_pagination_and_all_refusals(self):
+        mid = "rp_i2_i6"
+        bridged, rpid = await self._deliver_rp(mid, server="9508")
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # Important #2: wx_ready == False returns 503 with code="auth_required"
+        self.b.wx_ready = False
+        try:
+            async with self.http.post(
+                f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+            ) as r:
+                self.assertEqual(r.status, 503)
+                body = await r.json()
+                self.assertEqual(body.get("code"), "auth_required")
+        finally:
+            self.b.wx_ready = True
+
+        # Important #6: Mini App 409 red_packet_target_unavailable when already settled syncs bridged TG message
+        self.daemon.messages[mid]["summary"]["status"] = "expired"
+        self.daemon.red_packet_open_errors[mid] = (409, "red_packet_target_unavailable")
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "open", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 409)
+        upd = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[2] is not None)
+        self.assertIn("已过期", upd[2])
+        self.assertEqual([b.text for b in self._flat(upd[3]["buttons"])], ["🧧 查看红包详情"])
+
+        # Valid `action=more` pagination & page-2 avatar allowlist
+        mid_m = "rp_more_p2"
+        _, rpid_m = await self._deliver_rp(mid_m, server="9509")
+        self.daemon.red_packet_views[mid_m] = {
+            "messageId": mid_m, "kind": "lucky_draw", "redPacketStatus": "all_opened",
+            "canOpen": False, "canViewDetails": True, "isSender": False, "senderName": "小王",
+            "statusMessage": "手慢了，红包派完了", "detail": None,
+        }
+        self.daemon.red_packet_details[(mid_m, 11, "cur_p2")] = {
+            "messageId": mid_m, "kind": "lucky_draw", "redPacketStatus": "all_opened",
+            "canOpen": False, "canViewDetails": True, "isSender": False, "senderName": "小王",
+            "detail": {
+                "amountCents": 0, "receivedCount": 12, "receivedAmountCents": 2000,
+                "totalCount": 12, "totalAmountCents": 2000,
+                "records": [{"recipientName": "二页同学", "recipientUsername": "wxid_page2", "amountCents": 188}],
+                "nextOffset": None, "beforeTimestamp": None,
+            },
+        }
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid_m}/data", json={"action": "inspect", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            ins = await r.json()
+            self.assertIsNone(ins["view"]["detail"])
+            ticket = ins["ticket"]
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid_m}/data",
+            json={"action": "more", "offset": 11, "beforeTimestamp": "cur_p2", "initData": owner_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            mp = await r.json()
+            self.assertEqual(mp["view"]["detail"]["records"][0]["recipientName"], "二页同学")
+        async with self.http.get(f"{self.base}/red-packet/{rpid_m}/avatar/wxid_page2?ticket={ticket}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), AVATAR)
+
+        # All 4 refusal variants produce specific messages
+        from bridge.red_packets import describe_red_packet_refusal
+
+        t_rn, h_rn = describe_red_packet_refusal("real_name_required", "需实名")
+        self.assertIn("实名认证", t_rn)
+        self.assertIn("需实名", h_rn)
+        t_in, h_in = describe_red_packet_refusal("intercepted", "触发风控", 1001)
+        self.assertIn("风控", t_in)
+        self.assertIn("1001", h_in)
+        t_ph, h_ph = describe_red_packet_refusal("phone_required", "请去手机端")
+        self.assertIn("手机微信", t_ph)
+        self.assertIn("请去手机端", h_ph)
+        t_ot, h_ot = describe_red_packet_refusal("other", "余额异常", 4040)
+        self.assertIn("拒绝", t_ot)
+        self.assertIn("4040", h_ot)
+
+    def test_red_packet_html_presend_auth_required_and_cover_error_and_nodetail_open(self):
+        from bridge.web import load_text
+
+        html = load_text("red_packet.html")
+        # Important #2: frontend pre-send check recognizes auth_required
+        self.assertIn("auth_required", html)
+        # Important #4: doOpen clears stale openResult; cover renders actionError independently and opened without detail
+        self.assertIn("state.openResult = null", html)
+        self.assertIn("v.redPacketStatus === 'opened'", html)
+        self.assertNotIn("} else if (state.actionError)", html)
+
+
 if __name__ == "__main__":
     unittest.main()

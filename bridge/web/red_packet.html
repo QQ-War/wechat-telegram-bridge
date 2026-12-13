@@ -1149,6 +1149,7 @@
     if (state.phase !== 'ready' || state.opening || !state.view || !state.view.canOpen) return;
     var gen = ++generation;
     state.opening = true;
+    state.openResult = null;
     state.actionError = '';
     haptic('medium');
     render();
@@ -1174,7 +1175,7 @@
       state.opening = false;
       // Known pre-send API error (4xx or 502/503 pre-send from backend) keeps cover openable;
       // network/timeout/non-API failure switches to unknown anti-reentry state.
-      if (e && e.status && (e.status < 500 || e.code === 'red_packet_status_unavailable' || e.code === 'service_stopping' || e.code === 'media_disconnected')) {
+      if (e && e.status && (e.status < 500 || e.code === 'red_packet_status_unavailable' || e.code === 'service_stopping' || e.code === 'media_disconnected' || e.code === 'auth_required')) {
         state.actionError = e.message || '拆红包失败';
       } else {
         var unk = {messageId: (state.view && state.view.messageId) || '', outcome: 'unknown', sent: true};
@@ -1389,6 +1390,8 @@
 
     if (v.statusMessage) {
       flap.appendChild(el('p', 'cover-sub', v.statusMessage));
+    } else if (!v.canOpen && v.redPacketStatus === 'opened') {
+      flap.appendChild(el('p', 'cover-sub', (state.openResult && state.openResult.systemMessage) || '你已领取该红包'));
     } else if (!v.canOpen && v.redPacketStatus === 'expired') {
       flap.appendChild(el('p', 'cover-sub', '该红包已超过 24 小时过期'));
     } else if (!v.canOpen && v.redPacketStatus === 'all_opened') {
@@ -1442,7 +1445,8 @@
     } else if (state.openResult && state.openResult.outcome === 'refused') {
       var rn = refusalNotice(state.openResult);
       stage.appendChild(makeCallout(rn.tone, rn.title, rn.text, false));
-    } else if (state.actionError) {
+    }
+    if (state.actionError) {
       stage.appendChild(makeCallout('danger', '操作未完成', state.actionError, false));
     }
 

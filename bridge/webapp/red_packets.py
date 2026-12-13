@@ -14,6 +14,7 @@ from ..red_packets import (
     _POST_SEND_TRANSPORT_ERRORS,
     _resolved_red_packet_status,
     is_pre_send_open_error,
+    reconcile_red_packet_uncertain,
     red_packet_api_error,
 )
 from ..web import load_text
@@ -182,7 +183,7 @@ class RedPacketsWebMixin:
             )
         if not self.bridge.wx_ready:
             return web.json_response(
-                {"error": "微信尚未登录，请先在 Telegram 发送 /wxlogin 登录后重试"},
+                {"error": "微信尚未登录，请先在 Telegram 发送 /wxlogin 登录后重试", "code": "auth_required"},
                 status=503,
                 headers={"Cache-Control": "no-store"},
             )
@@ -220,10 +221,11 @@ class RedPacketsWebMixin:
             view, fallback_greeting, thread_id = await self._enrich_red_packet_meta(view, wx_msg, thread_id)
             self._remember_red_packet_avatars(eid, thread_id, view)
 
-            was_uncertain = wx_msg in self.bridge._red_packet_uncertain
-            self.bridge._red_packet_uncertain.discard(wx_msg)
+            cleared_uncertain, is_settled = reconcile_red_packet_uncertain(
+                self.bridge._red_packet_uncertain, wx_msg, view, from_cover_inspect=True,
+            )
             status = str(view.get("redPacketStatus") or "").strip()
-            if was_uncertain or status in SETTLED_RED_PACKET_STATUSES:
+            if cleared_uncertain or is_settled:
                 self._spawn(self.bridge._sync_bridged_red_packet_msg(wx_msg, None, red_packet_status=status))
             return web.json_response(
                 {
@@ -254,9 +256,11 @@ class RedPacketsWebMixin:
                 )
             view, fallback_greeting, thread_id = await self._enrich_red_packet_meta(view, wx_msg, thread_id)
             self._remember_red_packet_avatars(eid, thread_id, view)
+            _, is_settled = reconcile_red_packet_uncertain(
+                self.bridge._red_packet_uncertain, wx_msg, view, from_cover_inspect=False,
+            )
             status = str(view.get("redPacketStatus") or "").strip()
-            if status in SETTLED_RED_PACKET_STATUSES:
-                self.bridge._red_packet_uncertain.discard(wx_msg)
+            if is_settled:
                 self._spawn(self.bridge._sync_bridged_red_packet_msg(wx_msg, None, red_packet_status=status))
             return web.json_response(
                 {
@@ -318,39 +322,71 @@ class RedPacketsWebMixin:
                     status=409,
                     headers={"Cache-Control": "no-store"},
                 )
+            if wx_msg in self.bridge._red_packet_uncertain:
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "ticket": ticket,
+                        "openResult": {"messageId": wx_msg, "outcome": "unknown", "sent": True},
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+            open_res: dict | None = None
+            pre_send_err: WeChatError | None = None
+            outcome = "unknown"
             self.bridge._red_packet_busy.add(wx_msg)
-            open_res: dict
             try:
-                open_res = await self.bridge.wx.open_red_packet(wx_msg)
-            except Exception as e:
-                if is_pre_send_open_error(e):
-                    assert isinstance(e, WeChatError)
-                    return web.json_response(
-                        {"error": red_packet_api_error(e), "code": e.code},
-                        status=e.status if 400 <= e.status < 600 else 502,
-                        headers={"Cache-Control": "no-store"},
-                    )
-                if isinstance(e, (*_POST_SEND_TRANSPORT_ERRORS, WeChatError, httpx.HTTPError)):
-                    log.warning(
-                        "Mini App red packet open uncertain for %s (%s: %s); never retrying",
-                        wx_msg, type(e).__name__, e,
-                    )
-                else:
-                    log.exception("Mini App red packet open failed unexpectedly for %s", wx_msg)
-                open_res = {"messageId": wx_msg, "outcome": "unknown", "sent": True}
+                try:
+                    open_res = await self.bridge.wx.open_red_packet(wx_msg)
+                except Exception as e:
+                    if is_pre_send_open_error(e):
+                        assert isinstance(e, WeChatError)
+                        pre_send_err = e
+                    else:
+                        if isinstance(e, (*_POST_SEND_TRANSPORT_ERRORS, WeChatError, httpx.HTTPError)):
+                            log.warning(
+                                "Mini App red packet open uncertain for %s (%s: %s); never retrying",
+                                wx_msg, type(e).__name__, e,
+                            )
+                        else:
+                            log.exception("Mini App red packet open failed unexpectedly for %s", wx_msg)
+                        open_res = {"messageId": wx_msg, "outcome": "unknown", "sent": True}
+
+                if pre_send_err is None:
+                    outcome = str((open_res or {}).get("outcome") or "unknown").strip()
+                    if outcome in ("done", "settled"):
+                        self.bridge._red_packet_uncertain.discard(wx_msg)
+                    elif outcome == "unknown":
+                        self.bridge._red_packet_uncertain.add(wx_msg)
             finally:
                 self.bridge._red_packet_busy.discard(wx_msg)
 
+            if pre_send_err is not None:
+                e = pre_send_err
+                if e.code == "red_packet_target_unavailable":
+                    try:
+                        fresh = await self.bridge.wx.message(wx_msg)
+                    except (WeChatError, httpx.HTTPError):
+                        fresh = None
+                    fsum = fresh.get("summary") if isinstance(fresh, dict) and isinstance(fresh.get("summary"), dict) else {}
+                    fstatus = str(fsum.get("status") or "").strip()
+                    if fresh is not None and fstatus in SETTLED_RED_PACKET_STATUSES:
+                        self.bridge._red_packet_uncertain.discard(wx_msg)
+                        await self.bridge._sync_bridged_red_packet_msg(wx_msg, fresh, red_packet_status=fstatus)
+                return web.json_response(
+                    {"error": red_packet_api_error(e), "code": e.code},
+                    status=e.status if 400 <= e.status < 600 else 502,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            assert open_res is not None
             open_res, _, thread_id = await self._enrich_red_packet_meta(open_res, wx_msg, thread_id)
             self._remember_red_packet_avatars(eid, thread_id, open_res)
 
-            outcome = str(open_res.get("outcome") or "unknown").strip()
             if outcome in ("done", "settled"):
-                self.bridge._red_packet_uncertain.discard(wx_msg)
                 resolved_status = _resolved_red_packet_status(open_res)
                 await self.bridge._sync_bridged_red_packet_msg(wx_msg, None, red_packet_status=resolved_status)
             elif outcome == "unknown":
-                self.bridge._red_packet_uncertain.add(wx_msg)
                 await self.bridge._sync_bridged_red_packet_msg(wx_msg, None)
 
             return web.json_response(

@@ -216,6 +216,28 @@ def _resolved_red_packet_status(res: dict) -> str:
     return ""
 
 
+def reconcile_red_packet_uncertain(
+    uncertain: set[str],
+    mid: str,
+    view: dict,
+    *,
+    from_cover_inspect: bool,
+) -> tuple[bool, bool]:
+    """Update `_red_packet_uncertain` from a `RedPacketView` and return `(cleared_uncertain, is_settled)`.
+
+    Only clears `mid` from `uncertain` when WeChat confirms either a settled status
+    (`opened` / `all_opened` / `expired`) or (on a cover `receivewxhb` inspect) `canOpen is True`.
+    """
+    status = str(view.get("redPacketStatus") or "").strip()
+    is_settled = status in SETTLED_RED_PACKET_STATUSES
+    confirmed_openable = from_cover_inspect and (view.get("canOpen") is True)
+    if is_settled or confirmed_openable:
+        was = mid in uncertain
+        uncertain.discard(mid)
+        return was, is_settled
+    return False, False
+
+
 def format_red_packet_open_reply(
     res: dict,
     *,
@@ -275,9 +297,9 @@ def format_red_packet_open_reply(
     if detail_url:
         label = "📋 查看完整领取记录" if outcome == "done" else "🧧 查看红包详情"
         buttons.append([Button.url(label, detail_url)])
-    elif next_btn is not None:
+    elif outcome == "done" and next_btn is not None:
         buttons.append([next_btn])
-    elif outcome == "settled" and rpid and (detail or records):
+    elif rpid and (outcome == "settled" or (outcome == "done" and detail is None)):
         buttons.append([Button.inline("📋 查看领取详情", f"rpv:{rpid}".encode("utf-8"))])
     return "\n".join(lines), (buttons or None)
 
@@ -477,21 +499,38 @@ class RedPacketsMixin:
         if msg is None:
             try:
                 msg = await self.wx.message(mid)
-            except WeChatError:
+            except (WeChatError, httpx.HTTPError):
                 msg = None
         if msg is None:
+            rpid = self.store.find_red_packet_id(mid, "") or ""
+            fallback_targets: list[tuple[int, list[int]]] = []
             if chat_id is not None and msg_id is not None:
-                rpid = self.store.find_red_packet_id(mid, "") or ""
+                fallback_targets.append((chat_id, [msg_id]))
+            elif rpid and (rec := self.store.get_red_packet(rpid)):
+                rec_thread = str(rec.get("wx_thread") or "")
+                if rec_thread:
+                    dest = self._dest_for_thread(rec_thread)
+                    if hit := self.store.tg_msgs_for_wx(
+                        rec_thread, mid, rec.get("wx_server") or None, tg_chat=dest[0] if dest else None,
+                    ):
+                        fallback_targets.append(hit)
+            if fallback_targets:
                 url = self._red_packet_link_for_rpid(rpid) if rpid else None
-                if mid in self._red_packet_uncertain and rpid:
-                    det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode())
-                    fallback_btns = [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode()), det_btn]]
+
+                def _fb_det(label: str):
+                    return Button.url(label, url) if url else Button.inline(label, f"rpv:{rpid}".encode())
+
+                if red_packet_status in SETTLED_RED_PACKET_STATUSES and rpid:
+                    fallback_btns = [[_fb_det("🧧 查看红包详情")]]
+                elif mid in self._red_packet_uncertain and rpid:
+                    fallback_btns = [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode()), _fb_det("📋 查看详情")]]
                 elif rpid:
-                    det_btn = Button.url("🧧 查看红包详情", url) if url else Button.inline("🧧 查看红包详情", f"rpv:{rpid}".encode())
-                    fallback_btns = [[det_btn]]
+                    fallback_btns = [[Button.inline("🧧 拆红包", f"rpo:{rpid}".encode()), _fb_det("📋 查看详情")]]
                 else:
                     fallback_btns = None
-                await self._edit_red_packet_msg_buttons(chat_id, msg_id, fallback_btns)
+                for target_chat, target_ids in fallback_targets:
+                    if target_ids:
+                        await self._edit_red_packet_msg_buttons(target_chat, target_ids[-1], fallback_btns)
             return
 
         updated_msg = dict(msg)
@@ -517,7 +556,7 @@ class RedPacketsMixin:
 
         try:
             thread = await self.wx.thread(thread_id) if thread_id else {"id": "", "kind": "direct"}
-        except WeChatError:
+        except (WeChatError, httpx.HTTPError):
             thread = {"id": thread_id, "kind": "group" if is_group_id(thread_id) else "direct"}
         header = await self._msg_header(thread, updated_msg)
         await self._warm_summary_names(updated_msg)
@@ -597,51 +636,73 @@ class RedPacketsMixin:
             return
 
         is_bridged = self._is_bridged_msg(mid, thread_id, chat_id, msg_id)
-        self._red_packet_busy.add(mid)
-        await self._edit_red_packet_msg_buttons(chat_id, msg_id, [[Button.inline("⏳ 正在拆开…", b"rpnoop:busy")]])
+        if mid in self._red_packet_uncertain:
+            await self._sync_bridged_red_packet_msg(
+                mid, None, chat_id=chat_id if is_bridged else None, msg_id=msg_id if is_bridged else None,
+            )
+            if not is_bridged:
+                await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, False)
+            await event.answer("上次拆红包未收到回执，请先点击「刷新状态」核对后再试", alert=True)
+            return
+
         res: dict | None = None
+        outcome = "unknown"
+        pre_send_err: WeChatError | None = None
+        self._red_packet_busy.add(mid)
         try:
-            res = await self.wx.open_red_packet(mid)
-        except Exception as e:
-            if is_pre_send_open_error(e):
-                assert isinstance(e, WeChatError)
-                if e.code == "red_packet_target_unavailable":
-                    try:
-                        fresh = await self.wx.message(mid)
-                    except WeChatError:
-                        fresh = None
-                    fsum = fresh.get("summary") if isinstance(fresh, dict) and isinstance(fresh.get("summary"), dict) else {}
-                    fstatus = str(fsum.get("status") or "").strip()
-                    if fresh is not None and fstatus in SETTLED_RED_PACKET_STATUSES:
-                        self._red_packet_uncertain.discard(mid)
-                        await self._sync_bridged_red_packet_msg(
-                            mid, fresh, red_packet_status=fstatus, chat_id=chat_id if is_bridged else None,
-                            msg_id=msg_id if is_bridged else None,
-                        )
-                        if not is_bridged:
-                            await self._edit_red_packet_msg_buttons(chat_id, msg_id, None)
-                        label = _RED_PACKET_STATUS_LABELS.get(fstatus, "已处理")
-                        await event.answer(f"该红包{label}")
-                        return
-                await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, is_bridged)
-                await self.bot.send_message(
-                    chat_id, f"⚠️ 拆红包失败：{_esc(red_packet_api_error(e))}",
-                    parse_mode="html", reply_to=msg_id, link_preview=False,
-                )
-                await event.answer("拆红包失败")
-                return
-            if isinstance(e, (*_POST_SEND_TRANSPORT_ERRORS, WeChatError, httpx.HTTPError)):
-                log.warning("Red packet open uncertain for %s (%s: %s); never retrying", mid, type(e).__name__, e)
-                res = {"messageId": mid, "outcome": "unknown", "sent": True}
-            else:
-                log.exception("Red packet open failed unexpectedly for %s", mid)
-                res = {"messageId": mid, "outcome": "unknown", "sent": True}
+            await self._edit_red_packet_msg_buttons(chat_id, msg_id, [[Button.inline("⏳ 正在拆开…", b"rpnoop:busy")]])
+            try:
+                res = await self.wx.open_red_packet(mid)
+            except Exception as e:
+                if is_pre_send_open_error(e):
+                    assert isinstance(e, WeChatError)
+                    pre_send_err = e
+                elif isinstance(e, (*_POST_SEND_TRANSPORT_ERRORS, WeChatError, httpx.HTTPError)):
+                    log.warning("Red packet open uncertain for %s (%s: %s); never retrying", mid, type(e).__name__, e)
+                    res = {"messageId": mid, "outcome": "unknown", "sent": True}
+                else:
+                    log.exception("Red packet open failed unexpectedly for %s", mid)
+                    res = {"messageId": mid, "outcome": "unknown", "sent": True}
+
+            if pre_send_err is None:
+                outcome = str((res or {}).get("outcome") or "unknown").strip()
+                if outcome in ("done", "settled"):
+                    self._red_packet_uncertain.discard(mid)
+                elif outcome == "unknown":
+                    self._red_packet_uncertain.add(mid)
         finally:
             self._red_packet_busy.discard(mid)
 
-        outcome = str((res or {}).get("outcome") or "unknown").strip()
+        if pre_send_err is not None:
+            e = pre_send_err
+            if e.code == "red_packet_target_unavailable":
+                try:
+                    fresh = await self.wx.message(mid)
+                except (WeChatError, httpx.HTTPError):
+                    fresh = None
+                fsum = fresh.get("summary") if isinstance(fresh, dict) and isinstance(fresh.get("summary"), dict) else {}
+                fstatus = str(fsum.get("status") or "").strip()
+                if fresh is not None and fstatus in SETTLED_RED_PACKET_STATUSES:
+                    self._red_packet_uncertain.discard(mid)
+                    await self._sync_bridged_red_packet_msg(
+                        mid, fresh, red_packet_status=fstatus, chat_id=chat_id if is_bridged else None,
+                        msg_id=msg_id if is_bridged else None,
+                    )
+                    if not is_bridged:
+                        await self._edit_red_packet_msg_buttons(chat_id, msg_id, None)
+                    label = _RED_PACKET_STATUS_LABELS.get(fstatus, "已处理")
+                    await event.answer(f"该红包{label}")
+                    return
+            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, is_bridged)
+            await self.bot.send_message(
+                chat_id, f"⚠️ 拆红包失败：{_esc(red_packet_api_error(e))}",
+                parse_mode="html", reply_to=msg_id, link_preview=False,
+            )
+            await event.answer("拆红包失败")
+            return
+
+        assert res is not None
         if outcome in ("done", "settled"):
-            self._red_packet_uncertain.discard(mid)
             resolved_status = _resolved_red_packet_status(res)
             await self._sync_bridged_red_packet_msg(
                 mid, None, red_packet_status=resolved_status,
@@ -654,7 +715,13 @@ class RedPacketsMixin:
             url = self._red_packet_link_for_rpid(rpid)
             detail = res.get("detail") if isinstance(res.get("detail"), dict) else None
             next_btn = None
-            if not url and detail and detail.get("nextOffset") is not None and detail.get("beforeTimestamp"):
+            if (
+                outcome == "done"
+                and not url
+                and detail
+                and detail.get("nextOffset") is not None
+                and detail.get("beforeTimestamp")
+            ):
                 next_btn = Button.inline("下一页 ➡️", self._make_ui_token({
                     "action": "rp_more",
                     "mid": mid,
@@ -693,7 +760,6 @@ class RedPacketsMixin:
             return
 
         # `unknown` (lost reply or ambiguous post-send error): hide 拆红包 until refreshed!
-        self._red_packet_uncertain.add(mid)
         await self._sync_bridged_red_packet_msg(
             mid, None, chat_id=chat_id if is_bridged else None, msg_id=msg_id if is_bridged else None,
         )
@@ -742,10 +808,11 @@ class RedPacketsMixin:
             )
             return
 
-        was_uncertain = mid in self._red_packet_uncertain
-        self._red_packet_uncertain.discard(mid)
+        cleared_uncertain, is_settled = reconcile_red_packet_uncertain(
+            self._red_packet_uncertain, mid, view, from_cover_inspect=True,
+        )
         status = str(view.get("redPacketStatus") or "").strip()
-        if was_uncertain or status in SETTLED_RED_PACKET_STATUSES:
+        if cleared_uncertain or is_settled:
             await self._sync_bridged_red_packet_msg(mid, None, red_packet_status=status)
 
         text, buttons = self._render_bot_red_packet_view(view, mid=mid, rpid=rpid, offset=0)
@@ -782,7 +849,9 @@ class RedPacketsMixin:
             await event.answer(f"刷新失败：{type(e).__name__}", alert=True)
             return
 
-        self._red_packet_uncertain.discard(mid)
+        _, is_settled = reconcile_red_packet_uncertain(
+            self._red_packet_uncertain, mid, view, from_cover_inspect=True,
+        )
         status = str(view.get("redPacketStatus") or "").strip()
         await self._sync_bridged_red_packet_msg(
             mid, None, red_packet_status=status,
@@ -790,11 +859,23 @@ class RedPacketsMixin:
             msg_id=msg_id if is_bridged else None,
         )
         if not is_bridged:
-            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, False)
+            url = self._red_packet_link_for_rpid(rpid)
+            if mid in self._red_packet_uncertain:
+                det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode("utf-8"))
+                nb_btns = [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8")), det_btn]]
+            elif is_settled or not view.get("canOpen"):
+                det_btn = Button.url("🧧 查看红包详情", url) if url else Button.inline("🧧 查看红包详情", f"rpv:{rpid}".encode("utf-8"))
+                nb_btns = [[det_btn]]
+            else:
+                det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode("utf-8"))
+                nb_btns = [[Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8")), det_btn]]
+            await self._edit_red_packet_msg_buttons(chat_id, msg_id, nb_btns)
 
         detail = view.get("detail") if isinstance(view.get("detail"), dict) else None
         amt_cents = int(detail.get("amountCents") or 0) if detail else 0
-        if status == "opened":
+        if mid in self._red_packet_uncertain:
+            toast = "暂未能确认红包状态，请在手机微信核对后再刷新"
+        elif status == "opened":
             toast = f"已确认领取：{format_cents(amt_cents)}" if amt_cents > 0 else "已确认：你已领取该红包"
         elif status in ("all_opened", "expired"):
             toast = _SETTLED_HINTS.get(status, "红包已结束")
@@ -814,13 +895,15 @@ class RedPacketsMixin:
         can_open_override: bool | None = None,
     ) -> tuple[str, list | None]:
         detail = view.get("detail") if isinstance(view.get("detail"), dict) else None
+        raw_can_open = bool(view.get("canOpen")) if can_open_override is None else bool(can_open_override)
+        effective_can_open = raw_can_open and (mid not in self._red_packet_uncertain)
         detail_btn = None
         if detail is None and view.get("canViewDetails"):
             detail_btn = Button.inline("📜 查看领取记录", self._make_ui_token({
                 "action": "rp_detail",
                 "mid": mid,
                 "rpid": rpid,
-                "can_open": bool(view.get("canOpen")),
+                "can_open": effective_can_open,
             }))
         next_btn = None
         if detail and detail.get("nextOffset") is not None and detail.get("beforeTimestamp"):
@@ -830,7 +913,7 @@ class RedPacketsMixin:
                 "rpid": rpid,
                 "offset": int(detail["nextOffset"]),
                 "before_ts": str(detail["beforeTimestamp"]),
-                "can_open": bool(view.get("canOpen")) if can_open_override is None else can_open_override,
+                "can_open": effective_can_open,
             }))
         first_page_btn = None
         if offset > 0:
@@ -838,19 +921,20 @@ class RedPacketsMixin:
                 "action": "rp_detail",
                 "mid": mid,
                 "rpid": rpid,
-                "can_open": bool(view.get("canOpen")) if can_open_override is None else can_open_override,
+                "can_open": effective_can_open,
             }))
         refresh_btn = Button.inline("🔄 刷新", self._make_ui_token({
             "action": "rp_refresh",
             "mid": mid,
             "rpid": rpid,
             "detail": detail is not None,
+            "can_open": effective_can_open,
         }))
         return format_red_packet_view_card(
             view,
             rpid=rpid,
             offset=offset,
-            can_open_override=can_open_override,
+            can_open_override=effective_can_open,
             detail_btn=detail_btn,
             next_btn=next_btn,
             first_page_btn=first_page_btn,
@@ -872,11 +956,13 @@ class RedPacketsMixin:
             if action == "rp_detail":
                 await event.answer("正在加载领取记录…")
                 view = await self.wx.red_packet(mid, detail=True)
+                _, is_settled = reconcile_red_packet_uncertain(
+                    self._red_packet_uncertain, mid, view, from_cover_inspect=False,
+                )
                 status = str(view.get("redPacketStatus") or "").strip()
-                if status in SETTLED_RED_PACKET_STATUSES:
-                    self._red_packet_uncertain.discard(mid)
+                if is_settled:
                     await self._sync_bridged_red_packet_msg(mid, None, red_packet_status=status)
-                can_open = bool(payload.get("can_open")) and status not in SETTLED_RED_PACKET_STATUSES
+                can_open = bool(payload.get("can_open")) and not is_settled and (mid not in self._red_packet_uncertain)
                 text, buttons = self._render_bot_red_packet_view(
                     view, mid=mid, rpid=rpid, offset=0, can_open_override=can_open,
                 )
@@ -889,8 +975,10 @@ class RedPacketsMixin:
                     return
                 await event.answer("正在加载下一页…")
                 view = await self.wx.red_packet(mid, detail=True, offset=offset, before_timestamp=before_ts)
-                status = str(view.get("redPacketStatus") or "").strip()
-                can_open = bool(payload.get("can_open")) and status not in SETTLED_RED_PACKET_STATUSES
+                _, is_settled = reconcile_red_packet_uncertain(
+                    self._red_packet_uncertain, mid, view, from_cover_inspect=False,
+                )
+                can_open = bool(payload.get("can_open")) and not is_settled and (mid not in self._red_packet_uncertain)
                 text, buttons = self._render_bot_red_packet_view(
                     view, mid=mid, rpid=rpid, offset=offset, can_open_override=can_open,
                 )
@@ -899,12 +987,23 @@ class RedPacketsMixin:
                 await event.answer("正在刷新…")
                 want_detail = bool(payload.get("detail"))
                 view = await self.wx.red_packet(mid, detail=want_detail)
-                was_uncertain = mid in self._red_packet_uncertain
-                self._red_packet_uncertain.discard(mid)
+                cleared_uncertain, is_settled = reconcile_red_packet_uncertain(
+                    self._red_packet_uncertain, mid, view, from_cover_inspect=not want_detail,
+                )
                 status = str(view.get("redPacketStatus") or "").strip()
-                if was_uncertain or status in SETTLED_RED_PACKET_STATUSES:
+                if cleared_uncertain or is_settled:
                     await self._sync_bridged_red_packet_msg(mid, None, red_packet_status=status)
-                text, buttons = self._render_bot_red_packet_view(view, mid=mid, rpid=rpid, offset=0)
+                if want_detail:
+                    can_open_ov: bool | None = (
+                        bool(payload.get("can_open"))
+                        and not is_settled
+                        and (mid not in self._red_packet_uncertain)
+                    )
+                else:
+                    can_open_ov = bool(view.get("canOpen")) and (mid not in self._red_packet_uncertain)
+                text, buttons = self._render_bot_red_packet_view(
+                    view, mid=mid, rpid=rpid, offset=0, can_open_override=can_open_ov,
+                )
                 await self._edit_ui_msg(event, text, buttons)
             else:
                 await event.answer()
