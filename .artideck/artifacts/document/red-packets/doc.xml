@@ -1,0 +1,725 @@
+<doc>
+  <h1 id="1QeF7pyN">微信红包（agent-wechat v4.7.0）双端混合接入设计</h1>
+  <p id="Wwlkxjpj">为 <code>wechat-telegram-bridge</code> 接入 <code>agent-wechat &gt;= 4.7.0</code> 新增的普通微信红包查看与拆开能力，实现<b>群内 Bot 一键直拆秒抢 + Mini App 红金弹窗查看详情与分页（无 <code>WEB_APP_URL</code> 时自动降级为纯 Bot 文本详情卡片）</b>。</p>
+  <h2 id="hDhfGwyZ">1. 背景与目标</h2>
+  <p id="WM653H5J">当前项目已在 <code>bridge/formatting.py</code> 中实现了普通/专属/企业微信红包的消息摘要渲染（含祝福语、限定领取人与状态文案），也在 <code>bridge/core.py</code> 的 <code>on_wx_message_updated()</code> 中具备 <code>message.updated</code>（<code>payment_status_changed</code>）原地刷新文本的能力，但用户仍无法在 Telegram 内直接拆开红包或查看领取详情与手气榜单。</p>
+  <p id="QfKcJTtb"><code>agent-wechat v4.7.0</code>（PR #1241）在协议、守护进程 HTTP API 与本地数据库回写层面完整实现了普通微信红包（<code>49/2001</code>，<code>sceneid=1002</code>）的封面查询、拆红包与领取明细分页接口，且 <code>compose.yaml</code> 默认提供给桥接器的 <code>bridge-token</code> 已具备 <code>read</code> 与 <code>admin</code> 权限。本设计旨在用与现有 <code>bridge/transfers.py</code> 及 <code>bridge/webapp/</code> 完全一致的架构风格，将该能力原生融入桥接体验。</p>
+  <h3 id="YbMof1jk">目标（Goals）</h3>
+  <ul id="I3TmMtGG">
+    <li id="J7AWsCx5"><b>极速一键直拆</b>：收到可拆的普通红包时，在 Telegram 桥接消息下方直接提供 <code>[🧧 拆红包]</code> 持久化按钮，点一下即发起拆红包，无需二次确认。</li>
+    <li id="piha_huQ">
+      <b>双端混合体验</b>：
+      <ul>
+        <li id="ybrmAyad">配置了 <code>WEB_APP_URL</code> 时，<code>[📋 查看详情]</code>（以及已结算/不可拆红包上的 <code>[🧧 查看红包详情]</code>）打开红金微信风格 Telegram Mini App，支持查看封面、在弹窗内点「開」拆红包、浏览领取记录、发件人与领取人头像、手气最佳徽章及分页加载更多。</li>
+        <li id="DBThrSsX">未配置 <code>WEB_APP_URL</code> 时，自动降级为纯 Bot 回调 <code>[📋 查看详情]</code>，以结构化 HTML 文本卡片回复展示封面或领取详情，并支持 Bot 内翻页与刷新。</li>
+      </ul>
+    </li>
+    <li id="CAMkQC49"><b>状态双向同步</b>：无论通过 Bot 按钮拆开、Mini App 拆开，还是在手机微信拆开/过期，原桥接消息的文本状态（如 <code>待领取</code> → <code>已领取</code> / <code>已领完</code> / <code>已过期</code>）与下方按钮均原地同步更新。</li>
+    <li id="N1HQLNeU"><b>重启不失效</b>：所有挂在历史红包消息上的 Bot 回调按钮与 Mini App 链接，在桥接容器重启后仍能正常定位对应的微信消息。</li>
+    <li id="G3YOkXfL"><b>资金安全与风控克制</b>：绝不自动预取红包接口；绝不对 <code>POST /open</code> 自动重试；正确区分发前确定拒绝与发后不确定异常，严格呈现微信实名认证、风控拦截、需手机继续操作及回执丢失（<code>unknown</code>）状态。</li>
+  </ul>
+  <h3 id="f-nh6Wkl">非目标（Non-goals）</h3>
+  <ul id="TDHhEMPk">
+    <li id="YQVMIQ9C"><b>不新增全局红包列表命令</b>（如 <code>/redpackets</code>）：<code>agent-wechat v4.7.0</code> 未提供全局未领红包列表 API，入口仅绑定在具体红包消息上。</li>
+    <li id="ChL-GQDx"><b>不支持发红包</b>：上游协议与 API 未实现发红包，保持只读/领取范围。</li>
+    <li id="MgFM6fnJ"><b>不处理企业微信红包与群收款</b>：<code>scene != &quot;ordinary&quot;</code>（企业微信/OpenIM 红包 <code>sceneid 1003..1005</code>）以及 <code>kind == &quot;split_bill&quot;</code>（群收款 <code>sceneid=1001</code>）保持现有纯展示，不挂任何交互按钮。</li>
+  </ul>
+  <h3 id="ZSSkSyy3">反目标（Anti-goals）</h3>
+  <ul id="EWdotoJD">
+    <li id="r8FhzJkk"><b>禁止静默探测</b>：绝不在收到红包消息时后台自动调用 <code>GET /messages/{id}/red-packet</code>，避免产生非用户主动触发的微信支付 RPC 请求或触发风控。</li>
+    <li id="BL-KM6Pi"><b>禁止静默重试拆红包</b>：<code>POST /messages/{id}/red-packet/open</code> 涉及真实资金变动，任何传输中断、超时或发后不确定 5xx 均不得自动重试，必须转为 <code>unknown</code> 状态引导用户核对并手动刷新。</li>
+    <li id="Y1JzPNbE"><b>禁止绕过单账号鉴权</b>：所有 Bot 回调与 Mini App 接口均严格校验 <code>owner_id</code> / Telegram <code>initData</code> / HMAC <code>sig</code> / <code>ticket</code>，头像代理严格按当前红包响应内的白名单放行。</li>
+  </ul>
+  <h2 id="RJUXhXDB">2. 已确认的产品决策与关键约束</h2>
+  <table id="Ol6119GP">
+    <tr>
+      <th>
+        <p>决策项</p>
+      </th>
+      <th>
+        <p>结论</p>
+      </th>
+      <th>
+        <p>来源</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>交互形态</p>
+      </td>
+      <td>
+        <p><b>双端混合</b>：有 <code>WEB_APP_URL</code> 时，可拆红包挂 <code>[🧧 拆红包]</code>（Bot 回调秒抢）+ <code>[📋 查看详情]</code>（Mini App）；已结算/不可拆红包挂 <code>[🧧 查看红包详情]</code>（Mini App）。无 <code>WEB_APP_URL</code> 时全部降级为纯 Bot 按钮与文本卡片。</p>
+      </td>
+      <td>
+        <p>用户确认</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>拆红包确认机制</p>
+      </td>
+      <td>
+        <p><b>一键直拆</b>，不设二次确认弹窗（与转账的二次确认不同，优先满足群内抢红包速度）。</p>
+      </td>
+      <td>
+        <p>用户确认</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>Mini App 内部拆开</p>
+      </td>
+      <td>
+        <p>若用户在 Mini App 中打开了一个尚未拆开且 <code>canOpen == true</code> 的红包，封面展示金色圆形「開」按钮，点击可直接拆开并平滑切换至领取详情页，同时同步刷新原 Telegram 桥接消息。</p>
+      </td>
+      <td>
+        <p>设计默认（我的判断）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>拆开结果呈现</p>
+      </td>
+      <td>
+        <p>Bot 一键拆开成功后：原地刷新原红包消息状态与按钮，并在原消息下回复一条紧凑的领取结果卡片（金额、<code>changeWording</code>/<code>systemMessage</code>、群红包领取进度；有 Mini App 时附带 <code>[📋 查看完整领取记录]</code> 链接按钮，无 Mini App 时直接附首屏领取明细与分页按钮）。</p>
+      </td>
+      <td>
+        <p>设计默认（我的判断）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>单行紧凑按钮布局</p>
+      </td>
+      <td>
+        <p>可拆状态下 <code>[🧧 拆红包]</code> 与 <code>[📋 查看详情]</code> 排在同一行，减少聊天流高度占用。</p>
+      </td>
+      <td>
+        <p>设计默认（我的判断）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>跨端 <code>unknown</code> 防重入同步</p>
+      </td>
+      <td>
+        <p>无论从 Bot 还是 Mini App 触发 <code>open</code>，只要返回 <code>outcome == &quot;unknown&quot;</code> 或触发发后不确定异常（传输超时/断连或非白名单 5xx），均把桥接消息按钮切换为 <code>[🔄 刷新状态]</code> + <code>[📋 查看详情]</code>（隐藏 <code>拆红包</code>），并记入 <code>_red_packet_uncertain</code>；后续任一端 <code>inspect</code> 确认 <code>canOpen == true</code> 时自动恢复 <code>[🧧 拆红包]</code>，确认终态时切换为仅查看详情。</p>
+      </td>
+      <td>
+        <p>设计默认（对齐上游 <code>red-packet.ts</code>）</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>发前确定错误 vs 发后不确定错误</p>
+      </td>
+      <td>
+        <p><code>POST /open</code> 仅对确定在提交 <code>openwxhb</code> 前失败的错误（任意 4xx <code>WeChatError</code>，以及 <code>502 red_packet_status_unavailable</code>、<code>503 service_stopping</code>、<code>503 media_disconnected</code>）保留/恢复可拆按钮；其余 5xx 与一切传输超时/断连一律归入 <code>unknown</code> 态。</p>
+      </td>
+      <td>
+        <p>设计默认（对齐上游 <code>isPreSendOpenError</code>）</p>
+      </td>
+    </tr>
+  </table>
+  <h3 id="iUMm690k">硬性技术约束</h3>
+  <ul id="uaaYrnHn">
+    <li id="4yjsKYia"><b>Telegram 长度上限</b>：Inline 按钮 <code>callback_data</code> 上限 <b>64 字节</b>；Mini App <code>startapp</code> 参数上限 <b>64 字符</b>。而 <code>agent-wechat</code> 的 <code>messageId</code> 为 base64url 编码（<code>message_0.db:Msg_&lt;32位hash&gt;:&lt;local_id&gt;</code>），实际长度可达 <b>70–80 字符</b>，直接拼入必超限。因此必须在 <code>bridge/store.py</code> 中持久化 16 位短 ID（<code>red_packets</code> 表，模式同 <code>chat_histories</code>）。</li>
+    <li id="S8r2Oiql"><b>向后兼容旧版 daemon</b>：不依赖启动时版本探测来隐藏按钮；对低于 4.7.0 的 daemon 返回 <code>404</code> 时输出清晰中文提示（提示升级 <code>agent-wechat &gt;= 4.7.0</code>）。</li>
+    <li id="hcM13rvf"><b>零外链静态页面</b>：<code>bridge/web/red_packet.html</code> 必须完全自包含（无外部 CDN 脚本/字体/图片），严格遵循项目现有的 <code>Content-Security-Policy</code>（<code>script-src &apos;nonce-__NONCE__&apos; &apos;self&apos;</code>、<code>style-src &apos;unsafe-inline&apos;</code>、<code>connect-src &apos;self&apos;</code>、<code>img-src &apos;self&apos; data: blob:</code>）。</li>
+  </ul>
+  <h2 id="vUsGu37u">3. 上游 <code>agent-wechat v4.7.0</code> 精确接口契约</h2>
+  <p id="WMfubpha">以下字段均核自 <code>thisnick/agent-wechat@v4.7.0</code> 的 <code>wechat-core/src/red_packet_result.rs</code>、<code>wechat-core/src/red_packet_actions.rs</code>、<code>wechat-protocol/src/red_packets.rs</code> 与 <code>interfaces/http/openapi.json</code>，实现与 <code>tests/fakes.py</code> 须严格遵循。</p>
+  <h3 id="-c3FrSxi">3.1 端点与行为语义</h3>
+  <ul id="shDRPRyz">
+    <li id="z6Wvnyti">
+      <code>GET /v1/accounts/{a}/messages/{id}/red-packet</code>（需 <code>read</code> scope）：
+      <ul>
+        <li id="UkCQf8f7">Query 参数（均可选，camelCase）：<code>detail</code>（bool）、<code>offset</code>（u32，设置时<b>必须</b>同时传 <code>beforeTimestamp</code>，否则 daemon 返回 <code>400</code>）、<code>beforeTimestamp</code>（string）、<code>limit</code>（1–50，默认 11）。</li>
+        <li id="cW-B6ZQn">
+          <b><code>detail=false</code>（缺省）的 <code>skips_cover()</code> 自动回填规则</b>：daemon 先调用 <code>receivewxhb</code>，当且仅当满足 <code>skips_cover()</code> 时自动续调一次 <code>qrydetailwxhb</code> 并把结果填入 <code>view.detail</code>：
+          <ul>
+            <li id="RgFhNsr7"><code>direct</code>（<code>hbType=0</code>）：本人已领（<code>receive_status==2</code>）或本人发出（<code>is_sender</code>）。</li>
+            <li id="QBDqLaGc"><code>lucky_draw</code>（<code>hbType=1</code>）：本人已领（<code>receive_status==2</code>）。</li>
+            <li id="Yeb2VbZh"><code>exclusive</code>（<code>hbType=3</code>）：已领取/已结算（<code>receive_status &gt;= 2</code>）。</li>
+          </ul>
+          其余情况（包括未拆红包，以及<b>未领到的已领完/已过期群红包</b>）<code>detail</code> 为 <code>null</code>，封面返回 <code>canOpen: false</code>、<code>statusMessage</code>（如「手慢了，红包派完了」）与 <code>canViewDetails: true</code>，由用户点击「查看领取详情」后再发 <code>detail=true</code>（与微信官方交互完全一致）。
+        </li>
+        <li id="eXxuNXqK">任意成功的 <code>inspect</code> / <code>detail</code> 都会由 daemon 将最新状态写回 <code>redEnvelopeTable</code>，并在状态变更时发射 <code>message.updated</code>（<code>payment_status_changed</code>）。</li>
+      </ul>
+    </li>
+    <li id="dvfeScfl">
+      <code>POST /v1/accounts/{a}/messages/{id}/red-packet/open</code>（需 <code>admin</code> scope）：
+      <ul>
+        <li id="B1BjtHLi">无请求体；daemon 内部先查 <code>receivewxhb</code> 取得 <code>timingIdentifier</code>，仅当可拆时最多发送一次 <code>openwxhb</code>（绝不重试）；若 <code>openwxhb</code> 发后回执丢失，daemon 会用一次只读 <code>receivewxhb</code> 尝试核对，核对成功则转 <code>done</code>/<code>settled</code>，仍无法确认则返回 <code>200</code> + <code>outcome: &quot;unknown&quot;, sent: true</code>。</li>
+        <li id="1CmGRWgY">当 <code>outcome == &quot;done&quot;</code> 或 <code>&quot;settled&quot;</code> 时，<code>open</code> 响应中的 <code>detail</code> 已直接携带首屏领取记录（<code>records</code>、<code>nextOffset</code>、<code>beforeTimestamp</code> 等，无需再追调一次 <code>GET ?detail=true</code>；仅在极少数缺失 <code>detail</code> 时前端/Bot 可按需点「查看详情」补拉）。</li>
+      </ul>
+    </li>
+  </ul>
+  <h3 id="AUj_JoR6">3.2 精确 JSON Schema（全 camelCase）</h3>
+  <codeblock id="FOSq7_WW" lang="json">// Enum 值（snake_case 字符串）
+// RedPacketKind:        &quot;direct&quot; | &quot;lucky_draw&quot; | &quot;exclusive&quot; | &quot;other&quot;
+// RedPacketStatus:      &quot;unopened&quot; | &quot;opened&quot; | &quot;all_opened&quot; | &quot;expired&quot; | &quot;unknown&quot;
+// RedPacketOpenOutcome: &quot;done&quot; | &quot;settled&quot; | &quot;refused&quot; | &quot;unknown&quot;
+// RedPacketRefusal:     &quot;real_name_required&quot; | &quot;intercepted&quot; | &quot;phone_required&quot; | &quot;other&quot;
+
+// GET /messages/{id}/red-packet -&gt; RedPacketView（全部顶层平铺）
+{
+  &quot;messageId&quot;: &quot;string&quot;,
+  &quot;kind&quot;: &quot;direct | lucky_draw | exclusive | other&quot;,
+  &quot;redPacketStatus&quot;: &quot;unopened | opened | all_opened | expired | unknown&quot;,
+  &quot;canOpen&quot;: true,
+  &quot;canViewDetails&quot;: true,
+  &quot;isSender&quot;: false,
+  &quot;senderName&quot;: &quot;string?&quot;,          // 可选
+  &quot;senderUsername&quot;: &quot;string?&quot;,      // 可选；缺失时可回退本地 msg[&quot;senderId&quot;]
+  &quot;wishing&quot;: &quot;string?&quot;,             // 可选；缺失时可回退本地 msg[&quot;summary&quot;][&quot;greeting&quot;]
+  &quot;statusMessage&quot;: &quot;string?&quot;,       // 可选；封面状态提示（如“手慢了，红包派完了”）
+  &quot;extraMessage&quot;: &quot;string?&quot;,        // 可选
+  &quot;detail&quot;: {                       // 可选（skips_cover 或 detail=true 时存在）
+    &quot;amountCents&quot;: 888,             // 本账号领到的金额（分）；未领时为 0
+    &quot;receivedCount&quot;: 3,             // 已领个数
+    &quot;receivedAmountCents&quot;: 1888,    // 已领总额（分）
+    &quot;totalCount&quot;: 5,                // 红包总个数
+    &quot;totalAmountCents&quot;: 2000,       // 红包总额（分）；0 表示微信隐藏总额
+    &quot;headTitle&quot;: &quot;string?&quot;,         // 微信返回的统计标题，可选
+    &quot;changeWording&quot;: &quot;string?&quot;,     // 入账去向提示（如“已存入零钱”），可选
+    &quot;records&quot;: [
+      {
+        &quot;recipientName&quot;: &quot;string&quot;,
+        &quot;recipientUsername&quot;: &quot;string?&quot;, // 可选，用于头像代理白名单
+        &quot;amountCents&quot;: 888,
+        &quot;receivedAtText&quot;: &quot;string?&quot;,    // 可能是纯数字 Unix 秒时间戳字符串，也可能是已格式化文本
+        &quot;gameTips&quot;: &quot;string?&quot;,          // 如“手气最佳”，可选
+        &quot;answer&quot;: &quot;string?&quot;             // 可选
+      }
+    ],
+    &quot;nextOffset&quot;: 11,               // 可选（u32）；与 beforeTimestamp 同时存在表示还有下一页
+    &quot;beforeTimestamp&quot;: &quot;string?&quot;    // 可选；下一页分页游标
+  }
+}
+
+// POST /messages/{id}/red-packet/open -&gt; RedPacketOpenResult（顶层平铺，不包 view）
+{
+  &quot;messageId&quot;: &quot;string&quot;,
+  &quot;outcome&quot;: &quot;done | settled | refused | unknown&quot;,
+  &quot;sent&quot;: true,
+  &quot;kind&quot;: &quot;direct | lucky_draw | exclusive | other?&quot;,
+  &quot;redPacketStatus&quot;: &quot;unopened | opened | all_opened | expired | unknown?&quot;,
+  &quot;senderName&quot;: &quot;string?&quot;,
+  &quot;senderUsername&quot;: &quot;string?&quot;,
+  &quot;wishing&quot;: &quot;string?&quot;,
+  &quot;statusMessage&quot;: &quot;string?&quot;,
+  &quot;systemMessage&quot;: &quot;string?&quot;,       // 微信返回的纯文本领取系统提示，可选
+  &quot;detail&quot;: { /* 同 RedPacketDetail，可选 */ },
+  &quot;refusal&quot;: &quot;real_name_required | intercepted | phone_required | other?&quot;,
+  &quot;serviceCode&quot;: 0,                 // 可选，非 0 时出现
+  &quot;retcode&quot;: 0,                     // 可选，非 0 时出现
+  &quot;errorMessage&quot;: &quot;string?&quot;         // 可选，微信在 refused（含 intercepted / phone_required / other）时返回的原文
+}</codeblock>
+  <h3 id="oTi3CsFn">3.3 错误码与 <code>POST /open</code> 安全性分类</h3>
+  <ul id="qIWej5TG">
+    <li id="vcM6NcSR">红包专属错误码只有两个：<code>red_packet_target_unavailable</code>（HTTP <code>409</code>）与 <code>red_packet_status_unavailable</code>（HTTP <code>502</code>）；其余复用 daemon 通用错误码（<code>invalid_request</code> 400、<code>auth_required</code> 401、<code>forbidden</code> / <code>insufficient_scope</code> 403、<code>not_found</code> 404、<code>account_identity_mismatch</code> / <code>operation_in_progress</code> / <code>mutation_in_progress</code> / <code>session_superseded</code> / <code>push_session_superseded</code> / <code>authorization_generation_changed</code> 409、<code>service_stopping</code> / <code>media_disconnected</code> 503）。</li>
+    <li id="uu2lafsF">
+      <b><code>POST /open</code> 确定发前拒绝（<code>is_pre_send_open_error</code>）</b>：
+      <ul>
+        <li id="T6mx-TKO">任意 <code>4xx</code> <code>WeChatError</code>（400/401/403/404/409）。</li>
+        <li id="vhMC8b6n">白名单内的 <code>5xx</code> <code>WeChatError</code>：<code>code in {&quot;red_packet_status_unavailable&quot;, &quot;service_stopping&quot;, &quot;media_disconnected&quot;, &quot;auth_required&quot;}</code>。</li>
+        <li id="5jFWv0My">处理方式：<b>允许保留/恢复 <code>[🧧 拆红包]</code> /「開」按钮</b>，提示错误原因（<code>409 red_packet_target_unavailable</code> 时顺手查一次 <code>wx.message(mid)</code>，若已终态则直接刷新消息）。</li>
+      </ul>
+    </li>
+    <li id="iVtRUX80">
+      <b><code>POST /open</code> 发后不确定失败（强制转 <code>unknown</code>）</b>：
+      <ul>
+        <li id="cboFug1Y">任意传输/超时异常（<code>httpx.TimeoutException</code>、<code>httpx.ReadError</code>、<code>httpx.RemoteProtocolError</code>）。</li>
+        <li id="PCiHzbmB">不在上述发前白名单中的任意 <code>5xx</code> <code>WeChatError</code>（如 <code>500</code>、未知 <code>502</code>、<code>504</code> 等）。</li>
+        <li id="doIbnzdc">处理方式：<b>绝不重试</b>；在 Bot 与 Mini App 两端均按 <code>{&quot;outcome&quot;: &quot;unknown&quot;, &quot;sent&quot;: True}</code> 处理，同步隐藏原消息上的 <code>[🧧 拆红包]</code> 并切为 <code>[🔄 刷新状态]</code> + <code>[📋 查看详情]</code>。</li>
+      </ul>
+    </li>
+  </ul>
+  <h2 id="3B3Gi6wI">4. 总体架构与交互流</h2>
+  <mermaid id="xrsikFsX">flowchart TD
+  WX[&quot;agent-wechat v4.7.0+\nmessage.committed / message.updated&quot;] --&gt; CORE[&quot;bridge/core.py\n_send_tg / on_wx_message_updated&quot;]
+  CORE --&gt; STORE[(&quot;bridge/store.py\nred_packets 表\n16位 rpid &lt;-&gt; wx_msg&quot;)]
+  CORE --&gt; BTNS{&quot;判断红包类型与状态\nscene == ordinary?&quot;}
+  BTNS -- &quot;否 (企业红包/群收款)&quot; --&gt; NOBTN[&quot;纯展示，不挂按钮&quot;]
+  BTNS -- &quot;可拆 (unopened/unknown 且非他人专属/非本人单聊发出)&quot; --&gt; OPENBTNS[&quot;[🧧 拆红包] rpo:rpid + [📋 查看详情]&quot;]
+  BTNS -- &quot;已结算/本人单聊发出/他人专属&quot; --&gt; VIEWBTN[&quot;[🧧 查看红包详情]&quot;]
+
+  OPENBTNS -- &quot;点击 拆红包&quot; --&gt; MIXIN[&quot;bridge/red_packets.py\nRedPacketsMixin&quot;]
+  MIXIN --&gt; BUSY{&quot;共享并发锁\n_red_packet_busy&quot;}
+  BUSY --&gt; POST[&quot;POST /messages/{id}/red-packet/open\n(不重试, admin scope)&quot;]
+  POST -- &quot;done / settled&quot; --&gt; SYNC[&quot;原地刷新原消息文本与按钮\n+ 回复领取结果卡片&quot;]
+  POST -- &quot;unknown / 不确定5xx / 超时&quot; --&gt; UNCERTAIN[&quot;记入 _red_packet_uncertain\n切原消息按钮为 [🔄 刷新状态]+[📋 查看详情]&quot;]
+
+  OPENBTNS -- &quot;点击 查看详情\n(有 WEB_APP_URL)&quot; --&gt; WEB[&quot;bridge/webapp/red_packets.py\nstartapp=p_&lt;rpid&gt; / /red-packet/&lt;rpid&gt;?sig=&quot;]
+  VIEWBTN -- &quot;点击 查看红包详情\n(有 WEB_APP_URL)&quot; --&gt; WEB
+  WEB --&gt; HTML[&quot;bridge/web/red_packet.html\n封面 / 详情 / 分页 / 头像代理&quot;]
+  HTML -- &quot;点開 (action=open)&quot; --&gt; BUSY
+
+  OPENBTNS -- &quot;点击 查看详情\n(无 WEB_APP_URL)&quot; --&gt; BOTVIEW[&quot;rpv:rpid -&gt; GET /red-packet\n回复文本封面/详情卡片 + 分页按钮&quot;]
+  VIEWBTN -- &quot;点击 查看红包详情\n(无 WEB_APP_URL)&quot; --&gt; BOTVIEW</mermaid>
+  <h2 id="d0kb3y2c">5. 分模块详细设计</h2>
+  <h3 id="LzC92p19">5.1 持久化短 ID 映射 — <code>bridge/store.py</code></h3>
+  <p id="FlYx8don">完全参照 <code>chat_histories</code> 表（<code>bridge/store.py</code> 第 77–85 行及 675–772 行）新增 <code>red_packets</code> 表，用于稳定映射短 ID 与微信红包消息：</p>
+  <codeblock id="tctPEB6a" lang="sql">CREATE TABLE IF NOT EXISTS red_packets (
+    id         TEXT PRIMARY KEY,
+    wx_msg     TEXT NOT NULL UNIQUE,
+    wx_thread  TEXT NOT NULL,
+    wx_server  TEXT NOT NULL DEFAULT &apos;&apos;,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS red_packets_server ON red_packets (wx_thread, wx_server);</codeblock>
+  <ul id="W8h_386j">
+    <li id="MJfKHUw3">
+      新增方法：
+      <ul>
+        <li id="bNnq5NQx"><code>red_packet_id(wx_msg: str, wx_thread: str, wx_server: str | int | None = None) -&gt; str</code>：查找已有行或铸造 16 位字母数字（<code>[A-Za-z0-9]{16}</code>）ID，与 <code>history_id</code> 一致支持按 <code>(wx_thread, wx_server)</code> 回填。</li>
+        <li id="WtjITwdC"><code>get_red_packet(rpid: str) -&gt; dict | None</code>：返回 <code>{&quot;id&quot;, &quot;wx_msg&quot;, &quot;wx_thread&quot;, &quot;wx_server&quot;, &quot;created_at&quot;}</code>。</li>
+      </ul>
+    </li>
+    <li id="qqccGsMV">在 <code>Store.__init__</code> 新增 <code>max_red_packets: int = 5000</code>（与 <code>_max_histories</code> 保持同级上限），并加入 <code>prune()</code> 裁剪表清单中。</li>
+    <li id="pYshhAvn">若极老的按钮因裁剪在 <code>red_packets</code> 中查不到，Bot 回调层仍回退查 <code>store.wx_entry_for_tg(chat_id, msg_id)</code>（与 <code>transfers.py</code> 一致）。</li>
+  </ul>
+  <h3 id="kqzFZO8i">5.2 守护进程客户端与判断辅助 — <code>bridge/wechat.py</code></h3>
+  <ol id="OltoRMLO">
+    <li id="uBLKepXh">
+      <b>消息判定函数</b>（紧邻 <code>is_transfer_message</code>，第 184–190 行）：
+      <ul>
+        <li id="yInCCzvz"><code>is_red_packet_message(msg: dict | None) -&gt; bool</code>：<code>isinstance(summary, dict) and summary.get(&quot;kind&quot;) == &quot;red_packet&quot;</code>。</li>
+        <li id="VzwGh653"><code>is_ordinary_red_packet(msg: dict | None) -&gt; bool</code>：<code>is_red_packet_message(msg) and summary.get(&quot;scene&quot;) == &quot;ordinary&quot;</code>。</li>
+      </ul>
+    </li>
+    <li id="bu6XV7ZK">
+      <b><code>WeChatClient</code> 新增两个方法</b>（紧邻 <code>refuse_transfer</code>，第 1068 行后）：
+      <ul>
+        <li id="QBxXdPe2"><code>async def red_packet(self, message_id: str, *, detail: bool = False, offset: int | None = None, before_timestamp: str | None = None, limit: int | None = None) -&gt; dict</code>：请求 <code>GET accounts/{a}/messages/{id}/red-packet</code>；仅在显式提供参数时拼入 query（<code>detail=&quot;true&quot;</code>、<code>offset</code>、<code>beforeTimestamp</code>、<code>limit</code>）；超时使用 <code>_SEND_TIMEOUT</code>。</li>
+        <li id="7wgkGxii"><code>async def open_red_packet(self, message_id: str) -&gt; dict</code>：请求 <code>POST accounts/{a}/messages/{id}/red-packet/open</code>，超时使用 <code>_SEND_TIMEOUT</code>。因为 <code>_req</code> 仅对 <code>GET/HEAD</code> 重试，<code>POST</code> 天然保证最多发送一次，绝不自动重试。</li>
+      </ul>
+    </li>
+  </ol>
+  <h3 id="lx5e8ZXe">5.3 红包业务 Mixin — 新增 <code>bridge/red_packets.py</code></h3>
+  <p id="w6z-0e4T">结构对齐 <code>bridge/transfers.py</code>，导出 <code>RedPacketsMixin</code> 混入 <code>Bridge</code>。</p>
+  <h4 id="P_toIazU">按钮判定矩阵（<code>_is_openable_red_packet</code> / <code>_red_packet_buttons</code>）</h4>
+  <p id="ShYMhuqf">仅对 <code>is_ordinary_red_packet(msg)</code> 且拥有非空 <code>msg[&quot;id&quot;]</code> 的消息生成按钮；群聊且尚未缓存 <code>self._self_wxid</code> 时先调用 <code>await self._resolve_self_wxid(thread_id)</code>（与 <code>transfers.py:219-220</code> 一致）：</p>
+  <table id="QlfkPqV0">
+    <tr>
+      <th>
+        <p>场景</p>
+      </th>
+      <th>
+        <p>状态</p>
+      </th>
+      <th>
+        <p>有 <code>WEB_APP_URL</code></p>
+      </th>
+      <th>
+        <p>无 <code>WEB_APP_URL</code></p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>企业红包 / 群收款 / 非 <code>ordinary</code></p>
+      </td>
+      <td>
+        <p>不挂按钮</p>
+      </td>
+      <td>
+        <p><code>None</code></p>
+      </td>
+      <td>
+        <p><code>None</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>已结算（<code>status</code> 为 <code>opened</code> / <code>all_opened</code> / <code>expired</code>）</p>
+      </td>
+      <td>
+        <p>不可拆</p>
+      </td>
+      <td>
+        <p><code>[[Button.url(&quot;🧧 查看红包详情&quot;, url)]]</code></p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🧧 查看红包详情&quot;, b&quot;rpv:&lt;rpid&gt;&quot;)]]</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>自己发出的 1:1 单聊红包（<code>direction == &quot;outgoing&quot;</code> 且非群聊）</p>
+      </td>
+      <td>
+        <p>不可拆</p>
+      </td>
+      <td>
+        <p><code>[[Button.url(&quot;🧧 查看红包详情&quot;, url)]]</code></p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🧧 查看红包详情&quot;, b&quot;rpv:&lt;rpid&gt;&quot;)]]</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>他人的专属红包（<code>recipientId</code> 非空、<code>self_wxid</code> 已知且 <code>recipientId != self_wxid</code>）</p>
+      </td>
+      <td>
+        <p>不可拆</p>
+      </td>
+      <td>
+        <p><code>[[Button.url(&quot;🧧 查看红包详情&quot;, url)]]</code></p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🧧 查看红包详情&quot;, b&quot;rpv:&lt;rpid&gt;&quot;)]]</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>处于 <code>mid in self._red_packet_uncertain</code>（发后回执不明）</p>
+      </td>
+      <td>
+        <p>待核对</p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🔄 刷新状态&quot;, b&quot;rpr:&lt;rpid&gt;&quot;), Button.url(&quot;📋 查看详情&quot;, url)]]</code></p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🔄 刷新状态&quot;, b&quot;rpr:&lt;rpid&gt;&quot;), Button.inline(&quot;📋 查看详情&quot;, b&quot;rpv:&lt;rpid&gt;&quot;)]]</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>其余未结算普通红包（单聊收到、群聊收到、<b>群聊自己发出的拼手气红包</b>、专属给自己、或 <code>status == &quot;unknown&quot;</code>）</p>
+      </td>
+      <td>
+        <p>可拆</p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🧧 拆红包&quot;, b&quot;rpo:&lt;rpid&gt;&quot;), Button.url(&quot;📋 查看详情&quot;, url)]]</code></p>
+      </td>
+      <td>
+        <p><code>[[Button.inline(&quot;🧧 拆红包&quot;, b&quot;rpo:&lt;rpid&gt;&quot;), Button.inline(&quot;📋 查看详情&quot;, b&quot;rpv:&lt;rpid&gt;&quot;)]]</code></p>
+      </td>
+    </tr>
+  </table>
+  <h4 id="TIy3d8yx">持久化回调前缀与短生命周期 UI Token</h4>
+  <ul id="bTddstt3">
+    <li id="BzXmrgRL">
+      <b>持久化回调前缀</b>（在 <code>core.py</code> <code>_on_callback</code> 中分发，容器重启后仍有效）：
+      <ul>
+        <li id="Cl36NNJV"><code>rpo:&lt;rpid&gt;</code>：一键拆开红包。</li>
+        <li id="uEyo7zDJ"><code>rpv:&lt;rpid&gt;</code>：纯 Bot 模式查看封面/领取详情（若 Mini App 不可用）。</li>
+        <li id="wuRhF_XU"><code>rpr:&lt;rpid&gt;</code>：手动刷新红包状态（调用只读 <code>GET /red-packet</code>，清掉 <code>_red_packet_uncertain</code> 并按最新状态同步刷新原消息文本与按钮）。</li>
+        <li id="-5CbVqju"><code>rpnoop:</code>：处理中占位按钮，仅提示 <code>正在拆开中，请稍候…</code>。</li>
+      </ul>
+    </li>
+    <li id="O36llDh7">
+      <b>短生命周期 <code>ui:</code> Token（<code>rp_*</code>，在 <code>commands.py</code> <code>_on_ui_callback</code> 中分发给 <code>on_red_packet_ui</code>）</b>：
+      <ul>
+        <li id="LHOpU9kt"><code>rp_detail</code>：在纯 Bot 封面卡片上点 <code>[📜 查看领取记录]</code>，调 <code>red_packet(mid, detail=True)</code> 原地编辑为详情页。</li>
+        <li id="DHXTVcZ-"><code>rp_more</code>：纯 Bot 详情卡片点 <code>[下一页 ➡️]</code>，携带 <code>mid</code>、<code>offset</code>、<code>before_ts</code> 请求下一页领取记录并编辑卡片展示。</li>
+        <li id="PIIzin47"><code>rp_refresh</code>：刷新详情卡片。</li>
+      </ul>
+    </li>
+  </ul>
+  <h4 id="TQfLc-nY">一键直拆流程（<code>_on_red_packet_open_callback</code>）</h4>
+  <ol id="Z4z40DSo">
+    <li id="NAeD2ftr">校验 <code>event.sender_id == self.owner_id</code> 且 <code>self.wx_ready</code>。</li>
+    <li id="AJOkNUyc">通过 <code>rpid</code> 查 <code>store.get_red_packet(rpid)</code> 获取 <code>(wx_msg, wx_thread, wx_server)</code>；若未命中则回退 <code>store.wx_entry_for_tg(chat_id, msg_id)</code>，再兜底 <code>_lookup_wx_message</code>。</li>
+    <li id="JEloRh5i">并发保护：若 <code>mid in self._red_packet_busy</code>，toast 提示并直接返回；否则加入集合，并把原消息按钮临时切为 <code>[[Button.inline(&quot;⏳ 正在拆开…&quot;, b&quot;rpnoop:busy&quot;)]]</code>。</li>
+    <li id="TF_1u4ts">
+      调用 <code>await self.wx.open_red_packet(mid)</code>，按第 3.3 节错误分类处理：
+      <ul>
+        <li id="IW05XWlm">
+          <b>确定发前拒绝</b>（<code>is_pre_send_open_error(e)</code> 为真）：
+          <ul>
+            <li id="H7coXdpZ">若 <code>e.code == &quot;red_packet_target_unavailable&quot;</code>（409）：拉取 <code>wx.message(mid)</code>；若其 <code>summary.status</code> 已是终态，清掉 <code>_red_packet_uncertain</code>、同步刷新原消息并 toast 状态，否则恢复原按钮并回复失败原因。</li>
+            <li id="GlsNpydl">其余发前错误（<code>403</code> 缺 <code>admin</code> scope、<code>404</code> 旧版 daemon、<code>502 red_packet_status_unavailable</code>、<code>503 service_stopping</code>、<code>409 operation_in_progress</code> 等）：恢复原按钮，回复一条错误提示并 toast <code>拆红包失败</code>。</li>
+          </ul>
+        </li>
+        <li id="lgKNyG3-"><b>发后不确定失败</b>（<code>httpx.TimeoutException</code> / <code>ReadError</code> / <code>RemoteProtocolError</code> 或非白名单 5xx）：<b>绝不重试</b>，转为 <code>res = {&quot;outcome&quot;: &quot;unknown&quot;, &quot;sent&quot;: True}</code> 走下方 <code>unknown</code> 分支。</li>
+        <li id="PprEmE7a">
+          <b>正常返回 <code>RedPacketOpenResult</code></b>：
+          <ul>
+            <li id="D99yChxK"><code>done</code>：清掉 <code>_red_packet_uncertain</code>，同步刷新原消息（状态叠加 <code>redPacketStatus</code> 或 <code>&quot;opened&quot;</code>，按钮切为仅查看详情）；直接利用响应自带的 <code>detail</code> 回复领取结果卡片（<code>🧧 <b>已拆开红包 · ¥X.XX</b></code>、<code>systemMessage</code> / <code>changeWording</code>；若为群红包显示 <code>已领取 X/Y 个</code> 与总额［<code>totalAmountCents &gt; 0</code> 时］；有 Mini App 时附 <code>[📋 查看完整领取记录]</code> URL 按钮，无 Mini App 时直接附首屏 <code>records</code> 及 <code>[下一页 ➡️]</code> 分页按钮）；toast 显示 <code>🧧 领到了 ¥X.XX</code>。</li>
+            <li id="pj4LmOVj"><code>settled</code>：清掉 <code>_red_packet_uncertain</code>，同步刷新原消息为对应终态及仅查看详情按钮；回复简洁提示（附 <code>statusMessage</code>；若 <code>detail.amountCents &gt; 0</code> 一并展示已领金额；无 Mini App 且 <code>detail</code> 含记录时附 <code>[📋 查看详情]</code>）；toast 对应状态。</li>
+            <li id="mIXM9zkW"><code>refused</code>：恢复原按钮，按 <code>refusal</code> 给出明确中文回复（<code>real_name_required</code> 实名认证引导、<code>intercepted</code> 微信风控拦截 + <code>errorMessage</code>、<code>phone_required</code> 请在手机微信继续 + <code>errorMessage</code>、<code>other</code> 展示 <code>errorMessage</code> + <code>retcode</code>），toast 提示微信拒绝了拆开请求。</li>
+            <li id="4reytKQ_"><code>unknown</code>：将 <code>mid</code> 加入 <code>self._red_packet_uncertain</code>，同步把原消息按钮切换为 <code>[🔄 刷新状态]</code>（<code>rpr:&lt;rpid&gt;</code>）+ <code>[📋 查看详情]</code>，回复警告提示用户先在手机微信确认后再点刷新状态。</li>
+          </ul>
+        </li>
+      </ul>
+    </li>
+    <li id="jfF1z9ZA"><code>finally</code> 中释放 <code>self._red_packet_busy.discard(mid)</code>。</li>
+  </ol>
+  <h4 id="Udzihqaf">状态叠加与跨端同步（<code>_sync_bridged_red_packet_msg</code>）</h4>
+  <p id="enwt0v2V">参照 <code>_sync_bridged_transfer_msg</code>（<code>bridge/transfers.py:233-298</code>）：拉取最新 <code>wx.message(mid)</code>，若有明确的终态 <code>red_packet_status</code>（<code>opened</code> / <code>all_opened</code> / <code>expired</code>）则覆盖到 <code>summary[&quot;status&quot;]</code>（防止读到回写前瞬间缓存），重新渲染 <code>header + prefix + self._body(updated_msg)</code> 并同步更新最后一条分片的按钮为最新的 <code>await self._red_packet_buttons(updated_msg)</code>（该方法会自动感知 <code>self._red_packet_uncertain</code>，从而统一支持正常终态、<code>unknown</code> 态与刷新恢复可拆态）。同时处理 <code>MessageNotModifiedError</code> 场景，确保按钮变更不会因正文未变而被跳过。</p>
+  <h4 id="-omw-DIn">金额、时间与领取记录格式化规则</h4>
+  <ul id="3f5_7YFX">
+    <li id="5XE1PQj3">分转元工具 <code>_format_cents(cents: int | None) -&gt; str</code>：使用 <code>divmod(abs(int(cents)), 100)</code> 整数运算格式化为 <code>¥{yuan}.{fen:02d}</code>，避免浮点精度误差。</li>
+    <li id="FEzv1yrn">领取时间格式化 <code>_format_claim_time(val: str | None) -&gt; str</code>（对齐上游 <code>red-packet.ts</code> 的 <code>formatClaimTime</code>）：若为纯数字 Unix 秒时间戳字符串，按 <code>_CHINA_TZ</code> 格式化为 <code>HH:MM</code>（跨日则 <code>MM-DD HH:MM</code>）；否则保留微信原文本。</li>
+    <li id="rf3G601y">领取记录条目：<code>{idx}. {_esc(recipientName)} · <b>¥X.XX</b></code>，若有 <code>gameTips</code> 拼 <code> 🏆 {_esc(gameTips)}</code>，若有格式化后的时间拼 <code>（{_esc(time_text)}）</code>。</li>
+    <li id="MtU9oqVD">错误文案映射表 <code>RED_PACKET_ERRORS</code>：复用 <code>TRANSFER_ERRORS</code> 的通用错误语义，并专门补充 <code>red_packet_status_unavailable</code>、<code>red_packet_target_unavailable</code>、<code>forbidden</code> / <code>insufficient_scope</code>（提示 <code>admin</code> scope）以及 <code>404</code>（提示升级 <code>agent-wechat &gt;= 4.7.0</code>）。</li>
+  </ul>
+  <h3 id="BUmwcDlW">5.4 主流程集成 — <code>bridge/core.py</code> 与 <code>bridge/commands.py</code></h3>
+  <ul id="NddpGdId">
+    <li id="1jMmgOen">
+      <b><code>bridge/core.py</code></b>：
+      <ul>
+        <li id="s1V_wZ2g"><code>Bridge</code> 继承列表加入 <code>RedPacketsMixin</code>；<code>__init__</code> 初始化 <code>self._red_packet_busy: set[str] = set()</code> 与 <code>self._red_packet_uncertain: set[str] = set()</code>。</li>
+        <li id="6VN50gBM"><code>_on_callback</code> 增加 <code>rpo:</code>、<code>rpv:</code>、<code>rpr:</code>、<code>rpnoop:</code> 分发分支。</li>
+        <li id="A4YgJDsO"><code>_send_tg</code>：检测 <code>is_red_packet = is_ordinary_red_packet(msg)</code>，计算 <code>rp_buttons = await self._red_packet_buttons(msg) if is_red_packet else None</code>，并入 <code>buttons = card_buttons or gn_buttons or tx_buttons or rp_buttons</code> 及降级重试判断条件。</li>
+        <li id="a5MyU9V2"><code>on_wx_message_updated</code>（第 3380–3388 行）：新增 <code>elif is_red_packet_message(msg):</code> 分支；若更新后的 <code>summary.status</code> 为终态则先 <code>self._red_packet_uncertain.discard(message_id)</code>，随后设 <code>edit_buttons = await self._red_packet_buttons(msg); update_buttons = True</code>。在 <code>MessageNotModifiedError</code> 异常分支中，当 <code>update_buttons and is_last_existing</code> 时补调一次仅改按钮的 <code>edit_message(chat_id, msg_id, None, buttons=edit_buttons)</code>，避免按钮漏刷。</li>
+      </ul>
+    </li>
+    <li id="cuSU8MF0">
+      <b><code>bridge/commands.py</code></b>：
+      <ul>
+        <li id="pNHCMrAj"><code>_on_ui_callback</code> 增加 <code>if str(action).startswith(&quot;rp_&quot;): await self.on_red_packet_ui(event, payload); return</code>。</li>
+      </ul>
+    </li>
+  </ul>
+  <h3 id="x5vJxgCo">5.5 Mini App 后端 — <code>bridge/webapp/</code></h3>
+  <ol id="WH7T2M_H">
+    <li id="ce8X5o_e">
+      <b><code>bridge/webapp/auth.py</code></b>：
+      <ul>
+        <li id="0UOQdeMO">新增前缀 <code>RED_PACKET_PREFIX = &quot;p_&quot;</code>。</li>
+        <li id="2nJyQEP4">新增 <code>make_red_packet_sig(eid: str, bot_token: str) -&gt; str</code> 与 <code>verify_red_packet_sig(sig: str, eid: str, bot_token: str) -&gt; bool</code>（HMAC key <code>b&quot;RedPacketLink&quot;</code>，取前 24 位 hex，与其他页面完全一致）。</li>
+      </ul>
+    </li>
+    <li id="BJOhJ3zX">
+      <b><code>bridge/webapp/server.py</code></b>：
+      <ul>
+        <li id="ZJqdY0Ji"><code>WebApp</code> 混入 <code>RedPacketsWebMixin</code>。</li>
+        <li id="kSSrrwws"><code>__init__</code> 初始化 <code>self._red_packet_allowed_avatars: OrderedDict[str, tuple[set[str], str]] = OrderedDict()</code>（<code>eid -&gt; (allowed_uids, thread_id)</code>，上限 200）。</li>
+        <li id="C3w_ZDyl">
+          <code>make_app</code> 注册 3 条路由：
+          <ul>
+            <li id="OXuF0rfJ"><code>GET {p}/red-packet/{eid}</code> → <code>self._red_packet_page</code></li>
+            <li id="vFlWdhH0"><code>POST {p}/red-packet/{eid}/data</code> → <code>self._red_packet_data</code></li>
+            <li id="y_N2sP4s"><code>GET {p}/red-packet/{eid}/avatar/{uid}</code> → <code>self._red_packet_avatar</code></li>
+          </ul>
+        </li>
+        <li id="zFbmnCEk"><code>_page</code>（单 URL <code>tgWebAppStartParam</code> 分发）增加：<code>if start.startswith(RED_PACKET_PREFIX): return self._red_packet_shell(start[len(RED_PACKET_PREFIX):])</code>。</li>
+      </ul>
+    </li>
+    <li id="r-lWA0Mp">
+      <b>新增 <code>bridge/webapp/red_packets.py</code>（<code>RedPacketsWebMixin</code>）</b>：
+      <ul>
+        <li id="c5P4M_G_"><code>red_packet_link(self, rpid: str) -&gt; str</code>：若配置了 <code>app_name</code> 且已知 <code>bot_me.username</code>，返回 <code>https://t.me/{username}/{app_name}?startapp=p_{rpid}</code>；否则返回带 HMAC <code>sig</code> 的 <code>{base_url}/red-packet/{rpid}?sig={sig}</code>。</li>
+        <li id="7R13qu1s"><code>_authorize_red_packet(eid, init_data, ticket, sig)</code>：校验 <code>eid</code> 格式（<code>_ARTICLE_ID_RE</code>）且在 <code>store.get_red_packet(eid)</code> 中存在，然后按 <code>contacts.py:157-178</code> 相同优先级校验 <code>initData</code>（且 <code>uid == owner_id</code>）/ <code>handoff_ticket(&quot;p:{eid}&quot;)</code> / <code>sig</code>。</li>
+        <li id="DA1a4lBh"><b>发件人头像与文案兜底</b>：响应里若 <code>senderUsername</code> 或 <code>wishing</code> 缺失，尝试读一次 <code>wx.message(wx_msg)</code> 补齐 <code>senderUsername</code>（自 <code>msg[&quot;senderId&quot;]</code>，发出的单聊/群聊取 <code>self._self_wxid</code>）与 <code>fallbackGreeting</code>（自 <code>summary[&quot;greeting&quot;]</code>），再将 <code>senderUsername</code> 和所有 <code>records[].recipientUsername</code> 加入 <code>_red_packet_allowed_avatars[eid]</code>。</li>
+        <li id="bJzWQ32j">
+          <code>_red_packet_data</code> RPC 协议（<code>POST JSON</code>）：
+          <table>
+            <tr>
+              <th>
+                <p><code>action</code></p>
+              </th>
+              <th>
+                <p>请求附加参数</p>
+              </th>
+              <th>
+                <p>后端行为与返回</p>
+              </th>
+            </tr>
+            <tr>
+              <td>
+                <p><code>inspect</code>（默认）</p>
+              </td>
+              <td>
+                <p>无</p>
+              </td>
+              <td>
+                <p>调 <code>wx.red_packet(wx_msg, detail=False)</code>；附带 <code>ticket</code> 与兜底元信息；登记白名单头像。随后同步跨端状态：若 <code>wx_msg in self.bridge._red_packet_uncertain</code> 则移除并后台触发 <code>_sync_bridged_red_packet_msg</code>（恢复 <code>拆红包</code> 或切终态）；若 <code>redPacketStatus</code> 为终态（<code>opened</code> / <code>all_opened</code> / <code>expired</code>）同样后台触发 <code>_sync_bridged_red_packet_msg</code>。</p>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <p><code>detail</code></p>
+              </td>
+              <td>
+                <p>无</p>
+              </td>
+              <td>
+                <p>调 <code>wx.red_packet(wx_msg, detail=True)</code>；登记白名单头像并返回 <code>view</code>。</p>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <p><code>more</code></p>
+              </td>
+              <td>
+                <p><code>offset</code>（int &gt; 0）、<code>beforeTimestamp</code>（非空 str）、可选 <code>limit</code></p>
+              </td>
+              <td>
+                <p>参数非法返回 400；调 <code>wx.red_packet(wx_msg, detail=True, offset=..., before_timestamp=..., limit=...)</code>；追加白名单头像并返回新页 <code>view</code>。</p>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <p><code>open</code></p>
+              </td>
+              <td>
+                <p>无</p>
+              </td>
+              <td>
+                <p>复用 <code>self.bridge._red_packet_busy</code> 防重入（忙时返回 409）；调 <code>wx.open_red_packet(wx_msg)</code>（<b>不重试</b>）。确定发前拒绝（见第 3.3 节）返回对应 HTTP 错误与中文提示；发后不确定异常（传输超时/断连或非白名单 5xx）按 <code>openResult={&quot;messageId&quot;: wx_msg, &quot;outcome&quot;: &quot;unknown&quot;, &quot;sent&quot;: True}</code> 返回 200。跨端同步：<code>done</code>/<code>settled</code> 时清除 <code>_red_packet_uncertain</code> 并调用 <code>_sync_bridged_red_packet_msg</code>；<code>unknown</code> 时加入 <code>_red_packet_uncertain</code> 并同步将原 TG 消息按钮切为 <code>[🔄 刷新状态]</code> + <code>[📋 查看详情]</code>。登记白名单头像并返回 <code>openResult</code>。</p>
+              </td>
+            </tr>
+          </table>
+        </li>
+        <li id="GYti-x24"><code>_red_packet_avatar</code>：校验 <code>verify_handoff_ticket(ticket, f&quot;p:{eid}&quot;, bot_token)</code> 与 <code>uid in allowed_uids</code>，调用 <code>_get_history_avatar(uid, room_ids=(thread_id,) if is_group_id(thread_id) else ())</code> 返回图片流（<code>Cache-Control: private, max-age=300</code>）。</li>
+      </ul>
+    </li>
+  </ol>
+  <h2 id="J2K7YmHE">6. Mini App 界面视觉方向与状态规格 — <code>bridge/web/red_packet.html</code></h2>
+  <p id="u73TB8p9">遵循 <code>interface-craft</code> 方法，并与项目现有 Mini App（<code>contact.html</code>、<code>history.html</code>）的浅色/深色主题机制与字体栈保持协调，确立以下五维视觉方向：</p>
+  <ul id="bF_m9fh3">
+    <li id="UZJQ60EK"><b>Product（产品）</b>：Telegram 内的微信桥接单人用户，在点击红包「查看详情」或已拆红包卡片时，快速核验红包状态、一键拆开未领红包，并翻阅群红包的完整领取榜单与手气最佳。</li>
+    <li id="PvN54H4w"><b>Character（气质）</b>：喜庆克制、清晰直给、资金态可信（杜绝廉价弹窗感与过度花哨的粒子动画，重点突出金额数字与资金风控态的清晰可读性）。</li>
+    <li id="Ffj0S8V7"><b>World（语境）</b>：微信经典朱红与暖金红包封套（朱红顶弧 + 浅暖白/深炭纸底 + 暖金徽章），与项目内其他 Mini App 共用系统无衬线中文栈与 Telegram 浅/深色切换机制（<code>data-theme=&quot;light|dark&quot;</code> + <code>prefers-color-scheme</code>）。</li>
+    <li id="nXsByLIQ">
+      <b>Moments（焦点时刻）</b>：
+      <ol>
+        <li id="8yfgENMv"><b>封面态</b>：朱红封套中心悬浮的圆形暖金「開」印章按钮与发件人头像/祝福语。</li>
+        <li id="E4_rQpCR"><b>详情态</b>：朱红弧形顶盖下方醒目的等宽大字领取金额（<code>font-variant-numeric: tabular-nums</code>）、入账提示与「手气最佳」金色标签行。</li>
+      </ol>
+    </li>
+    <li id="68IHDRZ8"><b>Signature（标志细节）</b>：朱红微弧形封口分割线（封面下弧 + 详情页顶部弧形顶盖），在浅色和深色模式下都一眼可辨是微信红包，同时通过 <code>web_app_set_header_color</code> 将 Telegram 顶栏设为红包朱红色实现无缝衔接。</li>
+  </ul>
+  <h3 id="EG7-bU9Q">色彩与排版基础（浅色 / 深色双主题）</h3>
+  <table id="ClQmmV43">
+    <tr>
+      <th>
+        <p>角色</p>
+      </th>
+      <th>
+        <p>浅色模式</p>
+      </th>
+      <th>
+        <p>深色模式</p>
+      </th>
+      <th>
+        <p>用途</p>
+      </th>
+    </tr>
+    <tr>
+      <td>
+        <p>红包朱红主色（<code>--rp-red</code> / <code>--rp-red-deep</code>）</p>
+      </td>
+      <td>
+        <p><code>#d94b3d</code> / <code>#c63d31</code></p>
+      </td>
+      <td>
+        <p><code>#b93b30</code> / <code>#9e2f26</code></p>
+      </td>
+      <td>
+        <p>封面卡片背景、详情页顶部弧形头、Telegram 顶栏色</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>暖金强调色（<code>--rp-gold</code> / <code>--rp-gold-ink</code>）</p>
+      </td>
+      <td>
+        <p><code>#ebcd99</code> / <code>#7a4f16</code></p>
+      </td>
+      <td>
+        <p><code>#e3c083</code> / <code>#5c3b0e</code></p>
+      </td>
+      <td>
+        <p>封面「開」圆形按钮、手气最佳徽章、祝福语与金额强调</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>详情页画布与卡片（<code>--bg</code> / <code>--card</code>）</p>
+      </td>
+      <td>
+        <p><code>#f5f5f7</code> / <code>#ffffff</code></p>
+      </td>
+      <td>
+        <p><code>#0d0d0f</code> / <code>#1c1c1e</code></p>
+      </td>
+      <td>
+        <p>复用 <code>contact.html</code> 中性灰阶，保持全站 Mini App 一致</p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>主/次/弱文字（<code>--fg</code> / <code>--sub</code> / <code>--muted</code>）</p>
+      </td>
+      <td>
+        <p><code>#18181a</code> / <code>#76767a</code> / <code>#a8a8ae</code></p>
+      </td>
+      <td>
+        <p><code>rgba(255,255,255,.92)</code> / <code>.56</code> / <code>.34</code></p>
+      </td>
+      <td>
+        <p>严格保证 ≥ 4.5:1 对比度；金额全部使用 <code>tabular-nums</code></p>
+      </td>
+    </tr>
+    <tr>
+      <td>
+        <p>告警与风控提示（<code>--warn</code> / <code>--danger</code>）</p>
+      </td>
+      <td>
+        <p><code>#d48806</code> / <code>#d9383a</code></p>
+      </td>
+      <td>
+        <p><code>#f0b429</code> / <code>#ff6b6b</code></p>
+      </td>
+      <td>
+        <p><code>refused</code> 与 <code>unknown</code> 回执横幅</p>
+      </td>
+    </tr>
+  </table>
+  <h3 id="SBmtCq9X">页面完整状态机与数据合并规则</h3>
+  <ul id="H7zMBQ8v">
+    <li id="WW9_EZMv"><b>加载态（Loading）</b>：朱红顶弧骨架占位 + 轻提示「正在加载红包…」，避免白屏闪烁。</li>
+    <li id="rm5T5Hvt"><b>错误态（Error）</b>：鉴权失败、链接失效、微信离线（503）或旧版 daemon（404）时居中展示说明与「重试」按钮。</li>
+    <li id="KbSKE6m-">
+      <b>封面态（Cover，当 <code>view.detail</code> 为空，或用户从详情主动返回封面且 <code>canOpen</code> 为真）</b>：
+      <ul>
+        <li id="dKrWlFXO">居中红金红包卡片（圆角 16px，移动端自适应宽度）：发件人 40px 圆角头像（加载失败优雅回退首字缩写）+ <code>{senderName}的红包</code>（<code>kind == &quot;lucky_draw&quot;</code> 带小「拼」金标、<code>kind == &quot;exclusive&quot;</code> 带「专属」标）+ 祝福语（<code>wishing</code>）+ 状态提示（<code>statusMessage</code> / <code>extraMessage</code>）。</li>
+        <li id="Y4s9dp-n">若 <code>canOpen == true</code>：中央展示 84px 暖金圆形 <b>「開」</b> 按钮；点击后按钮进入旋转/禁用态，发 <code>action: &quot;open&quot;</code>。</li>
+        <li id="YtuP4Sg_">底部次操作：若 <code>canViewDetails == true</code> 显示 <code>查看领取详情 ›</code>（发 <code>action: &quot;detail&quot;</code>；对未领到的已领完/已过期群红包同样适用）。</li>
+        <li id="oyOn6DkV">若存在 <code>refused</code> 或 <code>unknown</code> 结果：在卡片内或紧下方展示醒目提醒条；<code>unknown</code> 态隐藏「開」按钮并展示 <code>刷新状态</code> 按钮（发 <code>action: &quot;inspect&quot;</code>）。</li>
+      </ul>
+    </li>
+    <li id="j3OYbj0Z">
+      <b>详情态（Detail，当 <code>view.detail</code> 存在）</b>：
+      <ul>
+        <li id="KDKBFx1a">顶部朱红微弧头：发件人头像 + <code>{senderName}的红包</code> + 类型标 + 祝福语。</li>
+        <li id="6y_Ro_gC">本人领取区：若 <code>detail.amountCents &gt; 0</code>，居中显示大号 <code>8.88</code>（44px 粗体 <code>tabular-nums</code>）+ <code>元</code> + <code>detail.changeWording</code>（或 <code>systemMessage</code>）；若未领但当前仍可拆（从群红包封面跳进来查看明细），显示暖金引导条 <code>[返回封面拆红包]</code>。</li>
+        <li id="opivgKOG">统计分割栏：优先展示 <code>detail.headTitle</code>，缺省按 <code>已领取 X/Y 个</code>（若 <code>totalAmountCents &gt; 0</code> 则拼 <code>，共 ¥Z.ZZ</code>）。</li>
+        <li id="MMr5dGLd">领取记录列表：每行含 38px 头像（无 <code>recipientUsername</code> 时用首字色块）、领取人名称、格式化后的领取时间（纯数字 Unix 秒按本地时间转 <code>HH:MM</code> / <code>MM-DD HH:MM</code>，否则原样展示）、右侧金额（<code>tabular-nums</code>）与金色 <code>手气最佳</code>（<code>gameTips</code>）徽章；若 <code>answer</code> 存在则以浅色副行展示。</li>
+        <li id="3yiv3rah">分页底部：存在 <code>nextOffset != null &amp;&amp; beforeTimestamp</code> 时展示 <code>加载更多</code> 按钮（加载中防重复点击）；合并策略对齐上游 <code>mergeDetailPage</code>：按顺序把新页 <code>records</code> 追加到现有列表，保留前页非零总额/<code>headTitle</code>/<code>changeWording</code>，并用新页覆盖 <code>nextOffset</code> 与 <code>beforeTimestamp</code>。</li>
+      </ul>
+    </li>
+  </ul>
+  <h2 id="S2F2iSsR">7. 留给实现者的细节（Left to the Builder）</h2>
+  <ul id="Lfch8uWR">
+    <li id="WSh2DtPf">纯 Bot 详情分页（<code>rp_more</code>）的状态存储方式：可直接把下一页的 <code>(mid, offset, before_ts)</code> 存入 <code>self._make_ui_token(...)</code>（单页切换，附「返回首页 / 刷新」），也可以维护轻量的每页累计预览，只要满足单条 Telegram 消息不超过 <code>TG_TEXT_LIMIT</code>（4000 字符）即可。</li>
+    <li id="haVZciJO"><code>bridge/web/red_packet.html</code> 内的具体 CSS 微调、微交互过渡（如「開」按钮点击时的轻微缩放/旋转与 <code>prefers-reduced-motion</code> 降级）、以及 Telegram <code>BackButton</code> 在「封面 ↔ 详情」子视图切换时的联动逻辑。</li>
+    <li id="TEZediTo">如果 <code>README.md</code> 或帮助文档适合补充一句红包能力说明，可在实现末期一并微调（无需变更 Bot 命令菜单，因未新增斜杠命令）。</li>
+  </ul>
+  <h2 id="qxHKzMgf">8. 测试与验证计划</h2>
+  <ul id="06KLmBVi">
+    <li id="mtPn1cpr"><b><code>tests/fakes.py</code> 扩展</b>：在 <code>FakeWeChatDaemon</code> 中新增 <code>GET /accounts/{acc}/messages/{id}/red-packet</code>（支持 <code>detail</code>、<code>offset</code>、<code>beforeTimestamp</code>、<code>limit</code>、非法分页返回 400 以及模拟 <code>skips_cover()</code>）与 <code>POST /accounts/{acc}/messages/{id}/red-packet/open</code>，并可配置返回 <code>done</code> / <code>settled</code> / <code>refused</code> / <code>unknown</code>、任意 HTTP 错误码或模拟传输超时。</li>
+    <li id="4qX6Jh-x">
+      <b>新增 <code>tests/test_red_packets.py</code></b>（纯单元测试 + 异步端到端测试）：
+      <ul>
+        <li id="6poFJHB7"><code>store.py</code>：<code>red_packet_id</code> 铸造、幂等、按 <code>(wx_thread, wx_server)</code> 回填与 <code>prune()</code> 裁剪。</li>
+        <li id="nRTrWEQL"><code>wechat.py</code>：<code>is_red_packet_message</code> / <code>is_ordinary_red_packet</code>、<code>red_packet()</code> query 组装、<code>open_red_packet()</code> 失败不重试验证。</li>
+        <li id="6JPkTaJX">按钮生成矩阵：单聊收到/发出、群聊收到/自己发出、专属红包（自己/他人）、已结算状态、<code>unknown</code> 状态、<code>_red_packet_uncertain</code> 态、企业红包（不挂按钮）、有/无 <code>WEB_APP_URL</code> 切换。</li>
+        <li id="iTcDaSIg">Bot 一键拆开：<code>done</code>（刷新原消息 + 回复金额与按钮）、<code>settled</code>、4 种 <code>refusal</code>（<code>real_name_required</code> / <code>intercepted</code> / <code>phone_required</code> / <code>other</code>）、发前拒绝保留按钮（含 <code>502 red_packet_status_unavailable</code>、<code>503 service_stopping</code>、<code>403</code>、<code>404</code>）、发后不确定转 <code>unknown</code>（含传输超时与非白名单 <code>500</code>/<code>504</code>，验证隐藏拆红包按钮且绝不重试）、并发防重入、重启后凭 <code>rpid</code> / <code>msgmap</code> 兜底正常拆开。</li>
+        <li id="8euCEThp">纯 Bot 查看详情、时间格式化与分页：封面态、详情态、<code>rp_detail</code>、<code>rp_more</code> 分页及 <code>rpr:</code> 刷新恢复可拆或切终态。</li>
+        <li id="bqIRgnJQ"><code>message.updated</code>：手机端拆开或过期推送 <code>payment_status_changed</code> 后，原桥接消息文本与按钮自动刷新（含正文不变仅按钮变更的 <code>MessageNotModifiedError</code> 场景）。</li>
+        <li id="FUR8QYML">Mini App 路由与鉴权（<code>aiohttp</code> 测试客户端）：<code>startapp=p_&lt;rpid&gt;</code>、<code>/red-packet/{eid}?sig=</code>、<code>initData</code> 校验（非 owner 403）、<code>inspect</code> / <code>detail</code> / <code>more</code> / <code>open</code>（共享 <code>_red_packet_busy</code> 锁、拆开后同步刷新原 TG 消息、<code>open -&gt; unknown</code> 跨端切原消息按钮、后续 <code>inspect -&gt; canOpen</code> 跨端恢复按钮）、<code>/avatar/{uid}</code> 严格白名单与 ticket 校验。</li>
+      </ul>
+    </li>
+    <li id="KRctiQfi"><b>视觉与浏览器实测</b>：运行全套 <code>pytest</code> 后，启动本地测试服务并在桌面宽屏与手机窄屏（390px）下渲染 <code>red_packet.html</code> 的浅色/深色主题及封面/详情/风控/未知回执状态，实图核对无裁切、无重叠、对比度达标、数字对齐。</li>
+  </ul>
+</doc>
+
