@@ -708,6 +708,9 @@ class CommandsMixin:
         if str(action).startswith("tx_"):
             await self.on_transfer_ui(event, payload)
             return
+        if str(action).startswith("rp_"):
+            await self.on_red_packet_ui(event, payload)
+            return
         if action == "cancel":
             self._link_wait = None
             cb_chat = payload.get("chat_id") or getattr(event, "chat_id", None)

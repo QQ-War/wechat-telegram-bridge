@@ -119,6 +119,7 @@ from .labels import LabelsMixin
 from .login import LoginMixin
 from .mem import maybe_trim_memory
 from .moments import MomentsMixin
+from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
 from .store import Store
 from .stt import CloudflareWhisperClient, STTError
 from .transfers import TransfersMixin
@@ -146,7 +147,9 @@ from .wechat import (
     is_call_record_message,
     is_group_id,
     is_group_note_message,
+    is_ordinary_red_packet,
     is_pat_message,
+    is_red_packet_message,
     is_sticker_message,
     is_transfer_message,
 )
@@ -254,7 +257,7 @@ def _extract_action_service_msg_ids(
     return ids if ids else ([] if saw_service else fallback_ids)
 
 
-class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, ForwardsMixin, CallsMixin, CommandsMixin, LoginMixin):
+class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, CallsMixin, CommandsMixin, LoginMixin):
     def __init__(self, cfg: Config, *, user_client: object = _UNSET, bot_client: object = _UNSET):
         self.cfg = cfg
         self._init_login()
@@ -354,6 +357,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             if b.voice_stt_enabled else None)
         self._transcribing_voices: set[tuple[int, int]] = set()
         self._transfer_busy: set[str] = set()
+        self._red_packet_busy: set[str] = set()
+        self._red_packet_uncertain: set[str] = set()
         self._ui_tokens: dict[str, dict] = {}
         self._delivering_wx_msgs: set[str] = set()
         self._self_sent_user_msgs: OrderedDict[tuple[int, int], float] = OrderedDict()
@@ -686,6 +691,18 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         if data.startswith(b"txnoop:"):
             await event.answer("正在处理中，请稍候…")
+            return
+        if data.startswith(b"rpo:"):
+            await self._on_red_packet_open_callback(event, data[4:].decode("utf-8", errors="ignore"))
+            return
+        if data.startswith(b"rpv:"):
+            await self._on_red_packet_view_callback(event, data[4:].decode("utf-8", errors="ignore"))
+            return
+        if data.startswith(b"rpr:"):
+            await self._on_red_packet_refresh_callback(event, data[4:].decode("utf-8", errors="ignore"))
+            return
+        if data.startswith(b"rpnoop:"):
+            await event.answer("正在拆开中，请稍候…")
             return
         if data.startswith(b"ui:"):
             await self._on_ui_callback(event, data[3:].decode("utf-8", errors="ignore"))
@@ -2664,6 +2681,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 gn_buttons = self._group_note_buttons(msg) if is_group_note else None
                 is_transfer = is_transfer_message(msg)
                 tx_buttons = await self._transfer_buttons(msg) if is_transfer else None
+                is_red_packet = is_ordinary_red_packet(msg)
+                rp_buttons = await self._red_packet_buttons(msg) if is_red_packet else None
                 is_channels = t == APP and msg.get("appMessageType") == APP_CHANNELS
                 is_chat_history = t == APP and msg.get("appMessageType") in (APP_FORWARDED, APP_BIG_XML)
                 parsed_hist = self._parse_chat_history(msg) if is_chat_history else None
@@ -3206,7 +3225,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     else:
                         parts = format_chat_history_chunks(parsed_hist, header=header, prefix=prefix)
                 else:
-                    buttons = card_buttons or gn_buttons or tx_buttons
+                    buttons = card_buttons or gn_buttons or tx_buttons or rp_buttons
                     text = header + prefix + self._body(msg) + channels_err_note
                     parts = _chunks(text)
                 try:
@@ -3218,7 +3237,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             link_preview=False,
                         ))
                 except errors.RPCError as e:
-                    if _dead_chat(e) or _topic_gone(e) or not ((is_link or is_contact_card or is_chat_history or is_group_note or is_transfer) and buttons):
+                    if _dead_chat(e) or _topic_gone(e) or not ((is_link or is_contact_card or is_chat_history or is_group_note or is_transfer or is_red_packet) and buttons):
                         raise
                     out.clear()
                     if is_link:
@@ -3383,6 +3402,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             elif is_transfer_message(msg):
                 edit_buttons = await self._transfer_buttons(msg)
                 update_buttons = True  # explicitly clear stale buttons once settled
+            elif is_red_packet_message(msg):
+                rp_summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+                if str(rp_summary.get("status") or "").strip() in SETTLED_RED_PACKET_STATUSES:
+                    self._red_packet_uncertain.discard(str(message_id))
+                edit_buttons = await self._red_packet_buttons(msg)
+                update_buttons = True
             else:
                 edit_buttons = None
                 update_buttons = False
@@ -3394,6 +3419,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             try:
                 edited = await self.bot.edit_message(chat_id, msg_id, part, **kw_edit)
             except errors.MessageNotModifiedError:
+                if update_buttons and is_last_existing:
+                    try:
+                        await self.bot.edit_message(chat_id, msg_id, None, buttons=edit_buttons)
+                    except errors.MessageNotModifiedError:
+                        pass
+                    except Exception as e:
+                        log.debug("Could not update buttons on %s/%s: %s", chat_id, msg_id, e)
                 continue
             except Exception as e:
                 log.info("Could not update Telegram message %s/%s for WeChat %s: %s", chat_id, msg_id, message_id, e)

@@ -6,8 +6,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import httpx
 
+from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
+from bridge.core import Bridge
+from bridge.red_packets import (
+    format_cents,
+    format_claim_time,
+    is_pre_send_open_error,
+)
 from bridge.store import Store
 from bridge.wechat import (
     WeChatClient,
@@ -15,7 +24,11 @@ from bridge.wechat import (
     is_ordinary_red_packet,
     is_red_packet_message,
 )
-from tests.fakes import ACC, FakeDaemon
+from tests.fakes import ACC, FakeBot, FakeDaemon, FakeUser, _CallbackEvent
+
+BOB = "wxid_bob"
+ALICE = "wxid_alice"
+ROOM = "room@chatroom"
 
 
 class RedPacketStoreAndClientTests(unittest.IsolatedAsyncioTestCase):
@@ -165,6 +178,489 @@ class RedPacketStoreAndClientTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(timeout_attempts, 1)
         finally:
             await wx2.close()
+
+
+class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cfg = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
+            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            Path(self.tmp.name) / "config.toml",
+        )
+        self.daemon = FakeDaemon()
+        self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        self.b.wx._read_retry_delays = ()
+        self.b.wx._poll_initial_delay = 0.0
+        self.b._bot_pair_wait = 0.0
+        self.b.bot_input = object()
+        self.b.bot_me = SimpleNamespace(id=777, username="mybot")
+        self.b.owner_id = 999
+        self.b.wx_ready = True
+        self.b.tg_ready.set()
+        self.b._self_wxid = "wxid_me"
+        await self.b.wx.resolve_account()
+
+        self.daemon.add_thread(BOB, "小王", kind="direct")
+        self.daemon.add_contact(BOB, "小王", relation="friend")
+        self.daemon.add_thread(ALICE, "老李", kind="direct")
+        self.daemon.add_contact(ALICE, "老李", relation="friend")
+        self.daemon.add_thread(ROOM, "读书群", kind="group")
+        self.daemon.group_members[ROOM] = [
+            {"id": "wxid_me", "displayName": "我"},
+            {"id": BOB, "displayName": "小王"},
+            {"id": ALICE, "displayName": "老李"},
+        ]
+
+        self.daemon.add_message("init_bob", BOB, "你好", sender=BOB)
+        await self.b.handle_event({"cursor": "1", "kind": "message.committed",
+                                   "data": {"messageId": "init_bob", "threadId": BOB, "origin": "live"}})
+        self.bob_chat = self.b.store.chat_for_thread(BOB)
+
+        self.daemon.add_message("init_room", ROOM, "大家好", sender=BOB)
+        await self.b.handle_event({"cursor": "2", "kind": "message.committed",
+                                   "data": {"messageId": "init_room", "threadId": ROOM, "origin": "live"}})
+        self.room_chat = self.b.store.chat_for_thread(ROOM)
+
+    async def asyncTearDown(self):
+        await self.b.close()
+        self.b.store.db.close()
+        self.tmp.cleanup()
+
+    def _add_rp(
+        self,
+        mid: str,
+        thread_id: str,
+        *,
+        scene: str = "ordinary",
+        status: str = "unopened",
+        direction: str = "incoming",
+        sender: str | None = None,
+        greeting: str = "恭喜发财，大吉大利",
+        recipient_id: str | None = None,
+        server: str = "7001",
+    ) -> dict:
+        summary: dict = {"kind": "red_packet", "scene": scene, "status": status, "greeting": greeting}
+        if recipient_id:
+            summary["recipientId"] = recipient_id
+        self.daemon.add_message(
+            mid,
+            thread_id,
+            body="",
+            type_=49,
+            appMessageType=2001,
+            direction=direction,
+            sender=sender or ("wxid_me" if direction == "outgoing" else BOB),
+            server=server,
+            summary=summary,
+        )
+        return self.daemon.messages[mid]
+
+    @staticmethod
+    def _flat_buttons(buttons) -> list:
+        return [btn for row in (buttons or []) for btn in row]
+
+    @staticmethod
+    def _btn_data(btn) -> bytes:
+        if hasattr(btn, "type") and hasattr(btn.type, "data"):
+            return btn.type.data
+        if hasattr(btn, "button") and hasattr(btn.button, "data"):
+            return btn.button.data
+        return btn.data
+
+    @staticmethod
+    def _btn_url(btn) -> str | None:
+        if hasattr(btn, "type") and hasattr(btn.type, "url"):
+            return btn.type.url
+        if hasattr(btn, "button") and hasattr(btn.button, "url"):
+            return btn.button.url
+        return getattr(btn, "url", None)
+
+    def test_helpers_cents_claim_time_and_pre_send_classification(self):
+        self.assertEqual(format_cents(0), "¥0.00")
+        self.assertEqual(format_cents(888), "¥8.88")
+        self.assertEqual(format_cents(5), "¥0.05")
+        self.assertEqual(format_cents(-120), "-¥1.20")
+
+        # Epoch seconds same day vs different day in UTC+8, plus preformatted text pass-through.
+        now = 1765584000.0  # 2025-12-13 08:00:00 +08:00
+        self.assertEqual(format_claim_time(str(int(now) + 3900), now=now), "09:05")
+        self.assertEqual(format_claim_time(str(int(now) - 86400), now=now), "12-12 08:00")
+        self.assertEqual(format_claim_time("昨天 21:30", now=now), "昨天 21:30")
+        self.assertEqual(format_claim_time(""), "")
+
+        # Pre-send vs post-send error classification.
+        self.assertTrue(is_pre_send_open_error(WeChatError(403, "forbidden")))
+        self.assertTrue(is_pre_send_open_error(WeChatError(404, "not_found")))
+        self.assertTrue(is_pre_send_open_error(WeChatError(409, "red_packet_target_unavailable")))
+        self.assertTrue(is_pre_send_open_error(WeChatError(502, "red_packet_status_unavailable")))
+        self.assertTrue(is_pre_send_open_error(WeChatError(503, "service_stopping")))
+        self.assertTrue(is_pre_send_open_error(WeChatError(503, "media_disconnected")))
+        self.assertFalse(is_pre_send_open_error(WeChatError(500, "internal_error")))
+        self.assertFalse(is_pre_send_open_error(WeChatError(502, "bad_gateway")))
+        self.assertFalse(is_pre_send_open_error(WeChatError(504, "gateway_timeout")))
+        self.assertFalse(is_pre_send_open_error(httpx.ReadTimeout("timeout")))
+
+    async def test_button_matrix_with_and_without_webapp(self):
+        # 1) Enterprise red packet -> no buttons
+        m_ent = self._add_rp("rp_ent", ROOM, scene="enterprise", status="unknown", server="7101")
+        self.assertIsNone(await self.b._red_packet_buttons(m_ent))
+
+        # 2) Direct incoming unopened (pure Bot) -> [拆红包, 查看详情] inline in one row
+        m_in = self._add_rp("rp_in", BOB, status="unopened", server="7102")
+        btns = await self.b._red_packet_buttons(m_in)
+        self.assertEqual(len(btns), 1)
+        self.assertEqual([b.text for b in btns[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertTrue(self._btn_data(btns[0][0]).startswith(b"rpo:"))
+        self.assertTrue(self._btn_data(btns[0][1]).startswith(b"rpv:"))
+        self.assertLessEqual(len(self._btn_data(btns[0][0])), 64)
+
+        # 3) Direct incoming with status == "unknown" -> still openable
+        m_unk = self._add_rp("rp_unk", BOB, status="unknown", server="7103")
+        btns_unk = await self.b._red_packet_buttons(m_unk)
+        self.assertEqual([b.text for b in btns_unk[0]], ["🧧 拆红包", "📋 查看详情"])
+
+        # 4) Direct outgoing -> view-only
+        m_out_direct = self._add_rp("rp_out_d", BOB, status="unopened", direction="outgoing", server="7104")
+        btns_od = await self.b._red_packet_buttons(m_out_direct)
+        self.assertEqual([b.text for b in btns_od[0]], ["🧧 查看红包详情"])
+
+        # 5) Group outgoing (lucky draw sent by self) -> openable!
+        m_out_grp = self._add_rp("rp_out_g", ROOM, status="unopened", direction="outgoing", server="7105")
+        btns_og = await self.b._red_packet_buttons(m_out_grp)
+        self.assertEqual([b.text for b in btns_og[0]], ["🧧 拆红包", "📋 查看详情"])
+
+        # 6) Exclusive red packet for someone else vs for self
+        m_excl_other = self._add_rp("rp_ex_o", ROOM, status="unopened", recipient_id=ALICE, server="7106")
+        self.assertEqual([b.text for b in (await self.b._red_packet_buttons(m_excl_other))[0]], ["🧧 查看红包详情"])
+        m_excl_me = self._add_rp("rp_ex_m", ROOM, status="unopened", recipient_id="wxid_me", server="7107")
+        self.assertEqual([b.text for b in (await self.b._red_packet_buttons(m_excl_me))[0]], ["🧧 拆红包", "📋 查看详情"])
+
+        # 7) Settled (opened / all_opened / expired) -> view-only
+        for st in ("opened", "all_opened", "expired"):
+            m_st = self._add_rp(f"rp_{st}", ROOM, status=st, server=f"71{st}")
+            self.assertEqual([b.text for b in (await self.b._red_packet_buttons(m_st))[0]], ["🧧 查看红包详情"])
+
+        # 8) With web_app enabled -> [拆红包] stays inline callback, [查看详情] / [查看红包详情] become URL buttons
+        async def _noop():
+            return None
+        self.b.web_app = SimpleNamespace(
+            red_packet_link=lambda rpid: f"https://t.me/mybot/app?startapp=p_{rpid}",
+            stop=_noop,
+        )
+        btns_web = await self.b._red_packet_buttons(m_in)
+        self.assertEqual([b.text for b in btns_web[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertTrue(self._btn_data(btns_web[0][0]).startswith(b"rpo:"))
+        self.assertIsNotNone(self._btn_url(btns_web[0][1]))
+        self.assertIn("?startapp=p_", self._btn_url(btns_web[0][1]))
+
+        # 9) Uncertain state -> [刷新状态] + [查看详情] (hides 拆红包)
+        self.b._red_packet_uncertain.add("rp_in")
+        btns_unc = await self.b._red_packet_buttons(m_in)
+        self.assertEqual([b.text for b in btns_unc[0]], ["🔄 刷新状态", "📋 查看详情"])
+        self.assertTrue(self._btn_data(btns_unc[0][0]).startswith(b"rpr:"))
+        self.assertIn("?startapp=p_", self._btn_url(btns_unc[0][1]))
+
+    async def test_one_click_open_done_syncs_message_and_replies_with_receipt(self):
+        long_mid = "bXNnXzA6TXNnXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmOjAwMDAx"
+        self._add_rp(long_mid, ROOM, status="unopened", greeting="发个红包", server="7201")
+        async def _noop():
+            return None
+        self.b.web_app = SimpleNamespace(
+            red_packet_link=lambda rpid: f"https://t.me/mybot/app?startapp=p_{rpid}",
+            stop=_noop,
+        )
+        await self.b.handle_event({"cursor": "10", "kind": "message.committed",
+                                   "data": {"messageId": long_mid, "threadId": ROOM, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        self.assertEqual([b.text for b in self._flat_buttons(bridged.kwargs["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+        self.assertLessEqual(len(open_cb), 64)
+        # Never calls GET /red-packet automatically on arrival.
+        self.assertEqual(self.daemon.red_packet_inspects, [])
+
+        self.daemon.red_packet_open_results[long_mid] = {
+            "messageId": long_mid,
+            "outcome": "done",
+            "sent": True,
+            "kind": "lucky_draw",
+            "redPacketStatus": "opened",
+            "senderName": "小王",
+            "wishing": "发个红包",
+            "systemMessage": "你领取了小王的红包",
+            "detail": {
+                "amountCents": 888,
+                "receivedCount": 2,
+                "receivedAmountCents": 1888,
+                "totalCount": 5,
+                "totalAmountCents": 2000,
+                "changeWording": "已存入零钱，可直接消费",
+                "records": [
+                    {"recipientName": "老李", "amountCents": 1000, "gameTips": "手气最佳"},
+                    {"recipientName": "我", "amountCents": 888},
+                ],
+                "nextOffset": None,
+                "beforeTimestamp": None,
+            },
+        }
+        ev = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev)
+
+        self.assertEqual(self.daemon.red_packet_opens, [long_mid])
+        self.assertIn("¥8.88", ev.answers[-1][0])
+        # Original bridged message updated in place: status becomes 已领取 and buttons become view-only Mini App URL.
+        last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[2] is not None)
+        self.assertIn("已领取", last_edit[2])
+        self.assertEqual([b.text for b in self._flat_buttons(last_edit[3]["buttons"])], ["🧧 查看红包详情"])
+        # Reply card shows claimed amount, change wording, progress, and Mini App full-detail button.
+        reply = self.b.bot.sent[-1]
+        self.assertEqual(reply.kwargs.get("reply_to"), bridged.id)
+        self.assertIn("¥8.88", reply.text)
+        self.assertIn("已存入零钱", reply.text)
+        self.assertIn("2/5", reply.text)
+        self.assertEqual([b.text for b in self._flat_buttons(reply.kwargs["buttons"])], ["📋 查看完整领取记录"])
+
+    async def test_open_refused_pre_send_error_and_post_send_unknown_then_refresh(self):
+        mid = "rp_err_flow"
+        self._add_rp(mid, BOB, status="unopened", server="7301")
+        await self.b.handle_event({"cursor": "20", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": BOB, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+
+        # 1) Refused (real_name_required) -> restores [拆红包, 查看详情] and sends guidance
+        self.daemon.red_packet_open_results[mid] = {
+            "messageId": mid,
+            "outcome": "refused",
+            "sent": True,
+            "refusal": "real_name_required",
+            "errorMessage": "需先实名认证",
+        }
+        ev1 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev1)
+        self.assertIn("实名认证", self.b.bot.sent[-1].text)
+        self.assertEqual([b.text for b in self._flat_buttons(self.b.bot.edited[-1][3]["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+
+        # 2) Pre-send 502 red_packet_status_unavailable -> restores [拆红包, 查看详情] (NOT uncertain)
+        self.daemon.red_packet_open_errors[mid] = (502, "red_packet_status_unavailable")
+        ev2 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev2)
+        self.assertNotIn(mid, self.b._red_packet_uncertain)
+        self.assertEqual([b.text for b in self._flat_buttons(self.b.bot.edited[-1][3]["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+
+        # 3) Post-send ReadTimeout -> switches to uncertain ([刷新状态, 查看详情]), NEVER retries
+        opens_before = len(self.daemon.red_packet_opens)
+        self.daemon.red_packet_open_errors[mid] = httpx.ReadTimeout("lost reply")
+        ev3 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev3)
+        self.assertEqual(len(self.daemon.red_packet_opens), opens_before + 1)
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        unc_btns = self._flat_buttons(self.b.bot.edited[-1][3]["buttons"])
+        self.assertEqual([b.text for b in unc_btns], ["🔄 刷新状态", "📋 查看详情"])
+        self.assertIn("未收到微信回执", self.b.bot.sent[-1].text)
+
+        # 4) Clicking [刷新状态] (`rpr:`) when WeChat confirms still openable -> restores [拆红包, 查看详情]
+        refresh_cb = self._btn_data(unc_btns[0])
+        self.daemon.red_packet_views[mid] = {
+            "messageId": mid,
+            "kind": "direct",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": False,
+            "isSender": False,
+            "senderName": "小王",
+            "wishing": "恭喜发财，大吉大利",
+            "detail": None,
+        }
+        ev4 = _CallbackEvent(999, refresh_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev4)
+        self.assertNotIn(mid, self.b._red_packet_uncertain)
+        self.assertEqual([b.text for b in self._flat_buttons(self.b.bot.edited[-1][3]["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+
+        # 5) Ambiguous 500 internal_error -> ALSO enters uncertain state
+        self.daemon.red_packet_open_errors[mid] = (500, "internal_error")
+        ev5 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev5)
+        self.assertIn(mid, self.b._red_packet_uncertain)
+        self.assertEqual([b.text for b in self._flat_buttons(self.b.bot.edited[-1][3]["buttons"])], ["🔄 刷新状态", "📋 查看详情"])
+
+    async def test_pure_bot_view_cover_detail_pagination_and_message_updated_sync(self):
+        mid = "rp_grp_pages"
+        self._add_rp(mid, ROOM, status="unopened", server="7401")
+        await self.b.handle_event({"cursor": "30", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": ROOM, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        view_cb = self._btn_data(bridged.kwargs["buttons"][0][1])
+
+        # Cover with canOpen=True, canViewDetails=True, detail=None
+        self.daemon.red_packet_views[mid] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "wishing": "大家快来抢",
+            "detail": None,
+        }
+        self.daemon.red_packet_details[(mid, 0, "")] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "wishing": "大家快来抢",
+            "detail": {
+                "amountCents": 0,
+                "receivedCount": 1,
+                "receivedAmountCents": 500,
+                "totalCount": 3,
+                "totalAmountCents": 0,
+                "records": [{"recipientName": "老李", "amountCents": 500, "receivedAtText": "10:01"}],
+                "nextOffset": 1,
+                "beforeTimestamp": "cursor_p2",
+            },
+        }
+        self.daemon.red_packet_details[(mid, 1, "cursor_p2")] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "all_opened",
+            "canOpen": False,
+            "canViewDetails": True,
+            "isSender": False,
+            "senderName": "小王",
+            "wishing": "大家快来抢",
+            "detail": {
+                "amountCents": 0,
+                "receivedCount": 3,
+                "receivedAmountCents": 1500,
+                "totalCount": 3,
+                "totalAmountCents": 1500,
+                "records": [{"recipientName": "张三", "amountCents": 700, "gameTips": "手气最佳"}],
+                "nextOffset": None,
+                "beforeTimestamp": None,
+            },
+        }
+
+        ev_cover = _CallbackEvent(999, view_cb, chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_cover)
+        cover_msg = self.b.bot.sent[-1]
+        self.assertIn("大家快来抢", cover_msg.text)
+        cover_btns = self._flat_buttons(cover_msg.kwargs["buttons"])
+        self.assertIn("📜 查看领取记录", [b.text for b in cover_btns])
+        detail_tok = next(self._btn_data(b) for b in cover_btns if b.text == "📜 查看领取记录")
+
+        # Click 查看领取记录 -> page 1 with next button
+        ev_det = _CallbackEvent(999, detail_tok, chat_id=self.room_chat, msg_id=cover_msg.id)
+        await self.b.on_bot_callback(ev_det)
+        det_text, det_kw = ev_det.edits[-1]
+        self.assertIn("老李", det_text)
+        self.assertIn("¥5.00", det_text)
+        next_tok = next(self._btn_data(b) for b in self._flat_buttons(det_kw["buttons"]) if "下一页" in b.text)
+
+        # Click 下一页 -> page 2 with item #2 and 手气最佳
+        ev_more = _CallbackEvent(999, next_tok, chat_id=self.room_chat, msg_id=cover_msg.id)
+        await self.b.on_bot_callback(ev_more)
+        more_text, _ = ev_more.edits[-1]
+        self.assertIn("2. 张三", more_text)
+        self.assertIn("手气最佳", more_text)
+
+        # message.updated (payment_status_changed from phone) updates original bridged message text & buttons
+        self.daemon.messages[mid]["summary"]["status"] = "expired"
+        await self.b.handle_event({"cursor": "31", "kind": "message.updated",
+                                   "data": {"messageId": mid, "threadId": ROOM, "change": "payment_status_changed"}})
+        upd_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertIn("已过期", upd_edit[2])
+        self.assertEqual([b.text for b in self._flat_buttons(upd_edit[3]["buttons"])], ["🧧 查看红包详情"])
+
+    async def test_open_guardrails_auth_busy_403_404_settled_and_pruned_rpid_fallback(self):
+        mid = "rp_guard"
+        self._add_rp(mid, BOB, status="unopened", server="7501")
+        await self.b.handle_event({"cursor": "40", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": BOB, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+
+        # Non-owner blocked
+        ev_other = _CallbackEvent(12345, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_other)
+        self.assertTrue(ev_other.answers[-1][1])
+        self.assertEqual(self.daemon.red_packet_opens, [])
+
+        # Busy guard prevents duplicate in-flight open
+        self.b._red_packet_busy.add(mid)
+        try:
+            ev_busy = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+            await self.b.on_bot_callback(ev_busy)
+            self.assertIn("拆开中", ev_busy.answers[-1][0])
+            self.assertEqual(self.daemon.red_packet_opens, [])
+        finally:
+            self.b._red_packet_busy.discard(mid)
+
+        # 403 insufficient_scope & 404 old daemon
+        self.daemon.red_packet_open_errors[mid] = (403, "insufficient_scope")
+        ev_403 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_403)
+        self.assertIn("admin", self.b.bot.sent[-1].text)
+
+        self.daemon.red_packet_open_errors[mid] = (404, "not_found")
+        ev_404 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_404)
+        self.assertIn("4.7.0", self.b.bot.sent[-1].text)
+
+        # Pruned red_packets table row still resolves via msgmap fallback and handles settled outcome
+        self.daemon.red_packet_open_errors.pop(mid)
+        self.b.store.db.execute("DELETE FROM red_packets")
+        self.daemon.red_packet_open_results[mid] = {
+            "messageId": mid,
+            "outcome": "settled",
+            "sent": False,
+            "redPacketStatus": "all_opened",
+            "statusMessage": "手慢了，红包派完了",
+        }
+        ev_settled = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev_settled)
+        self.assertIn("派完了", self.b.bot.sent[-1].text)
+        last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
+        self.assertIn("已领完", last_edit[2])
+        self.assertEqual([b.text for b in self._flat_buttons(last_edit[3]["buttons"])], ["🧧 查看红包详情"])
+
+    async def test_message_updated_button_only_refresh_on_not_modified(self):
+        from telethon import errors as tg_errors
+
+        mid = "rp_notmod"
+        self._add_rp(mid, BOB, status="unopened", server="7601")
+        await self.b.handle_event({"cursor": "50", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": BOB, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+
+        orig_edit = self.b.bot.edit_message
+        btn_only_calls = []
+
+        async def flaky_edit(chat, msg_id, text=None, **kw):
+            if text is not None:
+                raise tg_errors.MessageNotModifiedError(request=None)
+            btn_only_calls.append((chat, msg_id, kw.get("buttons")))
+            return await orig_edit(chat, msg_id, text, **kw)
+
+        self.b.bot.edit_message = flaky_edit
+        try:
+            await self.b.handle_event({"cursor": "51", "kind": "message.updated",
+                                       "data": {"messageId": mid, "threadId": BOB, "change": "payment_status_changed"}})
+            self.assertEqual(len(btn_only_calls), 1)
+            self.assertEqual(btn_only_calls[0][1], bridged.id)
+            self.assertEqual([b.text for b in self._flat_buttons(btn_only_calls[0][2])], ["🧧 拆红包", "📋 查看详情"])
+        finally:
+            self.b.bot.edit_message = orig_edit
 
 
 if __name__ == "__main__":
