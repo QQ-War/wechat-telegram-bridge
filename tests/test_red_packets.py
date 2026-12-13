@@ -317,40 +317,39 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         m_ent = self._add_rp("rp_ent", ROOM, scene="enterprise", status="unknown", server="7101")
         self.assertIsNone(await self.b._red_packet_buttons(m_ent))
 
-        # 2) Direct incoming unopened (pure Bot) -> [拆红包, 查看详情] inline in one row
+        # 2) Direct incoming unopened (pure Bot) -> [拆红包] / [查看详情] stacked in 2 rows
         m_in = self._add_rp("rp_in", BOB, status="unopened", server="7102")
         btns = await self.b._red_packet_buttons(m_in)
-        self.assertEqual(len(btns), 1)
-        self.assertEqual([b.text for b in btns[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in btns], [["🧧 拆红包"], ["📋 查看详情"]])
         self.assertTrue(self._btn_data(btns[0][0]).startswith(b"rpo:"))
-        self.assertTrue(self._btn_data(btns[0][1]).startswith(b"rpv:"))
+        self.assertTrue(self._btn_data(btns[1][0]).startswith(b"rpv:"))
         self.assertLessEqual(len(self._btn_data(btns[0][0])), 64)
 
         # 3) Direct incoming with status == "unknown" -> still openable
         m_unk = self._add_rp("rp_unk", BOB, status="unknown", server="7103")
         btns_unk = await self.b._red_packet_buttons(m_unk)
-        self.assertEqual([b.text for b in btns_unk[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in btns_unk], [["🧧 拆红包"], ["📋 查看详情"]])
 
         # 4) Direct outgoing -> view-only
         m_out_direct = self._add_rp("rp_out_d", BOB, status="unopened", direction="outgoing", server="7104")
         btns_od = await self.b._red_packet_buttons(m_out_direct)
-        self.assertEqual([b.text for b in btns_od[0]], ["🧧 查看红包详情"])
+        self.assertEqual([[b.text for b in row] for row in btns_od], [["🧧 查看红包详情"]])
 
         # 5) Group outgoing (lucky draw sent by self) -> openable!
         m_out_grp = self._add_rp("rp_out_g", ROOM, status="unopened", direction="outgoing", server="7105")
         btns_og = await self.b._red_packet_buttons(m_out_grp)
-        self.assertEqual([b.text for b in btns_og[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in btns_og], [["🧧 拆红包"], ["📋 查看详情"]])
 
         # 6) Exclusive red packet for someone else vs for self
         m_excl_other = self._add_rp("rp_ex_o", ROOM, status="unopened", recipient_id=ALICE, server="7106")
-        self.assertEqual([b.text for b in (await self.b._red_packet_buttons(m_excl_other))[0]], ["🧧 查看红包详情"])
+        self.assertEqual([[b.text for b in row] for row in await self.b._red_packet_buttons(m_excl_other)], [["🧧 查看红包详情"]])
         m_excl_me = self._add_rp("rp_ex_m", ROOM, status="unopened", recipient_id="wxid_me", server="7107")
-        self.assertEqual([b.text for b in (await self.b._red_packet_buttons(m_excl_me))[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in await self.b._red_packet_buttons(m_excl_me)], [["🧧 拆红包"], ["📋 查看详情"]])
 
         # 7) Settled (opened / all_opened / expired) -> view-only
         for st in ("opened", "all_opened", "expired"):
             m_st = self._add_rp(f"rp_{st}", ROOM, status=st, server=f"71{st}")
-            self.assertEqual([b.text for b in (await self.b._red_packet_buttons(m_st))[0]], ["🧧 查看红包详情"])
+            self.assertEqual([[b.text for b in row] for row in await self.b._red_packet_buttons(m_st)], [["🧧 查看红包详情"]])
 
         # 8) With web_app enabled -> [拆红包] stays inline callback, [查看详情] / [查看红包详情] become URL buttons
         async def _noop():
@@ -360,17 +359,17 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
             stop=_noop,
         )
         btns_web = await self.b._red_packet_buttons(m_in)
-        self.assertEqual([b.text for b in btns_web[0]], ["🧧 拆红包", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in btns_web], [["🧧 拆红包"], ["📋 查看详情"]])
         self.assertTrue(self._btn_data(btns_web[0][0]).startswith(b"rpo:"))
-        self.assertIsNotNone(self._btn_url(btns_web[0][1]))
-        self.assertIn("?startapp=p_", self._btn_url(btns_web[0][1]))
+        self.assertIsNotNone(self._btn_url(btns_web[1][0]))
+        self.assertIn("?startapp=p_", self._btn_url(btns_web[1][0]))
 
-        # 9) Uncertain state -> [刷新状态] + [查看详情] (hides 拆红包)
+        # 9) Uncertain state -> [刷新状态] / [查看详情] stacked in 2 rows (hides 拆红包)
         self.b._red_packet_uncertain.add("rp_in")
         btns_unc = await self.b._red_packet_buttons(m_in)
-        self.assertEqual([b.text for b in btns_unc[0]], ["🔄 刷新状态", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in btns_unc], [["🔄 刷新状态"], ["📋 查看详情"]])
         self.assertTrue(self._btn_data(btns_unc[0][0]).startswith(b"rpr:"))
-        self.assertIn("?startapp=p_", self._btn_url(btns_unc[0][1]))
+        self.assertIn("?startapp=p_", self._btn_url(btns_unc[1][0]))
 
     async def test_one_click_open_done_syncs_message_and_replies_with_receipt(self):
         long_mid = "bXNnXzA6TXNnXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmOjAwMDAx"
@@ -501,7 +500,7 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         await self.b.handle_event({"cursor": "30", "kind": "message.committed",
                                    "data": {"messageId": mid, "threadId": ROOM, "origin": "live"}})
         bridged = self.b.bot.sent[-1]
-        view_cb = self._btn_data(bridged.kwargs["buttons"][0][1])
+        view_cb = self._btn_data(bridged.kwargs["buttons"][1][0])
 
         # Cover with canOpen=True, canViewDetails=True, detail=None
         self.daemon.red_packet_views[mid] = {
@@ -1127,7 +1126,7 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ev_to.answers)
         self.assertIn("未收到微信回执", self.b.bot.sent[-1].text)
         unc_edit2 = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
-        self.assertEqual([b.text for b in self._flat(unc_edit2[3]["buttons"])], ["🔄 刷新状态", "📋 查看详情"])
+        self.assertEqual([[b.text for b in row] for row in unc_edit2[3]["buttons"]], [["🔄 刷新状态"], ["📋 查看详情"]])
 
     async def test_uncertain_not_cleared_when_inspect_cannot_confirm_openable_or_detail_only(self):
         mid = "rp_c3_keep"

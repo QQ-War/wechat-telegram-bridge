@@ -435,8 +435,14 @@ class RedPacketsMixin:
 
         if self._is_openable_red_packet(msg):
             if mid in self._red_packet_uncertain:
-                return [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8")), detail_btn("📋 查看详情")]]
-            return [[Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8")), detail_btn("📋 查看详情")]]
+                return [
+                    [Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8"))],
+                    [detail_btn("📋 查看详情")],
+                ]
+            return [
+                [Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8"))],
+                [detail_btn("📋 查看详情")],
+            ]
         return [[detail_btn("🧧 查看红包详情")]]
 
     async def _edit_red_packet_msg_buttons(self, chat_id: int, msg_id: int, buttons) -> None:
@@ -523,9 +529,15 @@ class RedPacketsMixin:
                 if red_packet_status in SETTLED_RED_PACKET_STATUSES and rpid:
                     fallback_btns = [[_fb_det("🧧 查看红包详情")]]
                 elif mid in self._red_packet_uncertain and rpid:
-                    fallback_btns = [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode()), _fb_det("📋 查看详情")]]
+                    fallback_btns = [
+                        [Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode())],
+                        [_fb_det("📋 查看详情")],
+                    ]
                 elif rpid:
-                    fallback_btns = [[Button.inline("🧧 拆红包", f"rpo:{rpid}".encode()), _fb_det("📋 查看详情")]]
+                    fallback_btns = [
+                        [Button.inline("🧧 拆红包", f"rpo:{rpid}".encode())],
+                        [_fb_det("📋 查看详情")],
+                    ]
                 else:
                     fallback_btns = None
                 for target_chat, target_ids in fallback_targets:
@@ -608,9 +620,15 @@ class RedPacketsMixin:
         url = self._red_packet_link_for_rpid(rpid)
         det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode("utf-8"))
         if mid in self._red_packet_uncertain:
-            btns = [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8")), det_btn]]
+            btns = [
+                [Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8"))],
+                [det_btn],
+            ]
         else:
-            btns = [[Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8")), det_btn]]
+            btns = [
+                [Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8"))],
+                [det_btn],
+            ]
         await self._edit_red_packet_msg_buttons(chat_id, msg_id, btns)
 
     # --- callback: persistent `rpo:<rpid>` one-click open -------------------------
@@ -862,13 +880,19 @@ class RedPacketsMixin:
             url = self._red_packet_link_for_rpid(rpid)
             if mid in self._red_packet_uncertain:
                 det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode("utf-8"))
-                nb_btns = [[Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8")), det_btn]]
+                nb_btns = [
+                    [Button.inline("🔄 刷新状态", f"rpr:{rpid}".encode("utf-8"))],
+                    [det_btn],
+                ]
             elif is_settled or not view.get("canOpen"):
                 det_btn = Button.url("🧧 查看红包详情", url) if url else Button.inline("🧧 查看红包详情", f"rpv:{rpid}".encode("utf-8"))
                 nb_btns = [[det_btn]]
             else:
                 det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode("utf-8"))
-                nb_btns = [[Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8")), det_btn]]
+                nb_btns = [
+                    [Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8"))],
+                    [det_btn],
+                ]
             await self._edit_red_packet_msg_buttons(chat_id, msg_id, nb_btns)
 
         detail = view.get("detail") if isinstance(view.get("detail"), dict) else None
