@@ -107,7 +107,8 @@ class StoreHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             st = Store(
                 Path(tmp) / "s.db",
-                max_sent=3, max_msgmap=4, max_articles=2, max_histories=2, max_moment_notices=2, prune_interval=1000,
+                max_sent=3, max_msgmap=4, max_articles=2, max_histories=2, max_red_packets=2,
+                max_moment_notices=2, prune_interval=1000,
             )
             try:
                 for i in range(6):
@@ -120,18 +121,25 @@ class StoreHardeningTests(unittest.TestCase):
                     )
                 aids = [st.article_id(f"https://example.com/{i}") for i in range(5)]
                 hids = [st.history_id(f"hmsg{i}", "t") for i in range(5)]
+                rpids = [st.red_packet_id(f"rpmsg{i}", "t") for i in range(5)]
                 for i in range(5):
                     st.save_moment_notice(f"mn{i}", "10000000000001", f"c{i}", 999, 100 + i, f"n{i}")
 
                 removed = st.prune()
                 self.assertEqual(
                     removed,
-                    {"sent": 3, "msgmap": 3, "tg_fwd_index": 3, "articles": 3, "chat_histories": 3, "moment_notices": 3},
+                    {
+                        "sent": 3, "msgmap": 3, "tg_fwd_index": 3, "articles": 3,
+                        "chat_histories": 3, "red_packets": 3, "moment_notices": 3,
+                    },
                 )
                 # Second prune is an O(log N) fast-path no-op without opening a write transaction
                 self.assertEqual(
                     st.prune(),
-                    {"sent": 0, "msgmap": 0, "tg_fwd_index": 0, "articles": 0, "chat_histories": 0, "moment_notices": 0},
+                    {
+                        "sent": 0, "msgmap": 0, "tg_fwd_index": 0, "articles": 0,
+                        "chat_histories": 0, "red_packets": 0, "moment_notices": 0,
+                    },
                 )
 
                 self.assertFalse(st.is_sent("t", "srv0"))
@@ -148,6 +156,8 @@ class StoreHardeningTests(unittest.TestCase):
                 self.assertEqual(st.article_url(aids[-1]), "https://example.com/4")
                 self.assertIsNone(st.get_history(hids[0]))
                 self.assertIsNotNone(st.get_history(hids[-1]))
+                self.assertIsNone(st.get_red_packet(rpids[0]))
+                self.assertIsNotNone(st.get_red_packet(rpids[-1]))
                 self.assertIsNone(st.get_moment_notice("mn0"))
                 self.assertIsNotNone(st.get_moment_notice("mn4"))
             finally:
