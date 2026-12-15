@@ -436,7 +436,15 @@ def format_red_packet_view_card(
             if can_open:
                 lines += ["", "红包尚未领取，点击下方按钮可直接拆开。"]
             else:
-                lines += ["", _esc(_SETTLED_HINTS.get(status) or "当前无法拆开该红包。")]
+                if view.get("isSender"):
+                    sender_hint = {
+                        "opened": "红包已被领取" if kind == "lucky_draw" else "对方已领取",
+                        "all_opened": "红包已被领完",
+                        "expired": "该红包已超过 24 小时过期",
+                    }.get(status, "当前无法拆开该红包。")
+                    lines += ["", _esc(sender_hint)]
+                else:
+                    lines += ["", _esc(_SETTLED_HINTS.get(status) or "当前无法拆开该红包。")]
 
     buttons: list = []
     primary_row: list = []

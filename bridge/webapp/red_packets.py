@@ -146,7 +146,8 @@ class RedPacketsWebMixin:
         fallback_greeting = ""
         need_sender = not str(out.get("senderUsername") or "").strip()
         need_greeting = not str(out.get("wishing") or "").strip()
-        if need_sender or need_greeting or not thread_id:
+        need_is_sender = out.get("isSender") is None
+        if need_sender or need_greeting or need_is_sender or not thread_id:
             try:
                 msg = await self.bridge.wx.message(wx_msg)
             except Exception:
@@ -155,6 +156,8 @@ class RedPacketsWebMixin:
                 thread_id = str(msg.get("threadId") or thread_id).strip()
                 summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
                 fallback_greeting = str(summary.get("greeting") or "").strip()
+                if need_is_sender:
+                    out["isSender"] = msg.get("direction") == "outgoing"
                 if need_sender:
                     sender = str(msg.get("senderId") or "").strip()
                     if not sender and msg.get("direction") == "outgoing":

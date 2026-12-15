@@ -949,10 +949,15 @@
     return '';
   }
 
-  function settledStatusLabel(status) {
-    if (status === 'opened') return '你已领取该红包';
+  function settledStatusLabel(v, inDetail) {
+    var status = v && v.redPacketStatus;
+    var isSender = !!(v && v.isSender);
+    if (status === 'opened') {
+      if (isSender) return state.isGroup ? '红包已被领取' : '对方已领取';
+      return inDetail ? '红包已被领取' : '你已领取该红包';
+    }
     if (status === 'expired') return '该红包已超过 24 小时过期';
-    if (status === 'all_opened') return '手慢了，红包派完了';
+    if (status === 'all_opened') return isSender ? '红包已被领完' : '手慢了，红包派完了';
     return '';
   }
 
@@ -1388,7 +1393,7 @@
     flap.appendChild(el('h1', 'cover-wishing', wishing));
 
     if (!v.canOpen) {
-      var coverHint = settledStatusLabel(v.redPacketStatus);
+      var coverHint = settledStatusLabel(v, false);
       if (coverHint) {
         flap.appendChild(el('p', 'cover-sub', coverHint));
       }
@@ -1486,7 +1491,7 @@
       amtBlock.appendChild(amtVal);
       hero.appendChild(amtBlock);
     } else if (!v.canOpen) {
-      var detailHint = settledStatusLabel(v.redPacketStatus);
+      var detailHint = settledStatusLabel(v, true);
       if (detailHint) {
         hero.appendChild(el('div', 'detail-status-hint', detailHint));
       }
