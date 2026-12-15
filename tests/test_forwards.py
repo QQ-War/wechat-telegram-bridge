@@ -3291,7 +3291,7 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.daemon.item_media[("m_v46_hist", "3")] = [
             {"id": "a_hv_big", "itemId": "3", "kind": "video", "state": "pending",
-             "variant": "normal", "retryable": True, "advertisedByteLength": 500 * 1024 * 1024},
+             "variant": "normal", "retryable": True, "advertisedByteLength": 600 * 1024 * 1024},
         ]
 
         hid = self.b.store.history_id("m_v46_hist", "wxid_alice", "88102")
