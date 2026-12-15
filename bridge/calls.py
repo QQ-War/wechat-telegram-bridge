@@ -804,8 +804,11 @@ class CallsMixin:
 
     def _render_invite(self, inv: dict) -> tuple[str, list | None]:
         web = self.web_app
-        if inv.get("call_type") == "video":
+        ctype = inv.get("call_type")
+        if ctype == "video":
             title = "📹 <b>微信群视频通话邀请</b>"
+        elif ctype == "voice":
+            title = "📞 <b>微信群语音通话邀请</b>"
         elif web is not None and web.can_video(True):
             title = "📞 <b>微信群通话邀请</b>"
         else:

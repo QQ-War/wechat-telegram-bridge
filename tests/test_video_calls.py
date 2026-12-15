@@ -1013,7 +1013,13 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.add_contact("wxid_b", "Bob", remark="老鲍", nickname="Bob")
         self.b._self_wxid = "wxid_me"
 
-        # 1) Video conference invitation uses video invite title; unspecified v3 invite uses generic group call title
+        # 1) Explicit video/voice conference invitations use exact titles; unspecified invite uses generic group call title
+        await self.b.handle_call_event({"type": "conference.invitations", "invitations": [
+            {"invitationId": "inv-voice", "revision": 1, "groupId": room, "callerId": "wxid_a", "callType": "voice"},
+            {"invitationId": "inv-unspecified", "revision": 1, "groupId": room, "callerId": "wxid_a"},
+        ]})
+        self.assertIn("📞 <b>微信群语音通话邀请</b>", self.b.bot.sent[-2].text)
+        self.assertIn("📞 <b>微信群通话邀请</b>", self.b.bot.sent[-1].text)
         await self.b.handle_call_event({"type": "conference.invitations", "invitations": [
             {"invitationId": "inv-vid", "revision": 1, "groupId": room, "callerId": "wxid_a", "callType": "video"},
         ]})
