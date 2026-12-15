@@ -1533,8 +1533,14 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("auth_required", html)
         # Important #4: doOpen clears stale openResult; cover renders actionError independently and opened without detail
         self.assertIn("state.openResult = null", html)
-        self.assertIn("v.redPacketStatus === 'opened'", html)
+        self.assertIn("settledStatusLabel(v.redPacketStatus)", html)
+        self.assertIn("status === 'opened'", html)
         self.assertNotIn("} else if (state.actionError)", html)
+        # Cover/detail UI never dumps raw English WeChat status/wallet boilerplate (`sent you a Red Packet`,
+        # `Red Packet transferred to Wallet`, `Opened Red Packet from ...`).
+        self.assertNotIn("amount-note", html)
+        self.assertNotIn("amount-sys", html)
+        self.assertNotIn("el('p', 'cover-sub', v.statusMessage)", html)
 
 
 if __name__ == "__main__":

@@ -549,14 +549,6 @@
     font-size: 15px;
     font-weight: 600;
   }
-  .amount-note {
-    font-size: 13px;
-    color: var(--rp-gold-text);
-  }
-  .amount-sys {
-    font-size: 12.5px;
-    color: var(--sub);
-  }
   .detail-status-hint {
     margin-top: 14px;
     font-size: 14px;
@@ -957,9 +949,15 @@
     return '';
   }
 
+  function settledStatusLabel(status) {
+    if (status === 'opened') return '你已领取该红包';
+    if (status === 'expired') return '该红包已超过 24 小时过期';
+    if (status === 'all_opened') return '手慢了，红包派完了';
+    return '';
+  }
+
   function progressLabel(detail) {
     if (!detail) return '';
-    if (detail.headTitle) return String(detail.headTitle);
     var tot = Number(detail.totalCount || 0);
     var rec = Number(detail.receivedCount || 0);
     if (tot > 0) {
@@ -973,6 +971,7 @@
       }
       return '已领取 ' + rec + '/' + tot + ' 个';
     }
+    if (detail.headTitle) return String(detail.headTitle);
     return '';
   }
 
@@ -1388,17 +1387,11 @@
     var wishing = String(v.wishing || state.fallbackGreeting || '恭喜发财，大吉大利').trim();
     flap.appendChild(el('h1', 'cover-wishing', wishing));
 
-    if (v.statusMessage) {
-      flap.appendChild(el('p', 'cover-sub', v.statusMessage));
-    } else if (!v.canOpen && v.redPacketStatus === 'opened') {
-      flap.appendChild(el('p', 'cover-sub', (state.openResult && state.openResult.systemMessage) || '你已领取该红包'));
-    } else if (!v.canOpen && v.redPacketStatus === 'expired') {
-      flap.appendChild(el('p', 'cover-sub', '该红包已超过 24 小时过期'));
-    } else if (!v.canOpen && v.redPacketStatus === 'all_opened') {
-      flap.appendChild(el('p', 'cover-sub', '手慢了，红包派完了'));
-    }
-    if (v.extraMessage && v.extraMessage !== v.statusMessage) {
-      flap.appendChild(el('p', 'cover-sub', v.extraMessage));
+    if (!v.canOpen) {
+      var coverHint = settledStatusLabel(v.redPacketStatus);
+      if (coverHint) {
+        flap.appendChild(el('p', 'cover-sub', coverHint));
+      }
     }
     env.appendChild(flap);
 
@@ -1491,15 +1484,12 @@
       amtVal.appendChild(el('span', 'amount-num', formatYuanParts(ownCents)));
       amtVal.appendChild(el('span', 'amount-unit', '元'));
       amtBlock.appendChild(amtVal);
-      if (det.changeWording) {
-        amtBlock.appendChild(el('div', 'amount-note', det.changeWording));
-      }
-      if (state.openResult && state.openResult.systemMessage && state.openResult.systemMessage !== det.changeWording) {
-        amtBlock.appendChild(el('div', 'amount-sys', state.openResult.systemMessage));
-      }
       hero.appendChild(amtBlock);
-    } else if (v.statusMessage) {
-      hero.appendChild(el('div', 'detail-status-hint', v.statusMessage));
+    } else if (!v.canOpen) {
+      var detailHint = settledStatusLabel(v.redPacketStatus);
+      if (detailHint) {
+        hero.appendChild(el('div', 'detail-status-hint', detailHint));
+      }
     }
 
     var isUnknown = !!(state.openResult && state.openResult.outcome === 'unknown');
