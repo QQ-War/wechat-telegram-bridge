@@ -2443,6 +2443,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     media = Media(card_png, "image/png", "chat-history-card.png")
         elif is_red_packet_message(msg) and self.cfg.bridge.link_card_images:
             media = await self._render_red_packet_card_media(msg)
+        elif is_transfer_message(msg) and self.cfg.bridge.link_card_images:
+            media = await self._render_transfer_card_media(msg)
 
         if is_pat_message(msg):
             # Pats never count as unread in WeChat; stay silent unless another user explicitly patted us.
@@ -2477,6 +2479,16 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 and not self.bot_only
             ):
                 sent_as_user, sent = await self._send_outgoing_red_packet_card_as_user(
+                    chat, thread, prefix, msg, media, reply_to, silent,
+                )
+            elif (
+                outgoing
+                and is_transfer_message(msg)
+                and isinstance(media, Media)
+                and media.filename == "transfer-card.png"
+                and not self.bot_only
+            ):
+                sent_as_user, sent = await self._send_outgoing_transfer_card_as_user(
                     chat, thread, prefix, msg, media, reply_to, silent,
                 )
             else:
@@ -2854,8 +2866,17 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     and isinstance(send_media, Media)
                     and send_media.filename == "red-packet-card.png"
                 )
+                is_rendered_transfer_card = (
+                    is_transfer_message(msg)
+                    and isinstance(send_media, Media)
+                    and send_media.filename == "transfer-card.png"
+                )
                 if isinstance(send_media, Media) and not is_xhs_video and (
-                    is_link or is_chat_history or is_rendered_contact_card or is_rendered_red_packet_card
+                    is_link
+                    or is_chat_history
+                    or is_rendered_contact_card
+                    or is_rendered_red_packet_card
+                    or is_rendered_transfer_card
                 ):
                     f = send_media.tg_file()
                     card_tail = contact_card_caption_tail(summary) if is_rendered_contact_card else ""
@@ -2868,7 +2889,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         else (
                             hist_buttons
                             if is_chat_history
-                            else (rp_buttons if is_rendered_red_packet_card else card_buttons)
+                            else (
+                                rp_buttons
+                                if is_rendered_red_packet_card
+                                else (tx_buttons if is_rendered_transfer_card else card_buttons)
+                            )
                         )
                     )
                     kw = dict(caption=cap_parts[0] or None, parse_mode="html", reply_to=reply,
@@ -3421,6 +3446,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 self._red_packet_uncertain.discard(str(message_id))
             await self._sync_bridged_red_packet_msg(str(message_id), msg)
             return
+        if is_transfer_message(msg):
+            await self._sync_bridged_transfer_msg(str(message_id), msg)
+            return
         dest = self._dest_for_thread(thread_id)
         hit = self.store.tg_msgs_for_wx(thread_id, message_id, msg.get("serverId"), tg_chat=dest[0] if dest else None)
         if not hit:
@@ -3482,9 +3510,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             if is_group_note_message(msg):
                 edit_buttons = self._group_note_buttons(msg)
                 update_buttons = edit_buttons is not None
-            elif is_transfer_message(msg):
-                edit_buttons = await self._transfer_buttons(msg)
-                update_buttons = True  # explicitly clear stale buttons once settled
             else:
                 edit_buttons = None
                 update_buttons = False

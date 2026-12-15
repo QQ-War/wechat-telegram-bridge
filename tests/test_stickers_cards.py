@@ -2362,3 +2362,35 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(im_o.getpixel((6, 6)), (175, 110, 42))
             self.assertNotEqual(unopened, opened)
             self.assertNotEqual(opened, expired)
+
+    def test_render_transfer_card_png(self):
+        import io
+        from unittest import mock
+        from PIL import Image
+        from bridge import cards
+
+        with mock.patch("bridge.cards._font_paths", return_value=(None, None, None, False)):
+            self.assertIsNone(cards.render_transfer_card(amount_text="¥168.00", status="pending", memo="房租"))
+            ascii_card = cards.render_transfer_card(amount_text="CNY 168.00", status="pending", memo="Rent")
+            self.assertIsNotNone(ascii_card)
+            with Image.open(io.BytesIO(ascii_card)) as im_ascii:
+                self.assertEqual((im_ascii.format, im_ascii.width), ("PNG", cards.CARD_WIDTH))
+
+        if cards._font_paths()[3]:
+            pending = cards.render_transfer_card(amount_text="￥168.00", status="pending", outgoing=False)
+            accepted = cards.render_transfer_card(amount_text="￥168.00", status="accepted", outgoing=False)
+            rejected = cards.render_transfer_card(amount_text="￥168.00", status="rejected", outgoing=True)
+            expired = cards.render_transfer_card(amount_text="￥168.00", status="expired", outgoing=False)
+            grp = cards.render_transfer_card(
+                amount_text="¥50.00", status="pending_delayed", outgoing=False, memo="咖啡", recipient_name="林小雨",
+            )
+            for png in (pending, accepted, rejected, expired, grp):
+                self.assertIsNotNone(png)
+                with Image.open(io.BytesIO(png)) as im:
+                    self.assertEqual((im.format, im.width), ("PNG", cards.CARD_WIDTH))
+                    self.assertGreater(im.height, 200)
+            with Image.open(io.BytesIO(pending)) as im_p, Image.open(io.BytesIO(accepted)) as im_a:
+                self.assertEqual(im_p.getpixel((6, 6)), (235, 147, 56))
+                self.assertEqual(im_a.getpixel((6, 6)), (175, 110, 42))
+            self.assertNotEqual(accepted, rejected)
+            self.assertNotEqual(rejected, expired)

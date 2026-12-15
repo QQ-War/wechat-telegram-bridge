@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -1574,6 +1575,221 @@ def render_red_packet_card(
         ty += title_line_h
     if gap_ts:
         ty += gap_ts
+    for ln in sub_lines:
+        _draw_mixed_text(canvas, draw, (text_x, ty), ln, sub_font, sub_size, palette["subtitle"])
+        ty += sub_line_h
+
+    div_y = pad_top + body_h + divider_gap_top
+    draw.line([(pad_x, div_y), (CARD_WIDTH - pad_x, div_y)], fill=palette["divider"], width=2)
+    foot_y = div_y + 2 + divider_gap_bottom
+    _draw_mixed_text(canvas, draw, (pad_x, foot_y), footer_label, footer_font, footer_size, palette["footer"])
+
+    out = io.BytesIO()
+    canvas.save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def _draw_round_polyline(
+    draw: ImageDraw.ImageDraw, pts: list[tuple[float, float]], width: int, color: tuple[int, int, int, int],
+) -> None:
+    """Draw connected line segments with rounded caps and joints."""
+    r = width / 2
+    for i in range(len(pts) - 1):
+        draw.line([pts[i], pts[i + 1]], fill=color, width=width)
+    for px, py in pts:
+        draw.ellipse((px - r, py - r, px + r, py + r), fill=color)
+
+
+def _draw_transfer_icon(
+    canvas: Image.Image,
+    x: int,
+    y: int,
+    size: int,
+    *,
+    kind: str,
+    stroke_color: tuple[int, int, int],
+) -> None:
+    """Draw a 4x supersampled WeChat Pay circular transfer icon (`pending`/`accepted`/`rejected`/`expired`)."""
+    _ensure_pil()
+    scale = 4
+    s = size * scale
+    icon = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(icon)
+    col = (*stroke_color, 255)
+
+    pad = 4 * scale
+    ring_w = max(4, round(size * 0.056 * scale))
+    d.ellipse((pad, pad, s - 1 - pad, s - 1 - pad), outline=col, width=ring_w)
+
+    cx = s / 2
+    cy = s / 2
+    r = (s - 2 * pad) / 2
+    lw = max(4, round(size * 0.058 * scale))
+
+    if kind == "pending":
+        left_x = cx - r * 0.44
+        right_x = cx + r * 0.44
+        y_top = cy - r * 0.16
+        y_bot = cy + r * 0.16
+        head = r * 0.21
+        _draw_round_polyline(d, [(left_x, y_top), (right_x, y_top)], lw, col)
+        _draw_round_polyline(d, [(right_x - head, y_top - head), (right_x, y_top)], lw, col)
+        _draw_round_polyline(d, [(right_x, y_bot), (left_x, y_bot)], lw, col)
+        _draw_round_polyline(d, [(left_x + head, y_bot + head), (left_x, y_bot)], lw, col)
+    elif kind == "accepted":
+        _draw_round_polyline(
+            d,
+            [(cx - r * 0.36, cy + r * 0.02), (cx - r * 0.09, cy + r * 0.29), (cx + r * 0.40, cy - r * 0.25)],
+            lw, col,
+        )
+    elif kind == "rejected":
+        y_top = cy - r * 0.18
+        y_bot = cy + r * 0.24
+        x_left = cx - r * 0.36
+        x_arc = cx + r * 0.14
+        arc_r = (y_bot - y_top) / 2
+        _draw_round_polyline(d, [(x_left, y_top), (x_arc, y_top)], lw, col)
+        ah = r * 0.19
+        _draw_round_polyline(d, [(x_left + ah, y_top - ah), (x_left, y_top), (x_left + ah, y_top + ah)], lw, col)
+        arc_pts: list[tuple[float, float]] = []
+        steps = 20
+        ac_y = (y_top + y_bot) / 2
+        for i in range(steps + 1):
+            ang = -math.pi / 2 + math.pi * (i / steps)
+            arc_pts.append((x_arc + math.cos(ang) * arc_r, ac_y + math.sin(ang) * arc_r))
+        _draw_round_polyline(d, arc_pts, lw, col)
+        _draw_round_polyline(d, [(x_arc, y_bot), (cx - r * 0.14, y_bot)], lw, col)
+    else:
+        _draw_round_polyline(
+            d,
+            [(cx, cy - r * 0.40), (cx, cy + r * 0.04), (cx + r * 0.32, cy + r * 0.22)],
+            lw, col,
+        )
+
+    resized = icon.resize((size, size), Image.Resampling.LANCZOS)
+    canvas.paste(resized, (x, y), resized)
+
+
+def render_transfer_card(
+    *,
+    amount_text: str | None = None,
+    status: str | None = None,
+    outgoing: bool = False,
+    memo: str | None = None,
+    recipient_name: str | None = None,
+) -> bytes | None:
+    """Render a WeChat-style transfer PNG card (pending bright orange vs settled dark ochre), or None without CJK font."""
+    reg_path, bold_path, _, has_cjk = _font_paths()
+    status_norm = (status or "").strip()
+    is_pending = status_norm in ("", "pending", "pending_delayed")
+    palette = _RED_PACKET_PALETTES["unopened" if is_pending else "settled"]
+
+    if is_pending:
+        icon_kind = "pending"
+    elif status_norm in ("accepted", "accepted_delayed"):
+        icon_kind = "accepted"
+    elif status_norm == "rejected":
+        icon_kind = "rejected"
+    else:
+        icon_kind = "expired"
+
+    clean_amt = " ".join((amount_text or "").replace("￥", "¥").split()) or (
+        "微信转账" if has_cjk else "WeChat Transfer"
+    )
+    clean_memo = " ".join((memo or "").split())
+    clean_recipient = " ".join((recipient_name or "").split())
+
+    if has_cjk:
+        if status_norm == "pending":
+            st_lbl = "待对方收款" if outgoing else "请收款"
+        elif status_norm == "pending_delayed":
+            st_lbl = "延迟到账 · 待对方收款" if outgoing else "延迟到账 · 待确认收款"
+        elif status_norm == "accepted":
+            st_lbl = "已被接收" if outgoing else "已收款"
+        elif status_norm == "accepted_delayed":
+            st_lbl = "已被接收" if outgoing else "已收款 · 延迟到账处理中"
+        elif status_norm == "rejected":
+            st_lbl = "已被退还" if outgoing else "已退还"
+        elif status_norm == "expired":
+            st_lbl = "已过期"
+        else:
+            st_lbl = "待对方收款" if outgoing else "请收款"
+        footer_label = "微信转账"
+        sep = " · "
+    else:
+        if status_norm == "pending":
+            st_lbl = "Pending Receipt" if outgoing else "Tap to Accept"
+        elif status_norm == "pending_delayed":
+            st_lbl = "Delayed - Pending"
+        elif status_norm in ("accepted", "accepted_delayed"):
+            st_lbl = "Received" if outgoing else "Accepted"
+        elif status_norm == "rejected":
+            st_lbl = "Refunded"
+        elif status_norm == "expired":
+            st_lbl = "Expired"
+        else:
+            st_lbl = "Pending Receipt" if outgoing else "Tap to Accept"
+        footer_label = "WeChat Transfer"
+        sep = " - "
+
+    sub_parts: list[str] = []
+    if clean_recipient:
+        sub_parts.append(f"收款人：{clean_recipient}" if has_cjk else f"To: {clean_recipient}")
+    sub_parts.append(st_lbl)
+    if clean_memo:
+        sub_parts.append(clean_memo)
+    subtitle_text = sep.join(sub_parts)
+
+    all_texts = (clean_amt, subtitle_text, footer_label)
+    if not has_cjk and any(_NON_ASCII_RE.search(t) for t in all_texts if t):
+        return None
+
+    _ensure_pil()
+    title_size = 44
+    title_line_h = 54
+    sub_size = 28
+    sub_line_h = 36
+    footer_size = 25
+
+    title_font = _load_font(bold_path or reg_path, title_size)
+    sub_font = _load_font(reg_path, sub_size)
+    footer_font = _load_font(reg_path, footer_size)
+
+    pad_x = 38
+    pad_top = 38
+    pad_bottom = 24
+    icon_size = 112
+    body_min_h = 132
+    icon_gap = 30
+
+    text_x = pad_x + icon_size + icon_gap
+    text_w = CARD_WIDTH - text_x - pad_x
+
+    title_lines = _wrap_lines(clean_amt, title_font, title_size, text_w, max_lines=1)
+    sub_lines = _wrap_lines(subtitle_text, sub_font, sub_size, text_w, max_lines=1)
+
+    title_h = len(title_lines) * title_line_h
+    sub_h = len(sub_lines) * sub_line_h
+    gap_ts = 10
+    right_h = title_h + gap_ts + sub_h
+    body_h = max(body_min_h, right_h)
+
+    divider_gap_top = 26
+    divider_gap_bottom = 14
+    footer_h = 32
+    total_h = pad_top + body_h + divider_gap_top + 2 + divider_gap_bottom + footer_h + pad_bottom
+
+    canvas = Image.new("RGB", (CARD_WIDTH, total_h), palette["bg"])
+    draw = ImageDraw.Draw(canvas)
+
+    icon_y = pad_top + (body_h - icon_size) // 2
+    _draw_transfer_icon(canvas, pad_x, icon_y, icon_size, kind=icon_kind, stroke_color=palette["title"])
+
+    ty = pad_top + (body_h - right_h) // 2 - 4
+    for ln in title_lines:
+        _draw_mixed_text(canvas, draw, (text_x, ty), ln, title_font, title_size, palette["title"])
+        ty += title_line_h
+    ty += gap_ts
     for ln in sub_lines:
         _draw_mixed_text(canvas, draw, (text_x, ty), ln, sub_font, sub_size, palette["subtitle"])
         ty += sub_line_h

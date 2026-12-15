@@ -9,22 +9,27 @@ Supports two entry points:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime
 
 from telethon import Button, errors
 
+from . import cards
 from .formatting import (
     MEDIA_REASONS,
+    TG_CAPTION_LIMIT,
     _chunks,
     _esc,
     _fmt_wx_text,
+    _normalize_wx_text,
     _short,
     _transfer_status_label,
 )
 from .wechat import (
     _CHINA_TZ,
+    Media,
     WeChatError,
     _parse_msg_ts,
     is_group_id,
@@ -230,6 +235,72 @@ class TransfersMixin:
         except Exception as e:
             log.debug("Could not update transfer buttons %s/%s: %s", chat_id, msg_id, e)
 
+    async def _render_transfer_card_media(self, msg: dict) -> Media | None:
+        """Render a WeChat-style transfer PNG card when `link_card_images` is enabled, else None."""
+        if not self.cfg.bridge.link_card_images or not is_transfer_message(msg):
+            return None
+        summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+        thread_id = str(msg.get("threadId") or "")
+        status = str(summary.get("status") or "").strip()
+        amount_text = str(summary.get("amountText") or "").strip()
+        memo = _normalize_wx_text(summary.get("memo"))
+        outgoing = msg.get("direction") == "outgoing"
+        recipient_name = ""
+        if summary.get("isGroup") is True:
+            recipient_id = str(summary.get("recipientId") or "").strip()
+            if recipient_id:
+                recipient_name = _normalize_wx_text(self._cached_display_name(thread_id, recipient_id))
+        card_png = await asyncio.to_thread(
+            cards.render_transfer_card,
+            amount_text=amount_text,
+            status=status,
+            outgoing=outgoing,
+            memo=memo,
+            recipient_name=recipient_name,
+        )
+        self._schedule_card_cache_clear()
+        if not card_png:
+            return None
+        return Media(card_png, "image/png", "transfer-card.png")
+
+    async def _send_outgoing_transfer_card_as_user(
+        self,
+        chat_id: int,
+        thread: dict,
+        prefix: str,
+        msg: dict,
+        media: Media,
+        reply_to: int | None,
+        silent: bool,
+    ) -> tuple[bool, list]:
+        """Post an outgoing WeChat transfer card right-aligned via `self.user` (no buttons needed)."""
+        user_client = getattr(self, "user", None)
+        if (
+            self.bot_only
+            or user_client is None
+            or not hasattr(user_client, "send_file")
+            or not isinstance(media, Media)
+            or media.filename != "transfer-card.png"
+        ):
+            return False, []
+        top = self._topic_for(chat_id, thread["id"])
+        reply = reply_to if reply_to is not None else top
+        cap_html = prefix.rstrip("\n")
+        try:
+            sent = await self._send_as_user_guarded(
+                chat_id,
+                lambda f=media.tg_file(): user_client.send_file(
+                    chat_id, f, caption=cap_html or None, parse_mode="html",
+                    reply_to=reply, silent=silent, force_document=False,
+                ),
+                has_media=True,
+                html_text=cap_html,
+            )
+            return True, ([sent] if sent is not None else [])
+        except Exception as e:
+            log.debug("Could not send outgoing transfer card via user client (%s); falling back to bot", e)
+            return False, []
+
     async def _sync_bridged_transfer_msg(
         self,
         mid: str,
@@ -240,7 +311,7 @@ class TransfersMixin:
         chat_id: int | None = None,
         msg_id: int | None = None,
     ) -> None:
-        """Refresh a bridged Telegram transfer message's text and clear its buttons once settled."""
+        """Refresh a bridged Telegram transfer message (card photo or text) and buttons in place."""
         if msg is None:
             try:
                 msg = await self.wx.message(mid)
@@ -259,15 +330,28 @@ class TransfersMixin:
                 updated_msg["summary"] = summary
 
         thread_id = str(updated_msg.get("threadId") or "")
-        targets: list[tuple[int, list[int]]] = []
+        server_id = updated_msg.get("serverId")
+        targets: list[tuple[int, list[int], str]] = []
+        dest = self._dest_for_thread(thread_id) if thread_id else None
         if thread_id:
-            dest = self._dest_for_thread(thread_id)
             if hit := self.store.tg_msgs_for_wx(
-                thread_id, mid, updated_msg.get("serverId"), tg_chat=dest[0] if dest else None,
+                thread_id, mid, server_id, side="bot", tg_chat=dest[0] if dest else None,
             ):
-                targets.append(hit)
+                actual_side = "bot"
+                if (
+                    hit[0] < -1000000000000
+                    and hit[1]
+                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="bot") is None
+                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="user") is not None
+                ):
+                    actual_side = "user"
+                targets.append((hit[0], hit[1], actual_side))
+            elif hit_u := self.store.tg_msgs_for_wx(
+                thread_id, mid, server_id, side="user", tg_chat=dest[0] if dest else None,
+            ):
+                targets.append((hit_u[0], hit_u[1], "user"))
         if not targets and chat_id is not None and msg_id is not None:
-            targets.append((chat_id, [msg_id]))
+            targets.append((chat_id, [msg_id], "bot"))
         if not targets:
             return
 
@@ -277,24 +361,90 @@ class TransfersMixin:
             thread = {"id": thread_id, "kind": "group" if is_group_id(thread_id) else "direct"}
         header = await self._msg_header(thread, updated_msg)
         await self._warm_summary_names(updated_msg)
+        buttons = await self._transfer_buttons(updated_msg)
+        card_media = await self._render_transfer_card_media(updated_msg)
+        try:
+            for target_chat, msg_ids, side in targets:
+                _, prefix = await self._resolve_quote(target_chat, updated_msg)
+                if side == "user":
+                    user_client = getattr(self, "user", None)
+                    if (
+                        not self.bot_only
+                        and user_client is not None
+                        and hasattr(user_client, "edit_message")
+                        and card_media is not None
+                        and msg_ids
+                    ):
+                        u_cap = prefix.rstrip("\n")
+                        try:
+                            await user_client.edit_message(
+                                target_chat,
+                                msg_ids[0],
+                                u_cap or None,
+                                file=card_media.tg_file(),
+                                parse_mode="html",
+                                link_preview=False,
+                            )
+                        except errors.MessageNotModifiedError:
+                            pass
+                        except Exception as e:
+                            log.debug("Could not edit user-sent transfer card %s/%s: %s", target_chat, msg_ids[0], e)
+                    continue
 
-        for target_chat, msg_ids in targets:
-            _, prefix = await self._resolve_quote(target_chat, updated_msg)
-            parts = _chunks(header + prefix + self._body(updated_msg))
-            for idx, (tid_msg, part) in enumerate(zip(msg_ids, parts, strict=False)):
-                is_last = idx == min(len(msg_ids), len(parts)) - 1 and len(parts) <= len(msg_ids)
-                kw: dict = {"parse_mode": "html", "link_preview": False}
-                if is_last:
-                    kw["buttons"] = None
-                try:
-                    await self.bot.edit_message(target_chat, tid_msg, part, **kw)
-                except errors.MessageNotModifiedError:
+                if card_media is not None and msg_ids:
+                    raw_cap = (header + prefix).rstrip("\n")
+                    cap_text = _chunks(raw_cap, TG_CAPTION_LIMIT)[0] if raw_cap else ""
+                    target_mid = msg_ids[0]
+                    is_single = len(msg_ids) == 1
+                    try:
+                        edited = await self.bot.edit_message(
+                            target_chat,
+                            target_mid,
+                            cap_text or None,
+                            file=card_media.tg_file(),
+                            parse_mode="html",
+                            buttons=buttons if is_single else None,
+                        )
+                        if not is_single:
+                            await self._edit_transfer_msg_buttons(target_chat, msg_ids[-1], buttons)
+                        if edited is not None and hasattr(self, "_index_tg_fwd_msg"):
+                            self._index_tg_fwd_msg(
+                                target_chat, "bot", edited, thread_id,
+                                updated_msg["id"], server_id, sender_kind="bot",
+                            )
+                        continue
+                    except errors.MessageNotModifiedError:
+                        await self._edit_transfer_msg_buttons(target_chat, msg_ids[-1], buttons)
+                        continue
+                    except Exception as e:
+                        log.debug(
+                            "Could not edit transfer card media %s/%s (%s); falling back to text edit",
+                            target_chat, target_mid, e,
+                        )
+
+                parts = _chunks(header + prefix + self._body(updated_msg))
+                for idx, (tid_msg, part) in enumerate(zip(msg_ids, parts, strict=False)):
+                    is_last = idx == min(len(msg_ids), len(parts)) - 1 and len(parts) <= len(msg_ids)
+                    kw: dict = {"parse_mode": "html", "link_preview": False}
                     if is_last:
-                        await self._edit_transfer_msg_buttons(target_chat, tid_msg, None)
-                except Exception as e:
-                    log.debug("Could not refresh bridged transfer message %s/%s: %s", target_chat, tid_msg, e)
-                    if is_last:
-                        await self._edit_transfer_msg_buttons(target_chat, tid_msg, None)
+                        kw["buttons"] = buttons
+                    try:
+                        edited = await self.bot.edit_message(target_chat, tid_msg, part, **kw)
+                        if edited is not None and hasattr(self, "_index_tg_fwd_msg"):
+                            self._index_tg_fwd_msg(
+                                target_chat, "bot", edited, thread_id,
+                                updated_msg["id"], server_id, sender_kind="bot",
+                            )
+                    except errors.MessageNotModifiedError:
+                        if is_last:
+                            await self._edit_transfer_msg_buttons(target_chat, tid_msg, buttons)
+                    except Exception as e:
+                        log.debug("Could not refresh bridged transfer message %s/%s: %s", target_chat, tid_msg, e)
+                        if is_last:
+                            await self._edit_transfer_msg_buttons(target_chat, tid_msg, buttons)
+        finally:
+            if card_media is not None:
+                card_media.close()
 
     async def _resolve_transfer_peer_labels(self, item: dict) -> tuple[str, str]:
         """Return `(peer_or_sender_name, group_name)` for a `NativeTransfer` item."""

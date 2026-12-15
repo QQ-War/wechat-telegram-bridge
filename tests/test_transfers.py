@@ -200,21 +200,38 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_bot_callback(cb)
         return cb
 
+    def _assert_transfer_card_or_text(
+        self, msg, *, settled: bool, expected_text: str, forbidden_text: str = "",
+    ) -> None:
+        if msg.file is not None:
+            import io
+            from PIL import Image
+            msg.file.seek(0)
+            with Image.open(io.BytesIO(msg.file.read())) as im:
+                self.assertEqual(im.getpixel((6, 6)), (175, 110, 42) if settled else (235, 147, 56))
+        else:
+            self.assertIn(expected_text, msg.text)
+            if forbidden_text:
+                self.assertNotIn(forbidden_text, msg.text)
+
     async def test_bridged_transfer_buttons_eligibility(self):
         # 1) Direct incoming pending -> attaches [收款, 退还]
         self.daemon.add_transfer_message("tx_direct", BOB, "￥88.00", memo="午饭钱")
         await self.b.handle_event({"cursor": "10", "kind": "message.committed",
                                    "data": {"messageId": "tx_direct", "threadId": BOB, "origin": "live"}})
         m1 = self.b.bot.sent[-1]
-        self.assertIn("微信转账 · ￥88.00", m1.text)
-        self.assertIn("待收款", m1.text)
+        self._assert_transfer_card_or_text(m1, settled=False, expected_text="待收款")
         self.assertEqual([[b.text for b in row] for row in m1.kwargs.get("buttons")], [["💰 收款"], ["↩️ 退还"]])
 
-        # 2) Direct outgoing transfer -> NO buttons
+        # 2) Direct outgoing transfer -> NO buttons (sent right-aligned via user when cards are enabled)
+        user_before = len(self.b.user.sent)
         self.daemon.add_transfer_message("tx_out", BOB, "￥50.00", direction="outgoing", recipient_id=BOB)
         await self.b.handle_event({"cursor": "11", "kind": "message.committed",
                                    "data": {"messageId": "tx_out", "threadId": BOB, "origin": "live"}})
-        self.assertIsNone(self.b.bot.sent[-1].kwargs.get("buttons"))
+        if len(self.b.user.sent) > user_before:
+            self.assertIsNone(self.b.user.sent[-1].kwargs.get("buttons"))
+        else:
+            self.assertIsNone(self.b.bot.sent[-1].kwargs.get("buttons"))
 
         # 3) Already accepted transfer -> NO buttons
         self.daemon.add_transfer_message("tx_done", BOB, "￥10.00", status="accepted", add_to_pending=False)
@@ -234,7 +251,7 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         await self.b.handle_event({"cursor": "14", "kind": "message.committed",
                                    "data": {"messageId": "tx_grp_me", "threadId": ROOM, "origin": "live"}})
         m5 = self.b.bot.sent[-1]
-        self.assertIn("延迟到账 · 待确认收款", m5.text)
+        self._assert_transfer_card_or_text(m5, settled=False, expected_text="延迟到账 · 待确认收款")
         self.assertEqual(self.labels(m5.kwargs.get("buttons")), ["💰 收款", "↩️ 退还"])
 
     async def test_bridged_message_two_step_accept_cancel_and_long_id(self):
@@ -265,8 +282,7 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         cb_go = await self.click(msg.kwargs["buttons"], "确认收款", chat_id=self.bob_chat, msg_id=msg.id)
         self.assertEqual(self.daemon.transfer_actions, [("accept", long_mid)])
         self.assertIn("已收款", cb_go.answers[-1][0])
-        self.assertIn("已收款", msg.text)
-        self.assertNotIn("待收款", msg.text)
+        self._assert_transfer_card_or_text(msg, settled=True, expected_text="已收款", forbidden_text="待收款")
         self.assertIsNone(msg.kwargs["buttons"])
 
     async def test_bridged_message_refuse_real_name_unknown_and_settled_outcomes(self):
@@ -303,7 +319,7 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         cb_ref = await self.click(m_rn.kwargs["buttons"], "确认退还", chat_id=self.bob_chat, msg_id=m_rn.id)
         self.assertEqual(self.daemon.transfer_actions[-1], ("refuse", "tx_rn"))
         self.assertIn("已退还", cb_ref.answers[-1][0])
-        self.assertIn("已退还", m_rn.text)
+        self._assert_transfer_card_or_text(m_rn, settled=True, expected_text="已退还")
         self.assertIsNone(m_rn.kwargs["buttons"])
 
         # 4) Already expired on phone (`outcome == "settled"`) -> updates status and clears buttons
@@ -315,7 +331,7 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         await self.click(m_exp.kwargs["buttons"], "收款", chat_id=self.bob_chat, msg_id=m_exp.id)
         cb_set = await self.click(m_exp.kwargs["buttons"], "确认收款", chat_id=self.bob_chat, msg_id=m_exp.id)
         self.assertIn("已过期", cb_set.answers[-1][0])
-        self.assertIn("已过期", m_exp.text)
+        self._assert_transfer_card_or_text(m_exp, settled=True, expected_text="已过期")
         self.assertIsNone(m_exp.kwargs["buttons"])
 
     async def test_message_updated_event_clears_stale_transfer_buttons(self):
@@ -334,8 +350,7 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
                 "origin": "transfer_action", "change": "payment_status_changed",
             },
         })
-        self.assertIn("已收款", m.text)
-        self.assertNotIn("待收款", m.text)
+        self._assert_transfer_card_or_text(m, settled=True, expected_text="已收款", forbidden_text="待收款")
         self.assertIsNone(m.kwargs["buttons"])
 
         # Red packet (49/2001) also updates status in place on `payment_status_changed`
@@ -426,7 +441,7 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已收款", done_txt)
         self.assertNotIn("💰 收款", self.labels(done_kw["buttons"]))
         # Bridged chat message also synced and cleared its buttons
-        self.assertIn("已收款", bridged_msg.text)
+        self._assert_transfer_card_or_text(bridged_msg, settled=True, expected_text="已收款")
         self.assertIsNone(bridged_msg.kwargs["buttons"])
 
     async def test_single_received_transfer_opens_card_directly_and_chat_scope(self):
@@ -491,6 +506,99 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_format_transfer_expiry(datetime.fromtimestamp(now - 10, tz=timezone.utc).isoformat(), now=now), "已过期")
         self.assertEqual(_format_transfer_expiry(datetime.fromtimestamp(now + 900, tz=timezone.utc).isoformat(), now=now), "约 15 分钟后过期")
         self.assertEqual(_format_transfer_expiry(datetime.fromtimestamp(now + 7200, tz=timezone.utc).isoformat(), now=now), "约 2 小时后过期")
+
+    async def test_transfer_card_mode_incoming_accept_in_place_outgoing_right_aligned_and_legacy_fallback(self):
+        import io
+        from PIL import Image
+        from telethon import errors as tg_errors
+        from bridge import cards
+        from tests.fakes import tg_event
+
+        if not cards._font_paths()[3]:
+            self.skipTest("CJK font unavailable in environment")
+
+        # Echo every user send back into on_tg_message to prove zero WeChat loops.
+        async def echo_user_send(sent_obj):
+            await self.b.on_tg_message(tg_event(
+                sent_obj.chat, sent_obj.id, sent_obj.message,
+                media=sent_obj.media, media_uid=sent_obj._media_uid,
+                via_bot_id=sent_obj.via_bot_id,
+            ))
+
+        self.b.user.on_send = echo_user_send
+
+        # 1) Incoming pending transfer -> bright-orange transfer-card.png on left with [收款, 退还] buttons;
+        #    accepting updates card in place to dark ochre and clears buttons with zero extra reply message!
+        self.daemon.add_transfer_message("tx_card_in", BOB, "￥168.00", memo="咖啡")
+        await self.b.handle_event({"cursor": "70", "kind": "message.committed",
+                                   "data": {"messageId": "tx_card_in", "threadId": BOB, "origin": "live"}})
+        in_msg = self.b.bot.sent[-1]
+        self.assertIsNotNone(in_msg.file)
+        self.assertEqual(getattr(in_msg.file, "name", ""), "transfer-card.png")
+        self.assertNotIn("微信转账", in_msg.kwargs.get("caption") or "")
+        in_msg.file.seek(0)
+        with Image.open(io.BytesIO(in_msg.file.read())) as im_before:
+            self.assertEqual(im_before.getpixel((6, 6)), (235, 147, 56))
+        self.assertEqual(self.labels(in_msg.kwargs["buttons"]), ["💰 收款", "↩️ 退还"])
+
+        sent_before = len(self.b.bot.sent)
+        await self.click(in_msg.kwargs["buttons"], "收款", chat_id=self.bob_chat, msg_id=in_msg.id)
+        cb_acc = await self.click(in_msg.kwargs["buttons"], "确认收款", chat_id=self.bob_chat, msg_id=in_msg.id)
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+        self.assertIn("已收款", cb_acc.answers[-1][0])
+        self.assertIsNone(in_msg.kwargs["buttons"])
+        in_msg.file.seek(0)
+        with Image.open(io.BytesIO(in_msg.file.read())) as im_after:
+            self.assertEqual(im_after.getpixel((6, 6)), (175, 110, 42))
+
+        # 2) Outgoing transfer from phone -> sent directly by self.user on the RIGHT (no bot avatar, no header,
+        #    zero WeChat echo), and message.updated (rejected) edits the right-aligned card in place to dark ochre!
+        wx_sends_before = len(self.daemon.sends)
+        self.daemon.add_transfer_message("tx_card_out", BOB, "￥168.00", direction="outgoing", status="pending")
+        await self.b.handle_event({"cursor": "71", "kind": "message.committed",
+                                   "data": {"messageId": "tx_card_out", "threadId": BOB, "origin": "live"}})
+        self.assertEqual(len(self.daemon.sends), wx_sends_before)
+        u_msg = self.b.user.sent[-1]
+        self.assertEqual(u_msg.chat, self.bob_chat)
+        self.assertEqual(getattr(u_msg.file, "name", ""), "transfer-card.png")
+        self.assertIsNone(u_msg.kwargs.get("caption"))
+        u_msg.file.seek(0)
+        with Image.open(io.BytesIO(u_msg.file.read())) as im_u_before:
+            self.assertEqual(im_u_before.getpixel((6, 6)), (235, 147, 56))
+
+        self.daemon.messages["tx_card_out"]["summary"]["status"] = "rejected"
+        await self.b.handle_event({
+            "cursor": "72", "kind": "message.updated",
+            "data": {"messageId": "tx_card_out", "threadId": BOB, "origin": "live", "change": "payment_status_changed"},
+        })
+        u_edit = next(e for e in reversed(self.b.user.edited) if e[1] == u_msg.id and e[3].get("file") is not None)
+        u_edit[3]["file"].seek(0)
+        with Image.open(io.BytesIO(u_edit[3]["file"].read())) as im_u_after:
+            self.assertEqual(im_u_after.getpixel((6, 6)), (175, 110, 42))
+
+        # 3) Legacy plain-text transfer message (Telegram rejects media edit) falls back cleanly to plain-text edit!
+        self.b.cfg.bridge.link_card_images = False
+        self.daemon.add_transfer_message("tx_legacy", BOB, "￥12.00")
+        await self.b.handle_event({"cursor": "73", "kind": "message.committed",
+                                   "data": {"messageId": "tx_legacy", "threadId": BOB, "origin": "live"}})
+        leg_msg = self.b.bot.sent[-1]
+        self.assertIsNone(leg_msg.file)
+        self.b.cfg.bridge.link_card_images = True
+        orig_edit = self.b.bot.edit_message
+
+        async def reject_media_edit(chat, msg_id, text=None, **kw):
+            if msg_id == leg_msg.id and kw.get("file") is not None:
+                raise tg_errors.BadRequestError(request=None, message="There is no media in the message to edit")
+            return await orig_edit(chat, msg_id, text, **kw)
+
+        self.b.bot.edit_message = reject_media_edit
+        try:
+            await self.click(leg_msg.kwargs["buttons"], "收款", chat_id=self.bob_chat, msg_id=leg_msg.id)
+            await self.click(leg_msg.kwargs["buttons"], "确认收款", chat_id=self.bob_chat, msg_id=leg_msg.id)
+        finally:
+            self.b.bot.edit_message = orig_edit
+        self.assertIn("已收款", leg_msg.text)
+        self.assertIsNone(leg_msg.kwargs["buttons"])
 
 
 if __name__ == "__main__":

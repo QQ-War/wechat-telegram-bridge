@@ -1708,7 +1708,9 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False, forward_outgoing=True),
+            BridgeConfig(
+                create_interval_seconds=0, sync_avatar=False, forward_outgoing=True, link_card_images=False,
+            ),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
