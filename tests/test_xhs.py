@@ -351,6 +351,107 @@ class DirectMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([m.read() for m in imgs], [img1, img2])
             self.assertEqual(flaky_attempts, 2)
 
+    async def test_download_images_fast_fails_on_connect_timeouts_and_logs_host_reason(self):
+        from tests.fakes import _png
+
+        img1 = _png(64, 64, (10, 20, 30))
+        img2 = _png(64, 64, (40, 50, 60))
+        img3 = _png(64, 64, (70, 80, 90))
+
+        # 1) 6 images against an unreachable CDN: trips circuit breaker instead of 12 attempts (6 * 2 retries)
+        seen_paths: list[str] = []
+
+        async def timeout_handler(request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            await asyncio.sleep(0.01)
+            raise httpx.ConnectTimeout("")
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler)) as client:
+            with self.assertLogs("bridge.xhs", level="INFO") as cm:
+                imgs = await xhs.download_images(
+                    [f"https://sns-na-i2.xhscdn.com/img{i}" for i in range(1, 7)],
+                    limit=10,
+                    concurrency=4,
+                    proxy="http://secret_user:secret_pass@127.0.0.1:7890",
+                    client=client,
+                )
+        self.assertEqual(imgs, [])
+        self.assertLessEqual(len(seen_paths), 4)
+        self.assertNotIn("/img5", seen_paths)
+        self.assertNotIn("/img6", seen_paths)
+        joined_logs = "\n".join(cm.output)
+        self.assertIn("host=sns-na-i2.xhscdn.com", joined_logs)
+        self.assertIn("via proxy", joined_logs)
+        self.assertIn("connect timed out", joined_logs)
+        self.assertNotIn("secret_user", joined_logs)
+        self.assertNotIn("secret_pass", joined_logs)
+        self.assertTrue(any("Aborting remaining Xiaohongshu image downloads" in line for line in cm.output))
+
+        # 2) Single transient ConnectTimeout on one image still retries and succeeds when other images succeed
+        img2_attempts = 0
+
+        async def one_flaky_timeout(request: httpx.Request) -> httpx.Response:
+            nonlocal img2_attempts
+            path = request.url.path
+            if path == "/img1":
+                return httpx.Response(200, content=img1, headers={"content-type": "image/png"})
+            if path == "/img2":
+                img2_attempts += 1
+                if img2_attempts == 1:
+                    raise httpx.ConnectTimeout("")
+                return httpx.Response(200, content=img2, headers={"content-type": "image/png"})
+            if path == "/img3":
+                return httpx.Response(200, content=img3, headers={"content-type": "image/png"})
+            return httpx.Response(404)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(one_flaky_timeout)) as client:
+            imgs_ok = await xhs.download_images(
+                [
+                    "https://sns-na-i2.xhscdn.com/img1",
+                    "https://sns-na-i2.xhscdn.com/img2",
+                    "https://sns-na-i2.xhscdn.com/img3",
+                ],
+                limit=10,
+                concurrency=4,
+                client=client,
+            )
+        self.assertEqual([m.read() for m in imgs_ok], [img1, img2, img3])
+        self.assertEqual(img2_attempts, 2)
+
+        # 3) download_video skips duplicate URLs on a host that already timed out, tries alternate CDN host, logs host+reason
+        mp4 = b"\x00\x00\x00\x18ftypmp42" + b"v" * 64
+        video_reqs: list[str] = []
+
+        async def video_handler(request: httpx.Request) -> httpx.Response:
+            video_reqs.append(str(request.url))
+            if request.url.host == "sns-bak-v1.xhscdn.com":
+                raise httpx.ConnectTimeout("")
+            return httpx.Response(200, content=mp4, headers={"content-type": "video/mp4"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(video_handler)) as client:
+            with self.assertLogs("bridge.xhs", level="INFO") as vcm:
+                vid = await xhs.download_video(
+                    [
+                        "https://sns-bak-v1.xhscdn.com/a.mp4",
+                        "https://sns-bak-v1.xhscdn.com/b.mp4",
+                        "https://sns-video-bd.xhscdn.com/ok.mp4",
+                    ],
+                    max_bytes=5 * 1024 * 1024,
+                    client=client,
+                )
+        self.assertIsNotNone(vid)
+        self.assertEqual(vid.read(), mp4)
+        self.assertEqual(
+            video_reqs,
+            [
+                "https://sns-bak-v1.xhscdn.com/a.mp4",
+                "https://sns-video-bd.xhscdn.com/ok.mp4",
+            ],
+        )
+        vlogs = "\n".join(vcm.output)
+        self.assertIn("host=sns-bak-v1.xhscdn.com", vlogs)
+        self.assertIn("connect timed out", vlogs)
+
     def test_format_xhs_caption_clean_no_stats_and_remaining_hint(self):
         from bridge.formatting import format_xhs_caption
 

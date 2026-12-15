@@ -42,6 +42,14 @@ def utf16_len(text: str) -> int:
     return len(add_surrogate(text))
 
 
+def has_renderable_text(text: str) -> bool:
+    """True when Telethon's HTML parser yields non-empty visible text from `text`."""
+    if not text:
+        return False
+    plain, _ = HTML.parse(text)
+    return bool(plain)
+
+
 def _format_date_flags(entity: MessageEntityFormattedDate) -> str:
     if getattr(entity, "relative", False):
         return "r"

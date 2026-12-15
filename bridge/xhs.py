@@ -310,7 +310,38 @@ async def _open_cdn_stream(client: httpx.AsyncClient, url: str):
     return None
 
 
-async def download_image(
+_CONNECT_ERRORS = (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError)
+_IMAGE_CONNECT_ABORT_THRESHOLD = 2
+
+
+def _format_http_error(err: httpx.HTTPError, url: str, *, via_proxy: bool = False) -> str:
+    req = getattr(err, "request", None)
+    req_url = getattr(req, "url", None)
+    host = (getattr(req_url, "host", None) or _host(url) or "").lower()
+    detail = str(err).strip()
+    if not detail:
+        if isinstance(err, httpx.ConnectTimeout):
+            detail = "connect timed out"
+        elif isinstance(err, httpx.ReadTimeout):
+            detail = "read timed out"
+        elif isinstance(err, httpx.WriteTimeout):
+            detail = "write timed out"
+        elif isinstance(err, httpx.PoolTimeout):
+            detail = "pool timed out"
+        elif isinstance(err, httpx.TimeoutException):
+            detail = "timed out"
+        elif isinstance(err, httpx.ProxyError):
+            detail = "proxy connection failed"
+        elif isinstance(err, httpx.ConnectError):
+            detail = "connection failed"
+        else:
+            detail = "request failed"
+    host_part = f" host={host}" if host else ""
+    proxy_part = " (via proxy)" if via_proxy else ""
+    return f"({type(err).__name__}){host_part}{proxy_part}: {detail}"
+
+
+async def _download_image_once(
     url: str,
     *,
     max_bytes: int = MAX_IMAGE_BYTES,
@@ -318,11 +349,11 @@ async def download_image(
     timeout: float = 20.0,
     client: httpx.AsyncClient | None = None,
     stem: str = "xhs-img",
-) -> Media | None:
-    """Download one Xiaohongshu CDN image (no Referer) within `max_bytes`, returning None on failure."""
+    via_proxy: bool = False,
+) -> tuple[Media | None, httpx.HTTPError | None]:
     safe_url = _https_media(url)
     if not safe_url or max_bytes <= 0:
-        return None
+        return None, None
     own = client is None
     sess = client or httpx.AsyncClient(
         timeout=httpx.Timeout(timeout, connect=10.0),
@@ -333,35 +364,54 @@ async def download_image(
     try:
         opened = await _open_cdn_stream(sess, safe_url)
         if opened is None:
-            return None
+            return None, None
         cm, resp = opened
         try:
             if resp.status_code != 200:
-                return None
+                return None, None
             cl = resp.headers.get("content-length")
             if cl and cl.isdigit() and int(cl) > max_bytes:
-                return None
+                return None, None
             buf = bytearray()
             async for chunk in resp.aiter_bytes():
                 if not chunk:
                     continue
                 if len(buf) + len(chunk) > max_bytes:
-                    return None
+                    return None, None
                 buf += chunk
             data = bytes(buf)
         finally:
             await cm.__aexit__(None, None, None)
         sniffed = _sniff_image_mime(data[:16])
         if sniffed is None:
-            return None
+            return None, None
         mime, ext = sniffed
-        return Media(data, mime, f"{stem}.{ext}")
+        return Media(data, mime, f"{stem}.{ext}"), None
     except httpx.HTTPError as e:
-        log.info("Xiaohongshu image download failed (%s): %s", type(e).__name__, e)
-        return None
+        log.info(
+            "Xiaohongshu image download failed %s",
+            _format_http_error(e, safe_url, via_proxy=via_proxy or bool(proxy)),
+        )
+        return None, e
     finally:
         if own:
             await sess.aclose()
+
+
+async def download_image(
+    url: str,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+    proxy: str = "",
+    timeout: float = 20.0,
+    client: httpx.AsyncClient | None = None,
+    stem: str = "xhs-img",
+) -> Media | None:
+    """Download one Xiaohongshu CDN image (no Referer) within `max_bytes`, returning None on failure."""
+    media, _ = await _download_image_once(
+        url, max_bytes=max_bytes, proxy=proxy, timeout=timeout, client=client, stem=stem, via_proxy=bool(proxy),
+    )
+    return media
 
 
 async def download_images(
@@ -386,22 +436,67 @@ async def download_images(
         trust_env=False,
     )
     sem = asyncio.Semaphore(max(1, int(concurrency)))
+    results: list[Media | None] = [None] * len(targets)
+    tasks: list[asyncio.Task[None]] = []
+    consecutive_connect_failures = 0
+    aborted = False
+    via_proxy = bool(proxy)
 
-    async def _one(idx: int, u: str) -> Media | None:
-        async with sem:
-            m = await download_image(
-                u, max_bytes=max_bytes, timeout=timeout, client=sess, stem=f"xhs-{idx + 1}",
-            )
-            if m is None:
-                m = await download_image(
-                    u, max_bytes=max_bytes, timeout=timeout, client=sess, stem=f"xhs-{idx + 1}",
+    def _note_outcome(media: Media | None, err: httpx.HTTPError | None) -> None:
+        nonlocal consecutive_connect_failures, aborted
+        if media is not None:
+            consecutive_connect_failures = 0
+            return
+        if isinstance(err, _CONNECT_ERRORS):
+            consecutive_connect_failures += 1
+            if not aborted and consecutive_connect_failures >= _IMAGE_CONNECT_ABORT_THRESHOLD:
+                aborted = True
+                log.info(
+                    "Aborting remaining Xiaohongshu image downloads after %d consecutive connection failures (%s)",
+                    consecutive_connect_failures,
+                    type(err).__name__,
                 )
-            return m
+                cur = asyncio.current_task()
+                for t in tasks:
+                    if t is not cur and not t.done():
+                        t.cancel()
+
+    async def _one(idx: int, u: str) -> None:
+        async with sem:
+            if aborted:
+                return
+            m, err = await _download_image_once(
+                u, max_bytes=max_bytes, timeout=timeout, client=sess, stem=f"xhs-{idx + 1}", via_proxy=via_proxy,
+            )
+            _note_outcome(m, err)
+            if m is not None:
+                results[idx] = m
+                return
+            if aborted:
+                return
+            if isinstance(err, _CONNECT_ERRORS):
+                # Yield a tick so sibling tasks failing together can trip the breaker before retrying.
+                await asyncio.sleep(0)
+                if aborted:
+                    return
+            m, err = await _download_image_once(
+                u, max_bytes=max_bytes, timeout=timeout, client=sess, stem=f"xhs-{idx + 1}", via_proxy=via_proxy,
+            )
+            _note_outcome(m, err)
+            if m is not None:
+                results[idx] = m
 
     try:
-        results = await asyncio.gather(*(_one(i, u) for i, u in enumerate(targets)))
+        tasks = [asyncio.create_task(_one(i, u)) for i, u in enumerate(targets)]
+        gathered = await asyncio.gather(*tasks, return_exceptions=True)
+        for item in gathered:
+            if isinstance(item, BaseException) and not isinstance(item, asyncio.CancelledError):
+                raise item
         return [m for m in results if m is not None]
     finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
         if own:
             await sess.aclose()
 
@@ -425,8 +520,13 @@ async def download_video(
         proxy=proxy or None,
         trust_env=False,
     )
+    failed_connect_hosts: set[str] = set()
+    via_proxy = bool(proxy)
     try:
         for u in cands:
+            host = _host(u)
+            if host and host in failed_connect_hosts:
+                continue
             tmp_dir: str | None = None
             tmp_path: str | None = None
             tmp_fp = None
@@ -485,7 +585,9 @@ async def download_video(
                     return Media(b"", "video/mp4", "xhs-video.mp4", path=tmp_path)
                 return Media(bytes(buf), "video/mp4", "xhs-video.mp4")
             except httpx.HTTPError as e:
-                log.info("Xiaohongshu video stream failed (%s): %s", type(e).__name__, e)
+                log.info("Xiaohongshu video stream failed %s", _format_http_error(e, u, via_proxy=via_proxy))
+                if isinstance(e, _CONNECT_ERRORS) and host:
+                    failed_connect_hosts.add(host)
                 if tmp_fp is not None:
                     tmp_fp.close()
                 if tmp_dir:

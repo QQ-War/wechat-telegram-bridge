@@ -2859,9 +2859,17 @@ def format_wx_body(msg: dict, *, resolve_name=None, has_video: bool = False) -> 
         if link := cards.extract_text_link(body):
             note = f"{_fmt_wx_text(link['note'])}\n" if link.get("note") else ""
             return note + _link_body(link, inline_url=True)
-        return _fmt_wx_text(body)
+        if body.strip():
+            return _fmt_wx_text(body)
+        return "<i>[空白消息]</i>" if body else ""
     if t == SYSTEM:
-        return f"<i>{_esc(replace_wx_emojis(body))}</i>"
+        if body.strip():
+            return f"<i>{_esc(replace_wx_emojis(body))}</i>"
+        if summary_html := format_wx_summary(
+            msg.get("summary"), direction=msg.get("direction"), resolve_name=resolve_name,
+        ):
+            return summary_html
+        return ""
     if is_pat_message(msg):
         if pat_text := body.strip():
             return f"<i>{_esc(replace_wx_emojis(pat_text))}</i>"
@@ -2897,7 +2905,11 @@ def format_wx_body(msg: dict, *, resolve_name=None, has_video: bool = False) -> 
         return summary_html
     if (isinstance(summary, dict) and summary.get("kind") == "group_note") or (t == APP and sub == APP_GROUP_NOTE):
         return f"📋 <b>群接龙</b>\n{_fmt_wx_text(body.strip())}" if body.strip() else "📋 <b>群接龙</b>"
-    return _fmt_wx_text(body) or _unsupported_label(t, sub)
+    if body.strip():
+        return _fmt_wx_text(body)
+    if t == APP and sub == APP_QUOTE:
+        return "<i>[空白消息]</i>" if body else ""
+    return _unsupported_label(t, sub)
 
 
 def quote_inline_text(q: dict) -> str:

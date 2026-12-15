@@ -1083,9 +1083,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 return False
             if await self._maybe_buffer_wx_media_group(chat, thread, msg):
                 return True
-            await self.forward_to_tg(chat, thread, msg)
-            log.info("Forwarded WeChat message %s from %s to Telegram %s", msg["id"], thread_id, chat)
-            return True
+            if await self.forward_to_tg(chat, thread, msg):
+                log.info("Forwarded WeChat message %s from %s to Telegram %s", msg["id"], thread_id, chat)
+                return True
+            return False
         finally:
             if mid:
                 self._delivering_wx_msgs.discard(mid)
@@ -2290,7 +2291,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         return None
 
     # --- sending to Telegram ----------------------------------------------
-    async def forward_to_tg(self, chat: int, thread: dict, msg: dict) -> None:
+    async def forward_to_tg(self, chat: int, thread: dict, msg: dict) -> bool:
         outgoing = self._is_user_outgoing(msg)
         header = await self._msg_header(thread, msg)
         await self._warm_summary_names(msg)
@@ -2525,7 +2526,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 self._note_failed_voice(msg["id"], voice_failed_reason)
             else:
                 self._failed_voice_msgs.pop(msg["id"], None)
-        self.forwarded += 1
+        if sent:
+            self.forwarded += 1
+        return bool(sent)
 
     def _schedule_card_cache_clear(self) -> None:
         if self._card_cache_handle is not None:
@@ -3294,6 +3297,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     buttons = card_buttons or gn_buttons or tx_buttons or rp_buttons
                     text = header + prefix + self._body(msg) + channels_err_note
                     parts = _chunks(text)
+                parts = [p for p in parts if tghtml.has_renderable_text(p)]
+                if not parts:
+                    log.info(
+                        "Skipped WeChat message %s (type=%s/%s): no renderable text",
+                        msg.get("id"), t, msg.get("appMessageType"),
+                    )
+                    return out
                 try:
                     for i, part in enumerate(parts):
                         out.append(await self.bot.send_message(
@@ -3312,6 +3322,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         fallback_parts = format_chat_history_chunks(parsed_hist, header=header, prefix=prefix)
                     else:
                         fallback_parts = parts
+                    fallback_parts = [p for p in fallback_parts if tghtml.has_renderable_text(p)]
                     for i, part in enumerate(fallback_parts):
                         out.append(await self.bot.send_message(
                             chat_id, part, parse_mode="html", silent=silent,
@@ -3477,6 +3488,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             else:
                 edit_buttons = None
                 update_buttons = False
+        parts = [p for p in parts if tghtml.has_renderable_text(p)]
+        if not parts:
+            log.info(
+                "Skipped Telegram update for WeChat message %s (type=%s/%s): no renderable text",
+                message_id, msg.get("type"), msg.get("appMessageType"),
+            )
+            return
         for idx, (msg_id, part) in enumerate(zip(msg_ids, parts)):
             is_last_existing = idx == min(len(msg_ids), len(parts)) - 1 and len(parts) <= len(msg_ids)
             kw_edit = {"parse_mode": "html", "link_preview": False}

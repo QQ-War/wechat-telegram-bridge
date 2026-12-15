@@ -1904,6 +1904,92 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         gn_fallback = self.b.bot.sent[-1]
         self.assertIn("📋 <b>群接龙</b>\n#接龙\n周六徒步\n1. Alice", gn_fallback.text)
 
+    async def test_empty_and_whitespace_messages_do_not_fail_telethon_html_parse(self):
+        from telethon.extensions import html as tl_html
+
+        parse_errors: list[Exception] = []
+
+        def _check_telethon_html(text, kw):
+            if text is None:
+                return
+            if kw.get("parse_mode") == "html":
+                parsed, entities = tl_html.parse(text)
+                if text and not parsed and not entities:
+                    err = ValueError("Failed to parse message")
+                    parse_errors.append(err)
+                    raise err
+                if not parsed:
+                    err = ValueError("The message cannot be empty unless a file is provided")
+                    parse_errors.append(err)
+                    raise err
+
+        orig_send = self.b.bot.send_message
+        orig_edit = self.b.bot.edit_message
+
+        async def strict_send(chat, text, **kw):
+            _check_telethon_html(text, kw)
+            return await orig_send(chat, text, **kw)
+
+        async def strict_edit(chat, msg_id, text=None, **kw):
+            _check_telethon_html(text, kw)
+            return await orig_edit(chat, msg_id, text=text, **kw)
+
+        self.b.bot.send_message = strict_send
+        self.b.bot.edit_message = strict_edit
+
+        self.daemon.add_thread("wxid_alice", "Alice")
+        self.daemon.add_contact("wxid_alice", "Alice", nickname="Alice")
+        self.b.store.link("wxid_alice", -1018, "Alice")
+
+        # 1) Empty and whitespace-only SYSTEM (10000) messages without summary are skipped cleanly
+        self.daemon.add_message("sys_empty", "wxid_alice", "", type_=10000, server="7401")
+        self.daemon.add_message("sys_ws", "wxid_alice", "   \n\t", type_=10000, server="7402")
+        before_sent = len(self.b.bot.sent)
+        before_fwd = self.b.forwarded
+        await self.event("sys_empty", "wxid_alice")
+        await self.event("sys_ws", "wxid_alice")
+        self.assertEqual(len(self.b.bot.sent), before_sent)
+        self.assertEqual(self.b.forwarded, before_fwd)
+
+        # 2) Empty-body SYSTEM (10000) with summary still renders summary HTML
+        self.daemon.add_message(
+            "sys_sum", "wxid_alice", "", type_=10000, server="7403",
+            summary={"kind": "pat", "fromId": "wxid_alice", "pattedId": "wxid_self", "targetsSelf": True},
+        )
+        await self.event("sys_sum", "wxid_alice")
+        self.assertEqual(self.b.bot.sent[-1].text, "<i>Alice 拍了拍 我</i>")
+
+        # 3) Whitespace-only TEXT (space / ideographic space) forwards safe placeholder; empty TEXT skips
+        self.daemon.add_message("txt_sp", "wxid_alice", "   ", type_=1, server="7404")
+        self.daemon.add_message("txt_full", "wxid_alice", "\u3000\n", type_=1, server="7405")
+        self.daemon.add_message("txt_empty", "wxid_alice", "", type_=1, server="7406")
+        await self.event("txt_sp", "wxid_alice")
+        self.assertEqual(self.b.bot.sent[-1].text, "<i>[空白消息]</i>")
+        await self.event("txt_full", "wxid_alice")
+        self.assertEqual(self.b.bot.sent[-1].text, "<i>[空白消息]</i>")
+        before_empty = len(self.b.bot.sent)
+        await self.event("txt_empty", "wxid_alice")
+        self.assertEqual(len(self.b.bot.sent), before_empty)
+
+        # 4) Unsupported subtype with whitespace-only body falls back to unsupported label, never raw spaces
+        self.daemon.add_message("ws_2002", "wxid_alice", "   ", type_=49, appMessageType=2002, server="7407")
+        await self.event("ws_2002", "wxid_alice")
+        self.assertEqual(self.b.bot.sent[-1].text, "[暂不支持的微信消息：亲属卡 (49/2002)]")
+
+        # 5) Updating a mapped message to empty SYSTEM body skips edit without triggering HTML parse error
+        self.daemon.add_message("upd_sys", "wxid_alice", "系统提示", type_=10000, server="7408")
+        await self.event("upd_sys", "wxid_alice")
+        self.assertEqual(self.b.bot.sent[-1].text, "<i>系统提示</i>")
+        edited_before = len(self.b.bot.edited)
+        self.daemon.messages["upd_sys"]["body"] = "   "
+        await self.b.handle_event({
+            "cursor": "99",
+            "kind": "message.updated",
+            "data": {"messageId": "upd_sys", "threadId": "wxid_alice"},
+        })
+        self.assertEqual(len(self.b.bot.edited), edited_before)
+        self.assertEqual(parse_errors, [])
+
 
 class StreamTests(unittest.IsolatedAsyncioTestCase):
     async def test_sse_parsing_and_cursor_expiry(self):
