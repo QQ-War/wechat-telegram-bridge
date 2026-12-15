@@ -41,6 +41,7 @@ class TypingFilterAndClientTests(unittest.IsolatedAsyncioTestCase):
                 "TG_BOT_TOKEN": "1:b",
             })
             self.assertTrue(cfg_default.bridge.typing_indicator)
+            self.assertEqual(cfg_default.bridge.max_media_mb, 512)
 
             cfg_off = load_config(p, environ={
                 "WECHAT_TOKEN": "tok",
@@ -48,6 +49,8 @@ class TypingFilterAndClientTests(unittest.IsolatedAsyncioTestCase):
                 "TYPING_INDICATOR": "false",
             })
             self.assertFalse(cfg_off.bridge.typing_indicator)
+            with self.assertRaises(ValueError):
+                BridgeConfig(typing_indicator="yes")  # type: ignore[arg-type]
 
     async def test_wechat_client_set_thread_typing_sends_put_and_validates_mode(self):
         daemon = FakeDaemon()

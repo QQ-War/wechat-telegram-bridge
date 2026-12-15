@@ -59,7 +59,7 @@ flowchart LR
 
 | 能力维度 | MTProto 完整模式（主推） | 纯 Bot API 极简模式 |
 | :--- | :--- | :--- |
-| **大文件体积与速度** | 协议层最高 **2 GB**（默认 200 MB），自研 **512 KiB × 4–8 并发连接**，跨区 VPS 传大视频提速显著 | 下载上限 20 MB / 上传上限 50 MB，单连接串行 |
+| **大文件体积与速度** | 默认最高 **512 MiB**（对齐 `agent-wechat` 文件/视频上限），自研 **512 KiB × 4–8 并发连接**，跨区 VPS 传大视频提速显著 | 下载上限 20 MB / 上传上限 50 MB，单连接串行 |
 | **自动建群与同步头像** | 收到新会话**后台零交互静默建群**（普通群，不占 500 超级群配额），自动同步微信头像与备注 | 机器人无法静默建群，首次需在私聊点卡片手动建群/选群 |
 | **消息撤回体验** | 2 分钟内直接**删除单条 Telegram 消息**即同步撤回微信端（批量删除/清历史防误触） | 收不到删消息事件，需回复消息发送 `/recall` |
 | **原生转发与合并转发** | 直接 `Forward` 单条原样转发、多选合并为 `49/19` 聊天记录，**归属本人发出**并支持 Inline 底部按钮 | 发出的合并卡片归属机器人，需回退处理 |
@@ -76,7 +76,7 @@ flowchart LR
 | **展现形式** | 每个微信私聊/群聊对应一个独立 Telegram 群 | 集中在同一个开启了「话题」的超级群内（每会话一话题），也可按需用 `/link` 单独绑出独立群 |
 | **头像与视觉** | 自动将微信好友/群聊头像同步为 Telegram 群头像 | 话题不支持自定义头像，以颜色图标区分（蓝 = 私聊，绿 = 群聊） |
 | **使用体验** | 最接近原生微信，可独立置顶、静音、分组与归档 | 聊天列表更清爽，适合微信群极多不想建大量群的场景 |
-| **运行要求** | 推荐配齐 MTProto 凭证实现静默自动建群（也兼容纯 Bot Token 手动点选建群） | 仅需 Bot 设为话题群管理员并授予「管理话题」权限；配 MTProto 凭证同样享受 2 GB 并发传输 |
+| **运行要求** | 推荐配齐 MTProto 凭证实现静默自动建群（也兼容纯 Bot Token 手动点选建群） | 仅需 Bot 设为话题群管理员并授予「管理话题」权限；配 MTProto 凭证同样享受 512 MiB 并发传输 |
 
 > 修改 `.env` 中的 `BRIDGE_MODE` 后，执行 `docker compose up -d --no-deps telegram-bridge` 即可切换生效。
 </details>
@@ -207,7 +207,7 @@ flowchart LR
 ### 第一步：准备 Telegram 凭证（推荐配齐 MTProto）
 
 1. **`TG_BOT_TOKEN`（必填）**：私聊 [@BotFather](https://t.me/BotFather) 发送 `/newbot` 创建机器人获取。
-2. **`TG_API_ID` & `TG_API_HASH`（强烈推荐）**：登录 [my.telegram.org](https://my.telegram.org) → *API development tools* 创建应用获取，用于启用 **MTProto 完整模式**（后台静默自动建群、2 GB 多连接并发传输、删消息即撤回）。
+2. **`TG_API_ID` & `TG_API_HASH`（强烈推荐）**：登录 [my.telegram.org](https://my.telegram.org) → *API development tools* 创建应用获取，用于启用 **MTProto 完整模式**（后台静默自动建群、512 MiB 多连接并发传输、删消息即撤回）。
    - *注：若暂时无法申请，两项也可留空，仅凭 `TG_BOT_TOKEN` 走 HTTP Bot API 启动体验（`groups` / `topics` 均可用）。*
 
 ### 第二步：一键初始化与启动
@@ -423,6 +423,8 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | | `COMPOSE_PROFILES` / `CF_TUNNEL_TOKEN` | 空 | 设为 `cloudflare` 并填隧道 Token 即自动拉起内置 `cloudflared` |
 | **语音转文字** | `CF_ACCOUNT_ID` / `CF_API_TOKEN` | 空 | 同时填写即启用语音消息下方「📝 转文字」按钮（需 `Workers AI: Read` 权限，免费额度每日 10,000 neurons） |
 | **增强选项** | `TG_OA_FORUM_CHAT` | `0` | 公众号/服务号专用话题群 ID（也可在话题群发 `/oaforum` 指定） |
+| | `TYPING_INDICATOR` | `true` | MTProto 模式下将 Telegram「正在输入 / 录制语音」状态同步到微信 1:1 私聊（需 `agent-wechat >= 4.8.0`，隐私敏感可设为 `false`） |
+| | `MOMENT_NOTIFICATIONS` | `true` | 将朋友圈实时互动通知（点赞、评论、回复、@提醒）推送到机器人私聊（需 `agent-wechat >= 4.4.0`） |
 | | `EMOJI_TO_WECHAT` | `false` | 将 Telegram 常见 Emoji 反向转为微信自带小黄脸代码（如 `😁` → `[呲牙]`） |
 | | `AUTO_RELOGIN` | `false` | 微信掉线后随机延迟自动重登一次（需手机开启「自动登录该设备」，内置防顶号与冷却保护） |
 
@@ -459,7 +461,7 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `sync_avatar` | `true` | 自动建群时同步微信头像为群头像（仅 `groups` 模式） |
 | `mark_read_on_reply` | `true` | 在 Telegram 回复后自动将对应微信会话标为已读 |
 | `create_interval_seconds` | `20` | 两次自动建群最小间隔秒数，防触发限流 |
-| `max_media_mb` | `200` | 单个媒体文件收发体积上限（MB） |
+| `max_media_mb` | `512` | 单个媒体文件收发体积上限（MiB，默认对齐 `agent-wechat` 512 MiB 文件/视频上限） |
 | `tg_transfer_workers` | `0` | 大文件并发 MTProto 连接数（`0` 自动，`1` 单连接，`2`–`16` 指定上限） |
 | `call_notifications` | `true` | 是否推送微信音视频来电通知与一键拒接按钮 |
 | `link_card_images` | `true` | 是否将分享链接渲染为微信风横向图文卡片 |
@@ -469,6 +471,8 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `cf_account_id` / `cf_api_token` | `""` | Cloudflare Workers AI 语音转文字凭证 |
 | `voice_stt_model` / `voice_stt_language` / `voice_stt_prompt` / `voice_stt_proxy` | 见上表 | 语音转文字模型、语言、提示词与独立代理 |
 | `friend_requests` | `true` | 是否将新的微信好友请求推送到机器人私聊 |
+| `moment_notifications` | `true` | 是否将朋友圈实时互动通知推送到机器人私聊（环境变量 `MOMENT_NOTIFICATIONS`，需 `agent-wechat >= 4.4.0`） |
+| `typing_indicator` | `true` | 是否在 MTProto 模式下将输入/录制语音状态同步到微信 1:1 私聊（环境变量 `TYPING_INDICATOR`，需 `agent-wechat >= 4.8.0`） |
 | `auto_rename` | `true` | 微信备注/群名变化后是否自动更新 Telegram 标题 |
 | `gif_as_sticker` | `true` | 是否将 Telegram 发送的 GIF 转为微信原生表情 |
 | `emoji_to_wechat` | `false` | 是否将常见 Emoji 反向转为微信自带小黄脸代码 |

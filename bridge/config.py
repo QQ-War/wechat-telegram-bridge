@@ -75,7 +75,7 @@ class BridgeConfig:
     sync_avatar: bool = True
     mark_read_on_reply: bool = True
     create_interval_seconds: float = 20.0
-    max_media_mb: int = 200
+    max_media_mb: int = 512  # MiB; matches agent-wechat's 512 MiB max file/video limit
     tg_transfer_workers: int = 0  # 0 = auto (4-8 parallel 512 KiB MTProto connections), 1 = stock Telethon, 2-16 = cap
     call_notifications: bool = True
     # Telegram Mini App / web server (calls, chat history, Moments, Favorites, link readers; empty URL = off):
@@ -157,6 +157,7 @@ class BridgeConfig:
             "links_in_app",
             "friend_requests",
             "moment_notifications",
+            "typing_indicator",
             "auto_rename",
             "gif_as_sticker",
             "emoji_to_wechat",

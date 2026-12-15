@@ -5,7 +5,7 @@
 # WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
 # BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、
 # ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、
-# VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、AUTO_RELOGIN、TG_TRANSFER_WORKERS
+# VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、AUTO_RELOGIN、TG_TRANSFER_WORKERS
 
 [wechat]
 # agent-wechat 守护进程（wx serve）的地址。用本项目的 compose.yaml 部署时不用填
@@ -57,8 +57,8 @@ sync_avatar = true
 mark_read_on_reply = true
 # 两次自动建群之间至少间隔多少秒，降低触发 Telegram 频率限制的风险
 create_interval_seconds = 20
-# 单个媒体文件的大小上限（MB），两个方向都适用
-max_media_mb = 200
+# 单个媒体文件的大小上限（MiB），两个方向都适用（默认 512，对齐 agent-wechat 文件/视频 512 MiB 上限）
+max_media_mb = 512
 # 大文件（>= 2 MB）在 Telegram 侧并发收发使用的 MTProto 连接数（环境变量 TG_TRANSFER_WORKERS）：
 #   0 = 自动（下载 4~8 连接、上传 4~6 连接，512 KiB 分片）；1 = 关闭并发，回退 Telethon 单连接；2~16 = 指定上限
 # tg_transfer_workers = 0
