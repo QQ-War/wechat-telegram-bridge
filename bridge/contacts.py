@@ -1830,6 +1830,35 @@ class ContactsMixin:
         except Exception as e:
             log.warning("Could not answer inline contact card query: %s", e)
 
+    async def on_bot_inline_send(self, update) -> None:
+        """Capture `InputBotInlineMessageID` from `UpdateBotInlineSend` (`/setinlinefeedback`) for in-place edits."""
+        from .red_packets import serialize_inline_msg_id
+
+        targets = getattr(self, "_inline_card_targets", None)
+        if not isinstance(targets, dict) or not targets:
+            return
+        now = time.monotonic()
+        stale = [k for k, v in targets.items() if float(v[3]) < now]
+        for k in stale:
+            targets.pop(k, None)
+        uid = getattr(update, "user_id", None)
+        if self.owner_id and uid is not None and int(uid) != int(self.owner_id):
+            return
+        tok = str(getattr(update, "id", "") or getattr(update, "query", "") or "").strip()
+        if not tok:
+            return
+        entry = targets.pop(tok, None)
+        if not entry:
+            return
+        msg_id = getattr(update, "msg_id", None)
+        serialized = serialize_inline_msg_id(msg_id)
+        if not serialized:
+            return
+        wx_msg, wx_thread, wx_server, _ = entry
+        self.store.set_red_packet_inline_msg(
+            wx_msg, serialized, wx_thread=wx_thread, wx_server=wx_server or None,
+        )
+
     async def _upload_bot_inline_photo(
         self, card_png: bytes, chat_id: int, *, file_name: str = "contact-card.png",
     ) -> types.InputPhoto | None:
@@ -1879,8 +1908,9 @@ class ContactsMixin:
         reply_to: int | None,
         silent: bool,
         file_name: str = "contact-card.png",
+        red_packet_target: tuple[str, str, str] | None = None,
     ) -> tuple[bool, object | None]:
-        """Post a user-owned card (contact or chat-history) with real inline buttons via Bot Inline Mode.
+        """Post a user-owned card (contact, chat-history, or outgoing red packet) with real inline buttons via Bot Inline Mode.
 
         Returns `(True, sent_msg)` when Telegram accepted the inline send (even if `sent_msg` could not be
         extracted from updates, so callers never double-post), or `(False, None)` to fall back to direct send.
@@ -1909,6 +1939,13 @@ class ContactsMixin:
             "title": title or "个人名片",
             "expires": time.monotonic() + 60.0,
         }
+        if red_packet_target is not None:
+            targets = getattr(self, "_inline_card_targets", None)
+            if not isinstance(targets, dict):
+                targets = {}
+                self._inline_card_targets = targets
+            wx_msg, wx_thread, wx_server = red_packet_target
+            targets[tok] = (wx_msg, wx_thread, wx_server, time.monotonic() + 120.0)
         try:
             results = await user_client.inline_query(bot_peer, tok, entity=chat_id)
             if not results:

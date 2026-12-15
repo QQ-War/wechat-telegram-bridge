@@ -387,6 +387,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._card_commit_wait: float = 2.0
         self._card_commit_poll: float = 0.25
         self._inline_cards: dict[str, dict] = {}
+        self._inline_card_targets: dict[str, tuple[str, str, str, float]] = {}
         self._inline_disabled_logged: bool = False
         self._notice_tasks: set[asyncio.Task] = set()
         self._bg_tasks: set[asyncio.Task] = set()
@@ -445,6 +446,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self.bot.add_event_handler(self.on_bot_callback, events.CallbackQuery())
         if not self.bot_only:
             self.bot.add_event_handler(self.on_bot_inline_query, events.InlineQuery())
+            self.bot.add_event_handler(self.on_bot_inline_send, events.Raw(types.UpdateBotInlineSend))
         # The user client's update loop may only start once that account is logged in
         # (before that Telegram answers AUTH_KEY_UNREGISTERED), so main() starts it after login.
         await asyncio.gather(self.main(), self.bot.run_until_disconnected())
@@ -2464,14 +2466,28 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             or xhs_imgs_size >= TRIM_MEDIA_BYTES
         )
         t_tg0 = time.monotonic()
+        sent_as_user = False
         try:
-            sent = await self._send_tg(
-                chat, thread, header, prefix, msg, media, reply_to, silent,
-                channels_video_err=channels_video_err,
-                channels_cover=channels_cover,
-                xhs_direct=xhs_direct,
-                voice_meta=voice_meta,
-            )
+            if (
+                outgoing
+                and is_red_packet_message(msg)
+                and isinstance(media, Media)
+                and media.filename == "red-packet-card.png"
+                and not self.bot_only
+            ):
+                sent_as_user, sent = await self._send_outgoing_red_packet_card_as_user(
+                    chat, thread, prefix, msg, media, reply_to, silent,
+                )
+            else:
+                sent = []
+            if not sent_as_user:
+                sent = await self._send_tg(
+                    chat, thread, header, prefix, msg, media, reply_to, silent,
+                    channels_video_err=channels_video_err,
+                    channels_cover=channels_cover,
+                    xhs_direct=xhs_direct,
+                    voice_meta=voice_meta,
+                )
         finally:
             if isinstance(media, Media):
                 media.close()  # large downloads were streamed to a temp file
@@ -2490,14 +2506,20 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 wx_dl_s, tgtransfer.format_rate(media_size, wx_dl_s), tg_send_s,
             )
         for m in sent:
-            self.store.map_message(chat, "bot", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
-            if chat < -1000000000000:
+            if sent_as_user:
                 self.store.map_message(chat, "user", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
-            self._index_tg_fwd_msg(
-                chat, "bot", m, msg["threadId"], msg["id"], msg.get("serverId"), sender_kind="bot",
-            )
-            if not self.bot_only:
-                self._pair(chat, _fingerprint(m), bot=(msg["threadId"], msg["id"], msg.get("serverId")))
+                self._index_tg_fwd_msg(
+                    chat, "user", m, msg["threadId"], msg["id"], msg.get("serverId"), sender_kind="user",
+                )
+            else:
+                self.store.map_message(chat, "bot", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
+                if chat < -1000000000000:
+                    self.store.map_message(chat, "user", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
+                self._index_tg_fwd_msg(
+                    chat, "bot", m, msg["threadId"], msg["id"], msg.get("serverId"), sender_kind="bot",
+                )
+                if not self.bot_only:
+                    self._pair(chat, _fingerprint(m), bot=(msg["threadId"], msg["id"], msg.get("serverId")))
         if t == VOICE:
             if voice_failed_reason and sent:
                 self._note_failed_voice(msg["id"], voice_failed_reason)
@@ -3382,6 +3404,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         if self._is_user_outgoing(msg) and msg.get("serverId") and self.store.is_sent(thread_id, msg["serverId"]):
             return
+        if is_red_packet_message(msg):
+            rp_summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+            if str(rp_summary.get("status") or "").strip() in SETTLED_RED_PACKET_STATUSES:
+                self._red_packet_uncertain.discard(str(message_id))
+            await self._sync_bridged_red_packet_msg(str(message_id), msg)
+            return
         dest = self._dest_for_thread(thread_id)
         hit = self.store.tg_msgs_for_wx(thread_id, message_id, msg.get("serverId"), tg_chat=dest[0] if dest else None)
         if not hit:
@@ -3446,14 +3474,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             elif is_transfer_message(msg):
                 edit_buttons = await self._transfer_buttons(msg)
                 update_buttons = True  # explicitly clear stale buttons once settled
-            elif is_red_packet_message(msg):
-                rp_summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
-                if str(rp_summary.get("status") or "").strip() in SETTLED_RED_PACKET_STATUSES:
-                    self._red_packet_uncertain.discard(str(message_id))
-                await self._sync_bridged_red_packet_msg(
-                    str(message_id), msg, chat_id=chat_id, msg_id=msg_ids[-1],
-                )
-                return
             else:
                 edit_buttons = None
                 update_buttons = False

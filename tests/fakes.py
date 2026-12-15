@@ -999,6 +999,19 @@ class _FakeInlineResult:
             await self._user.on_send(s)
         self._user.sent.append(s)
         self._user.inline_sent.append(s)
+        if getattr(self._bot, "inline_send_handler", None) is not None:
+            upd = types.UpdateBotInlineSend(
+                user_id=self._user.inline_sender_id,
+                query=str(getattr(self.result, "id", "") or ""),
+                id=str(getattr(self.result, "id", "") or ""),
+                msg_id=types.InputBotInlineMessageID64(
+                    dc_id=2,
+                    owner_id=int(self._user.inline_sender_id or 1),
+                    id=70000 + s.id,
+                    access_hash=90000 + s.id,
+                ),
+            )
+            await self._bot.inline_send_handler(upd)
         return s
 
 
@@ -1015,7 +1028,9 @@ class FakeBot:
         self.full_chat_calls: list[int] = []
         self.exported_invites: list[int] = []
         self.inline_handler = None
+        self.inline_send_handler = None
         self.inline_events: list[_FakeInlineQueryEvent] = []
+        self.inline_edits: list = []
         self.uploaded_files: list[tuple[bytes, str]] = []
         self.upload_media_peers: list = []
         self.upload_media_errors: list[Exception] = []
@@ -1072,6 +1087,17 @@ class FakeBot:
                     dc_id=2,
                 )
             )
+        if isinstance(request, functions.messages.EditInlineBotMessageRequest):
+            last_bytes = self.uploaded_files[-1][0] if self.uploaded_files else b""
+            self.inline_edits.append({
+                "id": request.id,
+                "media": request.media,
+                "message": request.message,
+                "entities": request.entities,
+                "reply_markup": request.reply_markup,
+                "uploaded_bytes": last_bytes,
+            })
+            return True
         if isinstance(request, functions.messages.GetFullChatRequest):
             cid = -abs(int(request.chat_id))
             self.full_chat_calls.append(cid)

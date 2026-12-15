@@ -10,12 +10,15 @@ Supports a hybrid dual-surface flow:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime
 
 import httpx
 from telethon import Button, errors
+from telethon.extensions import html as tg_html
+from telethon.tl import functions, types
 
 from . import cards
 from .formatting import (
@@ -91,6 +94,75 @@ def _cb_msg_id(event) -> int | None:
         or getattr(getattr(event, "original_update", None), "msg_id", None)
     )
     return mid if isinstance(mid, int) else None
+
+
+def _cb_inline_msg_id(event):
+    """Return `InputBotInlineMessageID` / `InputBotInlineMessageID64` from an inline callback query, else None."""
+    for cand in (
+        getattr(event, "msg_id", None),
+        getattr(getattr(event, "original_update", None), "msg_id", None),
+    ):
+        if isinstance(cand, (types.InputBotInlineMessageID, types.InputBotInlineMessageID64)):
+            return cand
+    return None
+
+
+def serialize_inline_msg_id(msg_id) -> str:
+    """Serialize a Telethon `InputBotInlineMessageID[64]` to compact JSON, or '' if unsupported."""
+    if isinstance(msg_id, types.InputBotInlineMessageID64):
+        return json.dumps({
+            "v": 64,
+            "dc_id": int(msg_id.dc_id),
+            "owner_id": int(msg_id.owner_id),
+            "id": int(msg_id.id),
+            "access_hash": int(msg_id.access_hash),
+        }, separators=(",", ":"))
+    if isinstance(msg_id, types.InputBotInlineMessageID):
+        return json.dumps({
+            "v": 32,
+            "dc_id": int(msg_id.dc_id),
+            "id": int(msg_id.id),
+            "access_hash": int(msg_id.access_hash),
+        }, separators=(",", ":"))
+    return ""
+
+
+def deserialize_inline_msg_id(raw: str | None):
+    """Deserialize JSON produced by `serialize_inline_msg_id` back to `InputBotInlineMessageID[64]`."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    try:
+        ver = int(obj.get("v") or 0)
+        if ver == 64:
+            return types.InputBotInlineMessageID64(
+                dc_id=int(obj["dc_id"]),
+                owner_id=int(obj["owner_id"]),
+                id=int(obj["id"]),
+                access_hash=int(obj["access_hash"]),
+            )
+        if ver == 32:
+            return types.InputBotInlineMessageID(
+                dc_id=int(obj["dc_id"]),
+                id=int(obj["id"]),
+                access_hash=int(obj["access_hash"]),
+            )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return None
+
+
+def _build_inline_reply_markup(bot, buttons):
+    if buttons is None:
+        return None
+    builder = getattr(bot, "build_reply_markup", None)
+    return builder(buttons) if callable(builder) else buttons
 
 
 def is_pre_send_open_error(err: BaseException) -> bool:
@@ -446,7 +518,14 @@ class RedPacketsMixin:
             ]
         return [[detail_btn("🧧 查看红包详情")]]
 
-    async def _edit_red_packet_msg_buttons(self, chat_id: int, msg_id: int, buttons) -> None:
+    async def _edit_red_packet_msg_buttons(
+        self, chat_id: int | None, msg_id: int | None, buttons, *, inline_msg_id=None,
+    ) -> None:
+        if inline_msg_id is not None:
+            await self._edit_inline_red_packet_msg(inline_msg_id, buttons=buttons)
+            return
+        if chat_id is None or msg_id is None:
+            return
         try:
             await self.bot.edit_message(chat_id, msg_id, None, buttons=buttons)
         except errors.MessageNotModifiedError:
@@ -454,11 +533,130 @@ class RedPacketsMixin:
         except Exception as e:
             log.debug("Could not update red-packet buttons %s/%s: %s", chat_id, msg_id, e)
 
+    async def _edit_inline_red_packet_msg(
+        self,
+        inline_msg_id,
+        *,
+        card_media: Media | None = None,
+        caption_html: str = "",
+        buttons=None,
+        chat_hint: int = 0,
+    ) -> bool:
+        """Edit a right-aligned `via @bot` inline red-packet message (photo + buttons, or buttons only)."""
+        bot = getattr(self, "bot", None)
+        if bot is None or inline_msg_id is None:
+            return False
+        reply_markup = _build_inline_reply_markup(bot, buttons)
+        media_tl = None
+        if card_media is not None:
+            upload_fn = getattr(self, "_upload_bot_inline_photo", None)
+            if not callable(upload_fn):
+                return False
+            input_photo = await upload_fn(card_media.read(), chat_hint, file_name="red-packet-card.png")
+            if input_photo is None:
+                return False
+            media_tl = types.InputMediaPhoto(id=input_photo)
+        msg_text: str | None = None
+        msg_entities = None
+        if card_media is not None:
+            plain, ents = tg_html.parse(caption_html or "")
+            msg_text = plain or ""
+            msg_entities = ents or None
+        req = functions.messages.EditInlineBotMessageRequest(
+            id=inline_msg_id,
+            media=media_tl,
+            message=msg_text,
+            entities=msg_entities,
+            reply_markup=reply_markup,
+        )
+        try:
+            await bot(req)
+            return True
+        except errors.MessageNotModifiedError:
+            if card_media is not None:
+                try:
+                    await bot(functions.messages.EditInlineBotMessageRequest(
+                        id=inline_msg_id, reply_markup=reply_markup,
+                    ))
+                except errors.MessageNotModifiedError:
+                    pass
+                except Exception as e:
+                    log.debug("Could not refresh inline red-packet buttons: %s", e)
+            return True
+        except Exception as e:
+            log.debug("Could not edit inline red-packet message: %s", e)
+            return False
+
+    async def _send_outgoing_red_packet_card_as_user(
+        self,
+        chat_id: int,
+        thread: dict,
+        prefix: str,
+        msg: dict,
+        media: Media,
+        reply_to: int | None,
+        silent: bool,
+    ) -> tuple[bool, list]:
+        """Try to post an outgoing WeChat red-packet card right-aligned via `self.user` (`via @bot` inline mode).
+
+        Returns `(True, sent_msgs)` when Telegram accepted the user-side send, or `(False, [])` so callers fall back
+        to the standard Bot send on the left.
+        """
+        user_client = getattr(self, "user", None)
+        if (
+            self.bot_only
+            or user_client is None
+            or not isinstance(media, Media)
+            or media.filename != "red-packet-card.png"
+        ):
+            return False, []
+        top = self._topic_for(chat_id, thread["id"])
+        reply = reply_to if reply_to is not None else top
+        cap_html = prefix.rstrip("\n")
+        rp_buttons = await self._red_packet_buttons(msg) if is_ordinary_red_packet(msg) else None
+        mid = str(msg.get("id") or "").strip()
+        thread_id = str(msg.get("threadId") or thread.get("id") or "").strip()
+        server_id = str(msg.get("serverId") or "").strip()
+
+        if rp_buttons:
+            inline_sent, first_inline = await self._send_user_inline_card(
+                chat_id,
+                card_png=media.read(),
+                caption_html=cap_html,
+                buttons=rp_buttons,
+                title="微信红包",
+                reply_to=reply,
+                silent=silent,
+                file_name="red-packet-card.png",
+                red_packet_target=(mid, thread_id, server_id) if mid else None,
+            )
+            if inline_sent:
+                return True, ([first_inline] if first_inline is not None else [])
+            return False, []
+
+        # Outgoing enterprise red packet (no buttons needed): direct user send places card cleanly on the right.
+        if not hasattr(user_client, "send_file"):
+            return False, []
+        try:
+            sent = await self._send_as_user_guarded(
+                chat_id,
+                lambda f=media.tg_file(): user_client.send_file(
+                    chat_id, f, caption=cap_html or None, parse_mode="html",
+                    reply_to=reply, silent=silent, force_document=False,
+                ),
+                has_media=True,
+                html_text=cap_html,
+            )
+            return True, ([sent] if sent is not None else [])
+        except Exception as e:
+            log.debug("Could not send outgoing red-packet card via user client (%s); falling back to bot", e)
+            return False, []
+
     async def _resolve_red_packet_target(
         self,
         raw_rpid: str,
-        chat_id: int,
-        msg_id: int,
+        chat_id: int | None,
+        msg_id: int | None,
     ) -> tuple[str, str, str]:
         """Resolve `(wx_msg_id, thread_id, rpid)` from `store.red_packets` with `msgmap` fallback."""
         rpid = (raw_rpid or "").strip()
@@ -470,7 +668,7 @@ class RedPacketsMixin:
                 mid = str(rec.get("wx_msg") or "").strip()
                 thread_id = str(rec.get("wx_thread") or "").strip()
                 server_id = str(rec.get("wx_server") or "").strip()
-        if not mid:
+        if not mid and chat_id is not None and msg_id is not None:
             entry = (
                 self.store.wx_entry_for_tg(chat_id, msg_id, side="bot")
                 or self.store.wx_entry_for_tg(chat_id, msg_id, side="user")
@@ -531,8 +729,9 @@ class RedPacketsMixin:
         claimed_cents: int = 0,
         chat_id: int | None = None,
         msg_id: int | None = None,
+        inline_msg_id=None,
     ) -> bool:
-        """Refresh a bridged Telegram red-packet message (card photo or text) and buttons in place.
+        """Refresh a bridged Telegram red-packet message (inline right-aligned card, bot card photo, or text) in place.
 
         Returns True when updated in place as a rendered visual card photo, False when updated as plain text.
         """
@@ -552,6 +751,7 @@ class RedPacketsMixin:
                     wx_thread=str((rec or {}).get("wx_thread") or ""),
                     wx_server=(rec or {}).get("wx_server") or None,
                 )
+            eff_inline = inline_msg_id or deserialize_inline_msg_id((rec or {}).get("inline_msg_json"))
             fallback_targets: list[tuple[int, list[int]]] = []
             if chat_id is not None and msg_id is not None:
                 fallback_targets.append((chat_id, [msg_id]))
@@ -563,7 +763,7 @@ class RedPacketsMixin:
                         rec_thread, mid, rec.get("wx_server") or None, tg_chat=dest[0] if dest else None,
                     ):
                         fallback_targets.append(hit)
-            if fallback_targets:
+            if eff_inline is not None or fallback_targets:
                 url = self._red_packet_link_for_rpid(rpid) if rpid else None
 
                 def _fb_det(label: str):
@@ -583,9 +783,12 @@ class RedPacketsMixin:
                     ]
                 else:
                     fallback_btns = None
-                for target_chat, target_ids in fallback_targets:
-                    if target_ids:
-                        await self._edit_red_packet_msg_buttons(target_chat, target_ids[-1], fallback_btns)
+                if eff_inline is not None:
+                    await self._edit_red_packet_msg_buttons(None, None, fallback_btns, inline_msg_id=eff_inline)
+                else:
+                    for target_chat, target_ids in fallback_targets:
+                        if target_ids:
+                            await self._edit_red_packet_msg_buttons(target_chat, target_ids[-1], fallback_btns)
             return False
 
         updated_msg = dict(msg)
@@ -597,20 +800,43 @@ class RedPacketsMixin:
             self._red_packet_uncertain.discard(mid)
 
         thread_id = str(updated_msg.get("threadId") or "")
+        server_id = updated_msg.get("serverId")
         if claimed_cents > 0:
             self.store.set_red_packet_claimed_cents(
-                mid, claimed_cents, wx_thread=thread_id, wx_server=updated_msg.get("serverId"),
+                mid, claimed_cents, wx_thread=thread_id, wx_server=server_id,
             )
-        targets: list[tuple[int, list[int]]] = []
+        if inline_msg_id is not None:
+            if ser := serialize_inline_msg_id(inline_msg_id):
+                self.store.set_red_packet_inline_msg(mid, ser, wx_thread=thread_id, wx_server=server_id)
+        eff_inline = inline_msg_id or deserialize_inline_msg_id(
+            self.store.get_red_packet_inline_msg(mid, thread_id, server_id),
+        )
+
+        # Collect mapped targets: `(chat_id, msg_ids, side)` — distinguish user-sent right-aligned vs bot-sent.
+        targets: list[tuple[int, list[int], str]] = []
+        dest = self._dest_for_thread(thread_id) if thread_id else None
         if thread_id:
-            dest = self._dest_for_thread(thread_id)
             if hit := self.store.tg_msgs_for_wx(
-                thread_id, mid, updated_msg.get("serverId"), tg_chat=dest[0] if dest else None,
+                thread_id, mid, server_id, side="bot", tg_chat=dest[0] if dest else None,
             ):
-                targets.append(hit)
+                # In supergroups (`chat < -1000000000000`), `tg_msgs_for_wx(side="bot")` also falls back to `side="user"`;
+                # detect whether the row is actually user-only so we don't mistakenly try bot.edit_message on it.
+                actual_side = "bot"
+                if (
+                    hit[0] < -1000000000000
+                    and hit[1]
+                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="bot") is None
+                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="user") is not None
+                ):
+                    actual_side = "user"
+                targets.append((hit[0], hit[1], actual_side))
+            elif hit_u := self.store.tg_msgs_for_wx(
+                thread_id, mid, server_id, side="user", tg_chat=dest[0] if dest else None,
+            ):
+                targets.append((hit_u[0], hit_u[1], "user"))
         if not targets and chat_id is not None and msg_id is not None:
-            targets.append((chat_id, [msg_id]))
-        if not targets:
+            targets.append((chat_id, [msg_id], "bot"))
+        if not targets and eff_inline is None:
             return False
 
         try:
@@ -623,8 +849,56 @@ class RedPacketsMixin:
         card_media = await self._render_red_packet_card_media(updated_msg, amount_cents=claimed_cents)
         updated_as_card = False
         try:
-            for target_chat, msg_ids in targets:
+            # 1) Right-aligned `via @bot` inline red-packet card: edit photo + inline buttons in place!
+            if eff_inline is not None and card_media is not None:
+                chat_hint = targets[0][0] if targets else (dest[0] if dest else 0)
+                prefix = ""
+                if chat_hint:
+                    _, prefix = await self._resolve_quote(chat_hint, updated_msg)
+                inline_cap = prefix.rstrip("\n")
+                if await self._edit_inline_red_packet_msg(
+                    eff_inline,
+                    card_media=card_media,
+                    caption_html=inline_cap,
+                    buttons=buttons,
+                    chat_hint=chat_hint,
+                ):
+                    return True
+
+            for target_chat, msg_ids, side in targets:
                 _, prefix = await self._resolve_quote(target_chat, updated_msg)
+                if side == "user":
+                    # User-sent outgoing card without `/setinlinefeedback` inline_msg_id:
+                    # edit via `self.user.edit_message` so it stays on the right and visibly turns dark ochre,
+                    # placing a clickable detail link in the caption (user messages cannot carry inline buttons).
+                    user_client = getattr(self, "user", None)
+                    if (
+                        not self.bot_only
+                        and user_client is not None
+                        and hasattr(user_client, "edit_message")
+                        and card_media is not None
+                        and msg_ids
+                    ):
+                        rpid = self.store.find_red_packet_id(mid, thread_id, server_id) or ""
+                        url = self._red_packet_link_for_rpid(rpid) if rpid else None
+                        link_line = f'<a href="{_esc(url)}">🧧 查看红包详情</a>' if url else ""
+                        u_cap = f"{prefix.rstrip(chr(10))}\n{link_line}".strip("\n") if link_line else prefix.rstrip("\n")
+                        try:
+                            await user_client.edit_message(
+                                target_chat,
+                                msg_ids[0],
+                                u_cap or None,
+                                file=card_media.tg_file(),
+                                parse_mode="html",
+                                link_preview=False,
+                            )
+                            updated_as_card = True
+                        except errors.MessageNotModifiedError:
+                            updated_as_card = True
+                        except Exception as e:
+                            log.debug("Could not edit user-sent red-packet card %s/%s: %s", target_chat, msg_ids[0], e)
+                    continue
+
                 if card_media is not None and msg_ids:
                     raw_cap = (header + prefix).rstrip("\n")
                     cap_text = _chunks(raw_cap, TG_CAPTION_LIMIT)[0] if raw_cap else ""
@@ -703,12 +977,16 @@ class RedPacketsMixin:
         self,
         mid: str,
         rpid: str,
-        chat_id: int,
-        msg_id: int,
+        chat_id: int | None,
+        msg_id: int | None,
         is_bridged: bool,
+        *,
+        inline_msg_id=None,
     ) -> None:
         if is_bridged:
-            await self._sync_bridged_red_packet_msg(mid, None, chat_id=chat_id, msg_id=msg_id)
+            await self._sync_bridged_red_packet_msg(
+                mid, None, chat_id=chat_id, msg_id=msg_id, inline_msg_id=inline_msg_id,
+            )
             return
         url = self._red_packet_link_for_rpid(rpid)
         det_btn = Button.url("📋 查看详情", url) if url else Button.inline("📋 查看详情", f"rpv:{rpid}".encode("utf-8"))
@@ -722,7 +1000,18 @@ class RedPacketsMixin:
                 [Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8"))],
                 [det_btn],
             ]
-        await self._edit_red_packet_msg_buttons(chat_id, msg_id, btns)
+        await self._edit_red_packet_msg_buttons(chat_id, msg_id, btns, inline_msg_id=inline_msg_id)
+
+    def _reply_dest_for_red_packet(
+        self, chat_id: int | None, msg_id: int | None, thread_id: str,
+    ) -> tuple[int | None, int | None]:
+        """Return `(target_chat_id, reply_to_msg_id)` for follow-up bot notices (supporting inline callbacks)."""
+        if chat_id is not None:
+            return chat_id, msg_id
+        if thread_id:
+            if dest := self._dest_for_thread(thread_id):
+                return dest[0], dest[1]
+        return None, None
 
     # --- callback: persistent `rpo:<rpid>` one-click open -------------------------
     async def _on_red_packet_open_callback(self, event, raw_rpid: str) -> None:
@@ -734,7 +1023,8 @@ class RedPacketsMixin:
             return
         chat_id = event.chat_id
         msg_id = _cb_msg_id(event)
-        if chat_id is None or msg_id is None:
+        inline_msg_id = _cb_inline_msg_id(event)
+        if inline_msg_id is None and (chat_id is None or msg_id is None):
             await event.answer("无法定位该红包消息", alert=True)
             return
 
@@ -742,17 +1032,24 @@ class RedPacketsMixin:
         if not mid:
             await event.answer("找不到该红包对应的微信消息记录", alert=True)
             return
+        if inline_msg_id is not None:
+            if ser := serialize_inline_msg_id(inline_msg_id):
+                self.store.set_red_packet_inline_msg(mid, ser, wx_thread=thread_id)
         if mid in self._red_packet_busy:
             await event.answer("该红包正在拆开中，请稍候…")
             return
 
-        is_bridged = self._is_bridged_msg(mid, thread_id, chat_id, msg_id)
+        is_bridged = True if inline_msg_id is not None else self._is_bridged_msg(mid, thread_id, chat_id, msg_id)
+        reply_chat, reply_to = self._reply_dest_for_red_packet(chat_id, msg_id, thread_id)
         if mid in self._red_packet_uncertain:
             await self._sync_bridged_red_packet_msg(
-                mid, None, chat_id=chat_id if is_bridged else None, msg_id=msg_id if is_bridged else None,
+                mid, None,
+                chat_id=chat_id if is_bridged else None,
+                msg_id=msg_id if is_bridged else None,
+                inline_msg_id=inline_msg_id,
             )
             if not is_bridged:
-                await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, False)
+                await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, False, inline_msg_id=inline_msg_id)
             await event.answer("上次拆红包未收到回执，请先点击「刷新状态」核对后再试", alert=True)
             return
 
@@ -761,7 +1058,9 @@ class RedPacketsMixin:
         pre_send_err: WeChatError | None = None
         self._red_packet_busy.add(mid)
         try:
-            await self._edit_red_packet_msg_buttons(chat_id, msg_id, [[Button.inline("⏳ 正在拆开…", b"rpnoop:busy")]])
+            await self._edit_red_packet_msg_buttons(
+                chat_id, msg_id, [[Button.inline("⏳ 正在拆开…", b"rpnoop:busy")]], inline_msg_id=inline_msg_id,
+            )
             try:
                 res = await self.wx.open_red_packet(mid)
             except Exception as e:
@@ -796,19 +1095,22 @@ class RedPacketsMixin:
                 if fresh is not None and fstatus in SETTLED_RED_PACKET_STATUSES:
                     self._red_packet_uncertain.discard(mid)
                     await self._sync_bridged_red_packet_msg(
-                        mid, fresh, red_packet_status=fstatus, chat_id=chat_id if is_bridged else None,
+                        mid, fresh, red_packet_status=fstatus,
+                        chat_id=chat_id if is_bridged else None,
                         msg_id=msg_id if is_bridged else None,
+                        inline_msg_id=inline_msg_id,
                     )
                     if not is_bridged:
-                        await self._edit_red_packet_msg_buttons(chat_id, msg_id, None)
+                        await self._edit_red_packet_msg_buttons(chat_id, msg_id, None, inline_msg_id=inline_msg_id)
                     label = _RED_PACKET_STATUS_LABELS.get(fstatus, "已处理")
                     await event.answer(f"该红包{label}")
                     return
-            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, is_bridged)
-            await self.bot.send_message(
-                chat_id, f"⚠️ 拆红包失败：{_esc(red_packet_api_error(e))}",
-                parse_mode="html", reply_to=msg_id, link_preview=False,
-            )
+            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, is_bridged, inline_msg_id=inline_msg_id)
+            if reply_chat is not None:
+                await self.bot.send_message(
+                    reply_chat, f"⚠️ 拆红包失败：{_esc(red_packet_api_error(e))}",
+                    parse_mode="html", reply_to=reply_to, link_preview=False,
+                )
             await event.answer("拆红包失败")
             return
 
@@ -822,11 +1124,12 @@ class RedPacketsMixin:
                 claimed_cents=amt_cents if (resolved_status == "opened" and amt_cents > 0) else 0,
                 chat_id=chat_id if is_bridged else None,
                 msg_id=msg_id if is_bridged else None,
+                inline_msg_id=inline_msg_id,
             )
             if not is_bridged:
-                await self._edit_red_packet_msg_buttons(chat_id, msg_id, None)
+                await self._edit_red_packet_msg_buttons(chat_id, msg_id, None, inline_msg_id=inline_msg_id)
 
-            if not (is_bridged and updated_as_card):
+            if not (is_bridged and updated_as_card) and reply_chat is not None:
                 url = self._red_packet_link_for_rpid(rpid)
                 next_btn = None
                 if (
@@ -851,7 +1154,7 @@ class RedPacketsMixin:
                     show_records=not bool(url),
                 )
                 await self.bot.send_message(
-                    chat_id, reply_text, parse_mode="html", reply_to=msg_id,
+                    reply_chat, reply_text, parse_mode="html", reply_to=reply_to,
                     buttons=reply_btns, link_preview=False,
                 )
             if outcome == "done":
@@ -862,28 +1165,33 @@ class RedPacketsMixin:
             return
 
         if outcome == "refused":
-            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, is_bridged)
+            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, is_bridged, inline_msg_id=inline_msg_id)
             toast, html_detail = describe_red_packet_refusal(
                 res.get("refusal"), res.get("errorMessage"), res.get("retcode"),
             )
-            await self.bot.send_message(
-                chat_id, html_detail, parse_mode="html", reply_to=msg_id, link_preview=False,
-            )
+            if reply_chat is not None:
+                await self.bot.send_message(
+                    reply_chat, html_detail, parse_mode="html", reply_to=reply_to, link_preview=False,
+                )
             await event.answer(toast)
             return
 
         # `unknown` (lost reply or ambiguous post-send error): hide 拆红包 until refreshed!
         await self._sync_bridged_red_packet_msg(
-            mid, None, chat_id=chat_id if is_bridged else None, msg_id=msg_id if is_bridged else None,
+            mid, None,
+            chat_id=chat_id if is_bridged else None,
+            msg_id=msg_id if is_bridged else None,
+            inline_msg_id=inline_msg_id,
         )
         if not is_bridged:
-            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, False)
-        await self.bot.send_message(
-            chat_id,
-            "⚠️ 拆红包请求已发出，但未收到微信回执，当前无法确认是否已领取。"
-            "请先在手机微信确认后再点击「刷新状态」（系统不会自动重复提交）。",
-            parse_mode="html", reply_to=msg_id, link_preview=False,
-        )
+            await self._restore_clicked_buttons(mid, rpid, chat_id, msg_id, False, inline_msg_id=inline_msg_id)
+        if reply_chat is not None:
+            await self.bot.send_message(
+                reply_chat,
+                "⚠️ 拆红包请求已发出，但未收到微信回执，当前无法确认是否已领取。"
+                "请先在手机微信确认后再点击「刷新状态」（系统不会自动重复提交）。",
+                parse_mode="html", reply_to=reply_to, link_preview=False,
+            )
         await event.answer("未收到微信回执，请在手机确认")
 
     # --- callback: persistent `rpv:<rpid>` pure-Bot inspect -----------------------
@@ -896,28 +1204,36 @@ class RedPacketsMixin:
             return
         chat_id = event.chat_id
         msg_id = _cb_msg_id(event)
-        if chat_id is None or msg_id is None:
+        inline_msg_id = _cb_inline_msg_id(event)
+        if inline_msg_id is None and (chat_id is None or msg_id is None):
             await event.answer("无法定位该红包消息", alert=True)
             return
 
-        mid, _, rpid = await self._resolve_red_packet_target(raw_rpid, chat_id, msg_id)
+        mid, thread_id, rpid = await self._resolve_red_packet_target(raw_rpid, chat_id, msg_id)
         if not mid:
             await event.answer("找不到该红包对应的微信消息记录", alert=True)
+            return
+        if inline_msg_id is not None:
+            if ser := serialize_inline_msg_id(inline_msg_id):
+                self.store.set_red_packet_inline_msg(mid, ser, wx_thread=thread_id)
+        reply_chat, reply_to = self._reply_dest_for_red_packet(chat_id, msg_id, thread_id)
+        if reply_chat is None:
+            await event.answer("无法定位该红包所在对话", alert=True)
             return
         await event.answer("正在获取红包信息…")
         try:
             view = await self.wx.red_packet(mid, detail=False)
         except WeChatError as e:
             await self.bot.send_message(
-                chat_id, f"⚠️ 查询红包失败：{_esc(red_packet_api_error(e))}",
-                parse_mode="html", reply_to=msg_id, link_preview=False,
+                reply_chat, f"⚠️ 查询红包失败：{_esc(red_packet_api_error(e))}",
+                parse_mode="html", reply_to=reply_to, link_preview=False,
             )
             return
         except Exception as e:
             log.warning("Red packet inspect failed for %s: %s", mid, e)
             await self.bot.send_message(
-                chat_id, f"⚠️ 查询红包失败：{_esc(type(e).__name__)}",
-                parse_mode="html", reply_to=msg_id, link_preview=False,
+                reply_chat, f"⚠️ 查询红包失败：{_esc(type(e).__name__)}",
+                parse_mode="html", reply_to=reply_to, link_preview=False,
             )
             return
 
@@ -931,11 +1247,12 @@ class RedPacketsMixin:
             await self._sync_bridged_red_packet_msg(
                 mid, None, red_packet_status=status,
                 claimed_cents=view_amt if (status == "opened" and view_amt > 0) else 0,
+                inline_msg_id=inline_msg_id,
             )
 
         text, buttons = self._render_bot_red_packet_view(view, mid=mid, rpid=rpid, offset=0)
         await self.bot.send_message(
-            chat_id, text, parse_mode="html", reply_to=msg_id, buttons=buttons, link_preview=False,
+            reply_chat, text, parse_mode="html", reply_to=reply_to, buttons=buttons, link_preview=False,
         )
 
     # --- callback: persistent `rpr:<rpid>` refresh status after unknown -----------
@@ -948,7 +1265,8 @@ class RedPacketsMixin:
             return
         chat_id = event.chat_id
         msg_id = _cb_msg_id(event)
-        if chat_id is None or msg_id is None:
+        inline_msg_id = _cb_inline_msg_id(event)
+        if inline_msg_id is None and (chat_id is None or msg_id is None):
             await event.answer("无法定位该红包消息", alert=True)
             return
 
@@ -956,7 +1274,10 @@ class RedPacketsMixin:
         if not mid:
             await event.answer("找不到该红包对应的微信消息记录", alert=True)
             return
-        is_bridged = self._is_bridged_msg(mid, thread_id, chat_id, msg_id)
+        if inline_msg_id is not None:
+            if ser := serialize_inline_msg_id(inline_msg_id):
+                self.store.set_red_packet_inline_msg(mid, ser, wx_thread=thread_id)
+        is_bridged = True if inline_msg_id is not None else self._is_bridged_msg(mid, thread_id, chat_id, msg_id)
         try:
             view = await self.wx.red_packet(mid, detail=False)
         except WeChatError as e:
@@ -978,6 +1299,7 @@ class RedPacketsMixin:
             claimed_cents=amt_cents if (status == "opened" and amt_cents > 0) else 0,
             chat_id=chat_id if is_bridged else None,
             msg_id=msg_id if is_bridged else None,
+            inline_msg_id=inline_msg_id,
         )
         if not is_bridged:
             url = self._red_packet_link_for_rpid(rpid)
@@ -996,7 +1318,7 @@ class RedPacketsMixin:
                     [Button.inline("🧧 拆红包", f"rpo:{rpid}".encode("utf-8"))],
                     [det_btn],
                 ]
-            await self._edit_red_packet_msg_buttons(chat_id, msg_id, nb_btns)
+            await self._edit_red_packet_msg_buttons(chat_id, msg_id, nb_btns, inline_msg_id=inline_msg_id)
 
         detail = view.get("detail") if isinstance(view.get("detail"), dict) else None
         amt_cents = int(detail.get("amountCents") or 0) if detail else 0

@@ -95,9 +95,13 @@ class RedPacketStoreAndClientTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(st.get_red_packet_claimed_cents("mid_old", "wxid_bob", "8001"), 0)
                 st.set_red_packet_claimed_cents("mid_old", 888, wx_thread="wxid_bob", wx_server="8001")
                 self.assertEqual(st.get_red_packet_claimed_cents("mid_old", "wxid_bob", "8001"), 888)
+                self.assertEqual(st.get_red_packet_inline_msg("mid_old", "wxid_bob", "8001"), "")
+                st.set_red_packet_inline_msg("mid_old", '{"v":64,"dc_id":2,"owner_id":999,"id":77,"access_hash":88}', wx_thread="wxid_bob", wx_server="8001")
+                self.assertIn('"id":77', st.get_red_packet_inline_msg("mid_old", "wxid_bob", "8001"))
                 rec = st.get_red_packet("LegacyRpId000001")
                 self.assertIsNotNone(rec)
                 self.assertEqual(rec["claimed_cents"], 888)
+                self.assertIn('"id":77', rec["inline_msg_json"])
             finally:
                 st.close()
 
@@ -823,6 +827,135 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply.kwargs.get("reply_to"), legacy_msg.id)
         self.assertIn("¥5.20", reply.text)
         self.assertNotIn("已存入零钱", reply.text)
+
+    async def test_outgoing_red_packet_right_aligned_via_inline_and_in_place_updates(self):
+        import io
+        from PIL import Image
+        from telethon import errors as tg_errors
+        from telethon.tl import types
+        from bridge import cards
+        from tests.fakes import tg_event
+
+        if not cards._font_paths()[3]:
+            self.skipTest("CJK font unavailable in environment")
+
+        # Wire inline query + inline feedback + echo check (must never loop back to WeChat!)
+        self.b.bot.inline_handler = self.b.on_bot_inline_query
+        self.b.bot.inline_send_handler = self.b.on_bot_inline_send
+        self.b.user.inline_bot = self.b.bot
+        self.b.user.inline_sender_id = self.b.owner_id
+        async def _noop():
+            return None
+
+        self.b.web_app = SimpleNamespace(
+            red_packet_link=lambda rpid: f"https://t.me/mybot/app?startapp=p_{rpid}",
+            stop=_noop,
+        )
+
+        async def echo_user_send(sent_obj):
+            await self.b.on_tg_message(tg_event(
+                sent_obj.chat, sent_obj.id, sent_obj.message,
+                media=sent_obj.media, media_uid=sent_obj._media_uid,
+                via_bot_id=sent_obj.via_bot_id,
+            ))
+
+        self.b.user.on_send = echo_user_send
+
+        # 1) Outgoing 1:1 red packet -> sent via user inline (right-aligned, no `我 (手机端)` caption, zero WeChat echo)
+        sends_before = len(self.daemon.sends)
+        mid_direct = "rp_out_right_1"
+        self._add_rp(mid_direct, BOB, status="unopened", direction="outgoing", greeting="新年快乐", server="8901")
+        await self.b.handle_event({"cursor": "95", "kind": "message.committed",
+                                   "data": {"messageId": mid_direct, "threadId": BOB, "origin": "live"}})
+        self.assertEqual(len(self.daemon.sends), sends_before)
+        self.assertEqual(len(self.b.user.inline_sent), 1)
+        u_msg = self.b.user.inline_sent[-1]
+        self.assertEqual(u_msg.chat, self.bob_chat)
+        self.assertEqual(u_msg.kwargs.get("caption"), "")
+        self.assertIsNotNone(self.b.store.get_red_packet_inline_msg(mid_direct, BOB, "8901"))
+        self.assertTrue(bool(self.b.store.get_red_packet_inline_msg(mid_direct, BOB, "8901")))
+
+        # Recipient claims on WeChat -> message.updated edits the right-aligned inline card via EditInlineBotMessageRequest!
+        self.daemon.messages[mid_direct]["summary"]["status"] = "opened"
+        await self.b.handle_event({"cursor": "96", "kind": "message.updated",
+                                   "data": {"messageId": mid_direct, "threadId": BOB, "change": "payment_status_changed"}})
+        self.assertEqual(len(self.b.bot.inline_edits), 1)
+        ie = self.b.bot.inline_edits[-1]
+        with Image.open(io.BytesIO(ie["uploaded_bytes"])) as im_settled:
+            self.assertEqual(im_settled.getpixel((6, 6)), (175, 110, 42))
+        self.assertEqual(
+            [[b.text for b in row.buttons] for row in ie["reply_markup"].rows],
+            [["🧧 查看红包详情"]],
+        )
+
+        # 2) Outgoing group lucky-draw red packet -> right-aligned with [拆红包] + [查看详情];
+        #    clicking [拆红包] via UpdateInlineBotCallbackQuery (chat_id=None, msg_id=None, inline msg_id) updates card in place!
+        mid_grp = "rp_out_right_grp"
+        self._add_rp(mid_grp, ROOM, status="unopened", direction="outgoing", greeting="发红包啦", server="8902")
+        await self.b.handle_event({"cursor": "97", "kind": "message.committed",
+                                   "data": {"messageId": mid_grp, "threadId": ROOM, "origin": "live"}})
+        u_grp = self.b.user.inline_sent[-1]
+        open_cb_bytes = self._btn_data(u_grp.kwargs["reply_markup"].rows[0].buttons[0])
+        self.daemon.red_packet_open_results[mid_grp] = {
+            "messageId": mid_grp,
+            "outcome": "done",
+            "sent": True,
+            "kind": "lucky_draw",
+            "redPacketStatus": "opened",
+            "senderName": "我",
+            "detail": {"amountCents": 666, "records": []},
+        }
+        bot_sent_before = len(self.b.bot.sent)
+        inline_id = types.InputBotInlineMessageID64(dc_id=2, owner_id=999, id=77777, access_hash=88888)
+        ev_inline = SimpleNamespace(
+            sender_id=999,
+            data=open_cb_bytes,
+            chat_id=None,
+            message_id=None,
+            msg_id=None,
+            original_update=types.UpdateInlineBotCallbackQuery(
+                query_id=1, user_id=999, msg_id=inline_id, chat_instance=1, data=open_cb_bytes,
+            ),
+            answers=[],
+        )
+        async def _ans(text="", alert=False):
+            ev_inline.answers.append((text, alert))
+        ev_inline.answer = _ans
+        await self.b.on_bot_callback(ev_inline)
+        self.assertEqual(len(self.b.bot.sent), bot_sent_before)  # zero extra reply message!
+        self.assertIn("¥6.66", ev_inline.answers[-1][0])
+        self.assertEqual(self.b.store.get_red_packet_claimed_cents(mid_grp, ROOM, "8902"), 666)
+        self.assertEqual(self.b.bot.inline_edits[-1]["id"], inline_id)
+        with Image.open(io.BytesIO(self.b.bot.inline_edits[-1]["uploaded_bytes"])) as im_g:
+            self.assertEqual(im_g.getpixel((6, 6)), (175, 110, 42))
+
+        # 3) Without /setinlinefeedback (no inline_msg_id captured) on outgoing 1:1 red packet ->
+        #    message.updated falls back to self.user.edit_message with dark-ochre card + clickable detail link!
+        self.b.bot.inline_send_handler = None
+        mid_nofb = "rp_out_right_nofb"
+        self._add_rp(mid_nofb, BOB, status="unopened", direction="outgoing", greeting="无反馈模式", server="8903")
+        await self.b.handle_event({"cursor": "98", "kind": "message.committed",
+                                   "data": {"messageId": mid_nofb, "threadId": BOB, "origin": "live"}})
+        u_nofb = self.b.user.inline_sent[-1]
+        self.assertEqual(self.b.store.get_red_packet_inline_msg(mid_nofb, BOB, "8903"), "")
+        self.daemon.messages[mid_nofb]["summary"]["status"] = "opened"
+        await self.b.handle_event({"cursor": "99", "kind": "message.updated",
+                                   "data": {"messageId": mid_nofb, "threadId": BOB, "change": "payment_status_changed"}})
+        u_edit = next(e for e in reversed(self.b.user.edited) if e[1] == u_nofb.id and e[3].get("file") is not None)
+        u_edit[3]["file"].seek(0)
+        with Image.open(io.BytesIO(u_edit[3]["file"].read())) as im_nf:
+            self.assertEqual(im_nf.getpixel((6, 6)), (175, 110, 42))
+        self.assertIn("https://t.me/mybot/app?startapp=p_", u_edit[2] or "")
+
+        # 4) When /setinline is disabled (BotInlineDisabledError), outgoing red packet falls back cleanly to self.bot!
+        self.b.user.inline_error = tg_errors.BotInlineDisabledError(request=None)
+        mid_fb = "rp_out_fb_bot"
+        self._add_rp(mid_fb, BOB, status="unopened", direction="outgoing", greeting="降级测试", server="8904")
+        await self.b.handle_event({"cursor": "100", "kind": "message.committed",
+                                   "data": {"messageId": mid_fb, "threadId": BOB, "origin": "live"}})
+        bot_fb = self.b.bot.sent[-1]
+        self.assertEqual(getattr(bot_fb.file, "name", ""), "red-packet-card.png")
+        self.assertIn("手机端", bot_fb.kwargs.get("caption") or "")
 
 
 def _make_init_data(bot_token: str, user_id: int) -> str:

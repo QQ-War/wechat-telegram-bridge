@@ -86,12 +86,13 @@ CREATE TABLE IF NOT EXISTS chat_histories (
 CREATE INDEX IF NOT EXISTS chat_histories_server ON chat_histories (wx_thread, wx_server);
 -- Ordinary WeChat red packets (`49/2001`, `sceneid=1002`) opened via inline callbacks or Mini App (`?startapp=p_<id>`).
 CREATE TABLE IF NOT EXISTS red_packets (
-    id            TEXT PRIMARY KEY,
-    wx_msg        TEXT NOT NULL UNIQUE,
-    wx_thread     TEXT NOT NULL,
-    wx_server     TEXT NOT NULL DEFAULT '',
-    claimed_cents INTEGER NOT NULL DEFAULT 0,
-    created_at    INTEGER NOT NULL
+    id              TEXT PRIMARY KEY,
+    wx_msg          TEXT NOT NULL UNIQUE,
+    wx_thread       TEXT NOT NULL,
+    wx_server       TEXT NOT NULL DEFAULT '',
+    claimed_cents   INTEGER NOT NULL DEFAULT 0,
+    inline_msg_json TEXT NOT NULL DEFAULT '',
+    created_at      INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS red_packets_server ON red_packets (wx_thread, wx_server);
 CREATE INDEX IF NOT EXISTS msgmap_wx_msg ON msgmap (wx_msg);
@@ -148,6 +149,8 @@ class Store:
         rp_cols = {r[1] for r in self.db.execute("PRAGMA table_info(red_packets)").fetchall()}
         if "claimed_cents" not in rp_cols:
             self.db.execute("ALTER TABLE red_packets ADD COLUMN claimed_cents INTEGER NOT NULL DEFAULT 0")
+        if "inline_msg_json" not in rp_cols:
+            self.db.execute("ALTER TABLE red_packets ADD COLUMN inline_msg_json TEXT NOT NULL DEFAULT ''")
         self._cache_seq = 0
         self._closed = False
         self._max_sent = max(0, int(max_sent))
@@ -843,7 +846,8 @@ class Store:
 
     def get_red_packet(self, rpid: str) -> dict | None:
         row = self.db.execute(
-            "SELECT id, wx_msg, wx_thread, wx_server, created_at, claimed_cents FROM red_packets WHERE id=?",
+            "SELECT id, wx_msg, wx_thread, wx_server, created_at, claimed_cents, inline_msg_json "
+            "FROM red_packets WHERE id=?",
             (rpid,),
         ).fetchone()
         if not row:
@@ -855,6 +859,7 @@ class Store:
             "wx_server": row[3],
             "created_at": row[4],
             "claimed_cents": int(row[5] or 0),
+            "inline_msg_json": str(row[6] or ""),
         }
 
     def set_red_packet_claimed_cents(
@@ -886,6 +891,36 @@ class Store:
             return 0
         row = self.db.execute("SELECT claimed_cents FROM red_packets WHERE id=?", (rpid,)).fetchone()
         return int(row[0] or 0) if row else 0
+
+    def set_red_packet_inline_msg(
+        self,
+        wx_msg: str,
+        inline_msg_json: str,
+        *,
+        wx_thread: str = "",
+        wx_server: str | int | None = None,
+    ) -> None:
+        """Persist serialized `InputBotInlineMessageID` for in-place editing of right-aligned via-bot cards."""
+        raw = str(inline_msg_json or "").strip()
+        if not raw or not wx_msg:
+            return
+        rpid = self.find_red_packet_id(wx_msg, wx_thread, wx_server)
+        if not rpid and wx_thread:
+            rpid = self.red_packet_id(wx_msg, wx_thread, wx_server)
+        if rpid:
+            self.db.execute("UPDATE red_packets SET inline_msg_json=? WHERE id=?", (raw, rpid))
+
+    def get_red_packet_inline_msg(
+        self,
+        wx_msg: str,
+        wx_thread: str = "",
+        wx_server: str | int | None = None,
+    ) -> str:
+        rpid = self.find_red_packet_id(wx_msg, wx_thread, wx_server)
+        if not rpid:
+            return ""
+        row = self.db.execute("SELECT inline_msg_json FROM red_packets WHERE id=?", (rpid,)).fetchone()
+        return str(row[0] or "") if row else ""
 
     # --- Moments real-time interaction notifications (agent-wechat >= 4.4.0) ---
     @staticmethod
