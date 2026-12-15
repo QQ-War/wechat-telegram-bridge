@@ -1288,6 +1288,147 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.b.web_app = None
 
+    async def test_bot_incoming_message_preserves_media_group_id(self):
+        from bridge.botapi import BotIncomingMessage
+
+        grouped = BotIncomingMessage(
+            self.b.bot,
+            {
+                "message_id": 501,
+                "date": 1700000000,
+                "media_group_id": "1372617360001",
+                "photo": [{"file_id": "p1", "file_unique_id": "u1", "file_size": 100}],
+                "caption": "一套图",
+            },
+        )
+        single = BotIncomingMessage(
+            self.b.bot,
+            {
+                "message_id": 502,
+                "date": 1700000001,
+                "photo": [{"file_id": "p2", "file_unique_id": "u2", "file_size": 100}],
+            },
+        )
+        self.assertEqual(grouped.grouped_id, "1372617360001")
+        self.assertIsNone(single.grouped_id)
+
+    async def test_send_media_group_supports_mixed_photo_and_video_album(self):
+        import io
+        import json
+
+        from bridge.botapi import AlbumMediaItem
+
+        pic = _png(64, 64, (220, 40, 60))
+        vid = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"
+        thumb = _png(32, 32, (10, 20, 30))
+
+        pic_f = io.BytesIO(pic)
+        pic_f.name = "p1.png"
+        vid_f = io.BytesIO(vid)
+        vid_f.name = "v1.mp4"
+        thumb_f = io.BytesIO(thumb)
+        thumb_f.name = "thumb.jpg"
+
+        sent_msgs = await self.b.bot.send_file(
+            FORUM,
+            [
+                AlbumMediaItem(file=pic_f, kind="photo", mime_type="image/png"),
+                AlbumMediaItem(
+                    file=vid_f,
+                    kind="video",
+                    mime_type="video/mp4",
+                    width=720,
+                    height=1280,
+                    duration=12,
+                    supports_streaming=True,
+                    thumb=thumb_f,
+                ),
+            ],
+            caption=["<b>Alice</b>", ""],
+            parse_mode="html",
+        )
+        self.assertIsInstance(sent_msgs, list)
+        self.assertEqual(len(sent_msgs), 2)
+        mg_call = [p for m, p, _ in self.tg_server.calls if m == "sendMediaGroup"][-1]
+        media_spec = json.loads(mg_call["media"]) if isinstance(mg_call["media"], str) else mg_call["media"]
+        self.assertEqual(len(media_spec), 2)
+        self.assertEqual(media_spec[0]["type"], "photo")
+        self.assertEqual(media_spec[0]["media"], "attach://photo_0")
+        self.assertEqual(media_spec[0]["caption"], "<b>Alice</b>")
+        self.assertEqual(media_spec[0]["parse_mode"], "HTML")
+        self.assertEqual(media_spec[1]["type"], "video")
+        self.assertEqual(media_spec[1]["media"], "attach://video_1")
+        self.assertTrue(media_spec[1]["supports_streaming"])
+        self.assertEqual(media_spec[1]["width"], 720)
+        self.assertEqual(media_spec[1]["height"], 1280)
+        self.assertEqual(media_spec[1]["duration"], 12)
+        self.assertEqual(media_spec[1]["thumbnail"], "attach://thumb_1")
+        self.assertNotIn("caption", media_spec[1])
+        mg_files = {f: b for m, f, b in self.tg_server.uploaded_files[-3:] if m == "sendMediaGroup"}
+        self.assertEqual(mg_files["photo_0"], pic)
+        self.assertEqual(mg_files["video_1"], vid)
+        self.assertEqual(mg_files["thumb_1"], thumb)
+
+    async def test_botapi_bidirectional_media_group_end_to_end(self):
+        import asyncio
+        import json
+
+        self.b.owner_id = OWNER
+        self.b.tg_ready.set()
+        self.b.wx_ready = True
+        self.b.forum_chat = FORUM
+        self.b.store.link_topic("wxid_alice", FORUM, 4001, "Alice")
+        self.daemon.add_thread("wxid_alice", "Alice", kind="direct")
+        self.b._tg_album_debounce = 0.03
+        self.b._wx_group_idle = 0.04
+
+        # 1) WeChat -> Telegram via BotApiClient sendMediaGroup (mixed photo + video)
+        self.daemon.add_message(
+            "bm1", "wxid_alice", "", type_=3, sender="wxid_alice", server="9101",
+            mediaGroup={"id": "botgrp-1", "count": 2, "type": 1},
+        )
+        self.daemon.add_message(
+            "bm2", "wxid_alice", "", type_=43, sender="wxid_alice", server="9102",
+            mediaGroup={"id": "botgrp-1", "count": 2, "type": 1},
+        )
+        self.daemon.media["bm1"] = [{"id": "ba1", "kind": "image", "variant": "original", "state": "available", "sizeBytes": 100}]
+        self.daemon.media["bm2"] = [{"id": "ba2", "kind": "video", "variant": "normal", "state": "available", "sizeBytes": 200}]
+        self.daemon.media_bytes["ba1"] = (_png(64, 64, (200, 30, 30)), "image/png")
+        self.daemon.media_bytes["ba2"] = (b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom", "video/mp4")
+
+        await self.b.on_wx_message("bm1", "live")
+        await self.b.on_wx_message("bm2", "live")
+        await asyncio.sleep(0.08)
+
+        mg_call = [p for m, p, _ in self.tg_server.calls if m == "sendMediaGroup"][-1]
+        media_spec = json.loads(mg_call["media"]) if isinstance(mg_call["media"], str) else mg_call["media"]
+        self.assertEqual([m["type"] for m in media_spec], ["photo", "video"])
+        self.assertEqual(int(mg_call["message_thread_id"]), 4001)
+
+        # 2) Telegram Bot API incoming media_group_id (3 photos) -> WeChat media_batch (asSet=True)
+        for idx, fid in enumerate(("tg_f1", "tg_f2", "tg_f3")):
+            self.tg_server.files[fid] = (f"photos/{fid}.jpg", _png(48, 48, (idx * 60, 80, 120)))
+            await self.b.bot.process_update({
+                "update_id": 950 + idx,
+                "message": {
+                    "message_id": 960 + idx,
+                    "date": 1700000100 + idx,
+                    "from": {"id": OWNER},
+                    "chat": {"id": FORUM, "type": "supergroup", "is_forum": True},
+                    "is_topic_message": True,
+                    "message_thread_id": 4001,
+                    "media_group_id": "tg-bot-album-1",
+                    "photo": [{"file_id": fid, "file_unique_id": f"u-{fid}", "file_size": 100}],
+                },
+            })
+        await self._flush_handlers()
+        await asyncio.sleep(0.12)
+
+        batch_sends = [b for b, _ in self.daemon.sends if b.get("kind") == "media_batch"]
+        self.assertEqual(len(batch_sends), 1)
+        self.assertTrue(batch_sends[0]["asSet"])
+        self.assertEqual(len(batch_sends[0]["items"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

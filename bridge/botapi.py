@@ -92,6 +92,21 @@ class BotApiFileTooBigError(errors.BadRequestError):
         super().__init__(request=None, message=message)
 
 
+@dataclass
+class AlbumMediaItem:
+    """One photo or video item inside a Telegram `sendMediaGroup` album."""
+
+    file: Any
+    kind: str = "photo"  # "photo" | "video"
+    mime_type: str | None = None
+    width: int | None = None
+    height: int | None = None
+    duration: int | None = None
+    supports_streaming: bool = True
+    thumb: Any = None
+    cover: Any = None
+
+
 class _UploadedBlob:
     def __init__(self, data: bytes, name: str):
         self.data = data
@@ -621,6 +636,8 @@ class BotIncomingMessage:
         self._raw = raw
         self.id = int(raw["message_id"])
         self.date = int(raw["date"]) if raw.get("date") is not None else None
+        gid = raw.get("media_group_id")
+        self.grouped_id: str | None = str(gid) if gid is not None and str(gid) else None
         self.message = raw.get("text") or raw.get("caption") or ""
         raw_entities = raw.get("entities") if raw.get("text") is not None else raw.get("caption_entities")
         self.entities = _bot_entities_to_tl(raw_entities)
@@ -1359,18 +1376,58 @@ class BotApiClient:
                 media_specs: list[dict[str, Any]] = []
                 try:
                     for idx, item in enumerate(items):
-                        iname, imime, isize = _inspect_upload_source(item, mime_type or "image/jpeg")
+                        if isinstance(item, AlbumMediaItem):
+                            raw_item = item.file
+                            is_video_item = item.kind == "video"
+                            default_mime = item.mime_type or ("video/mp4" if is_video_item else (mime_type or "image/jpeg"))
+                            iname, imime, isize = _inspect_upload_source(raw_item, default_mime)
+                        else:
+                            raw_item = item
+                            iname, imime, isize = _inspect_upload_source(raw_item, mime_type or "image/jpeg")
+                            is_video_item = imime.startswith("video/")
                         if self.max_upload_bytes and isize > self.max_upload_bytes:
                             raise BotApiFileTooBigError(
                                 f"file size {isize} exceeds official Telegram Bot API "
                                 f"{self.max_upload_bytes // 1048576} MB upload limit"
                             )
-                        ituple, ifp = _open_upload_tuple(item, iname, imime)
+                        ituple, ifp = _open_upload_tuple(raw_item, iname, imime)
                         if ifp is not None:
                             fps.append(ifp)
-                        key = f"photo_{idx}"
+                        key = f"video_{idx}" if is_video_item else f"photo_{idx}"
                         files_map[key] = ituple
-                        spec: dict[str, Any] = {"type": "photo", "media": f"attach://{key}"}
+                        if is_video_item:
+                            spec: dict[str, Any] = {
+                                "type": "video",
+                                "media": f"attach://{key}",
+                                "supports_streaming": bool(
+                                    item.supports_streaming if isinstance(item, AlbumMediaItem) else supports_streaming
+                                ),
+                            }
+                            if isinstance(item, AlbumMediaItem):
+                                if item.width and item.width > 0:
+                                    spec["width"] = int(item.width)
+                                if item.height and item.height > 0:
+                                    spec["height"] = int(item.height)
+                                if item.duration is not None and item.duration >= 0:
+                                    spec["duration"] = int(item.duration)
+                                if item.thumb is not None:
+                                    tname, tmime, _ = _inspect_upload_source(item.thumb, "image/jpeg")
+                                    ttuple, tfp = _open_upload_tuple(item.thumb, tname, tmime)
+                                    if tfp is not None:
+                                        fps.append(tfp)
+                                    tkey = f"thumb_{idx}"
+                                    files_map[tkey] = ttuple
+                                    spec["thumbnail"] = f"attach://{tkey}"
+                                if item.cover is not None:
+                                    cname, cmime, _ = _inspect_upload_source(item.cover, "image/jpeg")
+                                    ctuple, cfp = _open_upload_tuple(item.cover, cname, cmime)
+                                    if cfp is not None:
+                                        fps.append(cfp)
+                                    ckey = f"cover_{idx}"
+                                    files_map[ckey] = ctuple
+                                    spec["cover"] = f"attach://{ckey}"
+                        else:
+                            spec = {"type": "photo", "media": f"attach://{key}"}
                         cap_i = album_caps[idx] if idx < len(album_caps) else ""
                         if cap_i:
                             spec["caption"] = cap_i

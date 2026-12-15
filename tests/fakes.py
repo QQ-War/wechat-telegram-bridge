@@ -150,6 +150,13 @@ class FakeDaemon:
         self.red_packet_open_errors: dict[str, tuple[int, str] | Exception] = {}
         self.red_packet_inspects: list[tuple[str, dict[str, str]]] = []
         self.red_packet_opens: list[str] = []
+        # media batch (agent-wechat >= 4.8.0)
+        self.media_batch_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
+        self.media_batch_override: dict | list[dict | None] | None = None
+        self.media_batch_jobs: dict[str, dict] = {}
+        self.media_batch_retries: list[tuple[str, dict]] = []
+        self.media_batch_retry_override: dict[str, dict] = {}
+        self.media_batch_retry_errors: dict[str, tuple[int, str]] = {}
 
     def add_thread(self, tid, name, kind="direct"):
         self.threads[tid] = {"id": tid, "accountId": ACC, "peerId": tid, "kind": kind, "displayName": name,
@@ -557,6 +564,68 @@ class FakeDaemon:
                 if pid in self.expired_sticker_preps:
                     self.expired_sticker_preps.discard(pid)
                     return httpx.Response(410, json={"error": {"code": "sticker_preparation_expired"}})
+            if body.get("kind") == "media_batch":
+                err_spec = (
+                    self.media_batch_error.pop(0)
+                    if isinstance(self.media_batch_error, list) and self.media_batch_error
+                    else (None if isinstance(self.media_batch_error, list) else self.media_batch_error)
+                )
+                if err_spec:
+                    st, code = err_spec
+                    return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+                items = list(body.get("items") or [])
+                if not (2 <= len(items) <= 99):
+                    return httpx.Response(400, json={"error": {"code": "invalid_media_batch", "retryable": False}})
+                if body.get("asSet") and len(items) < 3:
+                    return httpx.Response(400, json={"error": {"code": "media_set_too_small", "retryable": False}})
+                for it in items:
+                    if it.get("kind") not in ("image", "video") or not it.get("sourceId"):
+                        return httpx.Response(400, json={"error": {"code": "invalid_media_batch", "retryable": False}})
+                    if it.get("kind") == "image" and "videoQuality" in it:
+                        return httpx.Response(400, json={"error": {"code": "invalid_request", "retryable": False}})
+                    if it.get("kind") == "video" and "imageQuality" in it:
+                        return httpx.Response(400, json={"error": {"code": "invalid_request", "retryable": False}})
+                self.sends.append((body, request.headers["idempotency-key"]))
+                n = len(self.sends)
+                jid = f"batchjob{n}"
+                ov = (
+                    self.media_batch_override.pop(0)
+                    if isinstance(self.media_batch_override, list) and self.media_batch_override
+                    else (None if isinstance(self.media_batch_override, list) else self.media_batch_override)
+                )
+                if ov is not None:
+                    settled = {"id": jid, "kind": "send_batch", **ov}
+                else:
+                    as_set = bool(body.get("asSet"))
+                    outcomes = []
+                    msg_ids = []
+                    for idx, it in enumerate(items):
+                        lid = f"local-batch-{n}-{idx}"
+                        sid = f"88{n}{idx:02d}"
+                        msg_ids.append(lid)
+                        outcomes.append({
+                            "index": idx,
+                            "kind": it["kind"],
+                            "sourceId": it["sourceId"],
+                            "jobId": f"subjob-{n}-{idx}",
+                            "state": "accepted",
+                            "serverMessageId": sid,
+                            "messageId": lid,
+                            "reason": None,
+                            "retryable": False,
+                        })
+                    settled = {
+                        "id": jid,
+                        "kind": "send_batch",
+                        "state": "succeeded",
+                        "result": {
+                            "messageIds": msg_ids,
+                            "mediaGroup": {"id": f"grp-{n}", "count": len(items)} if as_set else None,
+                            "items": outcomes,
+                        },
+                    }
+                self.media_batch_jobs[jid] = settled
+                return httpx.Response(202, json={"id": jid, "kind": "send_batch", "state": "queued"})
             self.sends.append((body, request.headers["idempotency-key"]))
             n = len(self.sends)
             if body.get("kind") == "sticker":
@@ -661,16 +730,64 @@ class FakeDaemon:
             n = rest[1].removeprefix("send")
             return httpx.Response(200, json={"id": rest[1], "state": "accepted", "serverId": f"90{n}"})
         if rest[0] in ("jobs", "media-jobs"):
-            if rest[1] in self.transfer_jobs:
-                return httpx.Response(200, json=self.transfer_jobs[rest[1]])
-            if rest[1].startswith("stjob"):
-                n = rest[1].removeprefix("stjob")
-                return httpx.Response(200, json={"id": rest[1], "state": "available", "kind": "sticker_send",
+            jid = rest[1]
+            if len(rest) == 3 and rest[2] == "retry" and m == "POST":
+                body = json.loads(request.content) if request.content else {}
+                self.media_batch_retries.append((jid, body))
+                if jid in self.media_batch_retry_errors:
+                    st, code = self.media_batch_retry_errors[jid]
+                    return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+                if jid not in self.media_batch_jobs:
+                    return httpx.Response(404, json={"error": {"code": "not_found", "retryable": False}})
+                if jid in self.media_batch_retry_override:
+                    self.media_batch_jobs[jid] = {"id": jid, "kind": "send_batch", **self.media_batch_retry_override[jid]}
+                else:
+                    cur = self.media_batch_jobs[jid]
+                    res = cur.get("result") or {}
+                    new_items = []
+                    new_mids = []
+                    any_needs_review = False
+                    for it in res.get("items") or []:
+                        item_copy = dict(it)
+                        if item_copy.get("retryable") and item_copy.get("state") in ("failed", "cancelled"):
+                            idx = int(item_copy.get("index", len(new_items)))
+                            lid = f"local-retry-{jid}-{idx}"
+                            sid = f"89{len(self.media_batch_retries)}{idx:02d}"
+                            item_copy.update(
+                                state="accepted",
+                                serverMessageId=sid,
+                                messageId=lid,
+                                reason=None,
+                                retryable=False,
+                            )
+                        elif item_copy.get("state") == "needs_review":
+                            any_needs_review = True
+                        if item_copy.get("messageId"):
+                            new_mids.append(item_copy["messageId"])
+                        new_items.append(item_copy)
+                    self.media_batch_jobs[jid] = {
+                        "id": jid,
+                        "kind": "send_batch",
+                        "state": "partial" if any_needs_review else "succeeded",
+                        "result": {
+                            "messageIds": new_mids,
+                            "mediaGroup": res.get("mediaGroup"),
+                            "items": new_items,
+                        },
+                    }
+                return httpx.Response(202, json={"id": jid, "kind": "send_batch", "state": "queued"})
+            if jid in self.media_batch_jobs:
+                return httpx.Response(200, json=self.media_batch_jobs[jid])
+            if jid in self.transfer_jobs:
+                return httpx.Response(200, json=self.transfer_jobs[jid])
+            if jid.startswith("stjob"):
+                n = jid.removeprefix("stjob")
+                return httpx.Response(200, json={"id": jid, "state": "available", "kind": "sticker_send",
                                                  "result": {"serverAcceptance": "accepted",
                                                             "serverMessageId": f"80{n}",
                                                             "messageId": f"local-sticker-{n}"}})
-            n = rest[1].removeprefix("job")
-            return httpx.Response(200, json={"id": rest[1], "state": "accepted", "serverMessageId": f"80{n}",
+            n = jid.removeprefix("job")
+            return httpx.Response(200, json={"id": jid, "state": "accepted", "serverMessageId": f"80{n}",
                                              "result": {"messageIds": [f"local-media-{n}"]}})
         if rest[0] == "forwards" and len(rest) == 1 and m == "POST":
             err_spec = self.forward_error.pop(0) if isinstance(self.forward_error, list) and self.forward_error else (
@@ -872,6 +989,8 @@ class FakeBot:
         self.uploaded_files: list[tuple[bytes, str]] = []
         self.upload_media_peers: list = []
         self.upload_media_errors: list[Exception] = []
+        self.album_returns_list: bool = False
+        self.album_send_errors: list[Exception] = []
 
     @staticmethod
     def build_reply_markup(buttons):
@@ -976,6 +1095,22 @@ class FakeBot:
         self.deleted.extend(ids)
 
     async def send_file(self, chat, file, **kw):
+        if isinstance(file, (list, tuple)):
+            if self.album_send_errors:
+                raise self.album_send_errors.pop(0)
+            if self.album_returns_list:
+                caps = kw.get("caption")
+                cap_list = list(caps) if isinstance(caps, (list, tuple)) else [caps]
+                out = []
+                for idx, item in enumerate(file):
+                    item_kw = dict(kw)
+                    item_kw["caption"] = cap_list[idx] if idx < len(cap_list) else ""
+                    item_kw["_album_len"] = len(file)
+                    item_kw["_album_idx"] = idx
+                    s = Sent(chat, file=item, kwargs=item_kw)
+                    self.sent.append(s)
+                    out.append(s)
+                return out
         s = Sent(chat, file=file, kwargs=kw)
         self.sent.append(s)
         return s

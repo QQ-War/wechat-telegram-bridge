@@ -258,6 +258,9 @@ SEND_DONE = {"accepted", "completed", "succeeded", "available", "failed", "needs
 SEND_OK = {"accepted", "completed", "succeeded", "available"}
 JOB_DONE = {"accepted", "completed", "succeeded", "available", "failed", "partial", "cancelled",
             "expired", "needs_review", "unsupported"}
+MEDIA_BATCH_MIN_ITEMS = 2
+MEDIA_BATCH_SET_MIN_ITEMS = 3
+MEDIA_BATCH_MAX_ITEMS = 99
 OP_DONE = {"succeeded", "completed", "failed", "expired", "rejected", "cancelled", "needs_review"}
 OP_OK = {"succeeded", "completed"}
 STICKER_PREP_TTL_SECONDS = 20 * 3600
@@ -2095,6 +2098,80 @@ class WeChatClient:
             )
         _log_send_failure(kind, media.filename, key, res)
         return res
+
+    async def send_media_batch(
+        self,
+        thread_id: str,
+        items: list[tuple[str, Media]],
+        key: str,
+        *,
+        as_set: bool | None = None,
+        timeout: float = 3600,
+    ) -> dict:
+        """Send 2..99 images/videos sequentially via `POST /sends` (`kind="media_batch"`, agent-wechat >= 4.8.0).
+
+        When `as_set` is True (or omitted for >= 3 items), WeChat displays the items merged as one set.
+        `asSet` requires at least 3 items on the daemon; 2-item batches are always sent with `asSet=False`.
+        """
+        if not (MEDIA_BATCH_MIN_ITEMS <= len(items) <= MEDIA_BATCH_MAX_ITEMS):
+            raise ValueError(
+                f"media_batch requires {MEDIA_BATCH_MIN_ITEMS}..{MEDIA_BATCH_MAX_ITEMS} items, got {len(items)}"
+            )
+        for kind, _ in items:
+            if kind not in ("image", "video"):
+                raise ValueError(f"media_batch only supports 'image' and 'video', got {kind!r}")
+        want_set = (len(items) >= MEDIA_BATCH_SET_MIN_ITEMS) if as_set is None else (
+            bool(as_set) and len(items) >= MEDIA_BATCH_SET_MIN_ITEMS
+        )
+        t0 = time.monotonic()
+        total_bytes = sum(m.size for _, m in items)
+        req_items: list[dict[str, Any]] = []
+        for kind, media in items:
+            source = await self._upload_media(media)
+            entry: dict[str, Any] = {"kind": kind, "sourceId": source["id"]}
+            if kind == "image":
+                entry["imageQuality"] = "original"
+            else:
+                entry["videoQuality"] = "original"
+            req_items.append(entry)
+        t_upload = time.monotonic() - t0
+        body: dict[str, Any] = {
+            "kind": "media_batch",
+            "threadId": thread_id,
+            "asSet": want_set,
+            "items": req_items,
+        }
+        t1 = time.monotonic()
+        job = await self._req(
+            "POST", self._a("sends"), json=body, headers={"Idempotency-Key": key}, timeout=_SEND_TIMEOUT,
+        )
+        res = await self._wait(job, lambda j: f"media-jobs/{_id(j['id'])}", JOB_DONE, timeout)
+        t_send = time.monotonic() - t1
+        if total_bytes >= LOG_MEDIA_MIN_BYTES:
+            rate = (total_bytes / 1048576) / max(t_send, 0.001)
+            log.info(
+                "WeChat media_batch (%d items, asSet=%s, %.1f MiB): local_upload=%.2fs, wx_send=%.2fs (%.2f MiB/s), state=%s",
+                len(items), want_set, total_bytes / 1048576, t_upload, t_send, rate, res.get("state"),
+            )
+        if res.get("state") not in ("accepted", "completed", "succeeded"):
+            _log_send_failure("media_batch", f"{len(items)} items", key, res)
+        return res
+
+    async def media_job(self, job_id: str) -> dict:
+        """Read the state of a media job (`GET /media-jobs/{id}`)."""
+        res = await self._req("GET", self._a(f"media-jobs/{_id(job_id)}"))
+        return res if isinstance(res, dict) else {}
+
+    async def retry_media_job(self, job_id: str, *, wait: bool = True, timeout: float = 3600) -> dict:
+        """Retry retryable failed/cancelled items of a media job (`POST /media-jobs/{id}/retry`)."""
+        job = await self._req(
+            "POST", self._a(f"media-jobs/{_id(job_id)}/retry"), json={}, timeout=_SEND_TIMEOUT,
+        )
+        if not isinstance(job, dict):
+            return {}
+        if wait and job.get("id") and job.get("state") not in JOB_DONE:
+            job = await self._wait(job, lambda j: f"media-jobs/{_id(j['id'])}", JOB_DONE, timeout)
+        return job
 
     async def recall_message(self, message_id: str, server_id: str, key: str) -> dict:
         op = await self._req("POST", self._a(f"messages/{_id(message_id)}/recall"),

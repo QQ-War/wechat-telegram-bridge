@@ -117,6 +117,7 @@ from .forwards import (
 from .groups import GROUP_COMMANDS, GroupsMixin
 from .labels import LabelsMixin
 from .login import LoginMixin
+from .media_groups import MediaGroupsMixin
 from .mem import maybe_trim_memory
 from .moments import MomentsMixin
 from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
@@ -257,7 +258,7 @@ def _extract_action_service_msg_ids(
     return ids if ids else ([] if saw_service else fallback_ids)
 
 
-class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, CallsMixin, CommandsMixin, LoginMixin):
+class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, CallsMixin, CommandsMixin, LoginMixin):
     def __init__(self, cfg: Config, *, user_client: object = _UNSET, bot_client: object = _UNSET):
         self.cfg = cfg
         self._init_login()
@@ -393,6 +394,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._failed_voice_msgs: dict[str, str] = {}  # wx_msg_id -> last failure reason (bounded)
         self._card_cache_handle: asyncio.TimerHandle | None = None
         self._card_cache_idle_seconds: float = CARD_CACHE_IDLE_SECONDS
+        self._init_media_groups()
         self.forum_chat: int | None = (
             cfg.bridge.forum_chat or int(self.store.get("forum_chat") or 0) or None) if self.topics else None
         # Optional dedicated forum supergroup for official/service accounts (works in both modes).
@@ -682,6 +684,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         if data.startswith(b"vtt:"):
             await self._on_voice_transcribe_callback(event, data[4:].decode("utf-8", errors="ignore"))
+            return
+        if data.startswith(b"mbretry:"):
+            await self._on_media_batch_retry_callback(event, data[8:].decode("utf-8", errors="ignore"))
             return
         if data.startswith(b"txa:"):
             await self._on_transfer_msg_callback(event, "accept", data[4:].decode("utf-8", errors="ignore"))
@@ -992,7 +997,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     async def on_wx_message(
         self, message_id: str, origin: str | None, *, event_created_at: str | None = None,
     ) -> None:
-        if self.store.seen_wx_msg(message_id) or message_id in self._delivering_wx_msgs:
+        if (
+            self.store.seen_wx_msg(message_id)
+            or message_id in self._delivering_wx_msgs
+            or message_id in self._buffered_wx_group_msgs
+        ):
             return
         try:
             msg = await self.wx.message(message_id)
@@ -1019,7 +1028,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     ) -> bool:
         mid = str(msg.get("id") or "")
         if mid:
-            if self.store.seen_wx_msg(mid) or mid in self._delivering_wx_msgs:
+            if (
+                self.store.seen_wx_msg(mid)
+                or mid in self._delivering_wx_msgs
+                or mid in self._buffered_wx_group_msgs
+            ):
                 return False
             self._delivering_wx_msgs.add(mid)
         try:
@@ -1054,6 +1067,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 if self._needs_manual_group_bind(thread):
                     await self._queue_pending_group_msg(thread, msg)
                 return False
+            if await self._maybe_buffer_wx_media_group(chat, thread, msg):
+                return True
             await self.forward_to_tg(chat, thread, msg)
             log.info("Forwarded WeChat message %s from %s to Telegram %s", msg["id"], thread_id, chat)
             return True
@@ -1072,7 +1087,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             await asyncio.sleep(0.5)
         if msg.get("serverId") and self.store.claim_echo(tid, msg["serverId"], msg["id"]):
             return
-        if not self.store.seen_wx_msg(msg["id"]) and msg["id"] not in self._delivering_wx_msgs:
+        if (
+            not self.store.seen_wx_msg(msg["id"])
+            and msg["id"] not in self._delivering_wx_msgs
+            and msg["id"] not in self._buffered_wx_group_msgs
+        ):
             await self._maybe_forward(msg, origin, event_created_at=event_created_at)
 
     # --- group creation ---------------------------------------------------
@@ -3528,6 +3547,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if sid and (tid, str(sid)) in self.tg_recalls:
             self.tg_recalls.discard((tid, str(sid)))
             return
+        if tid:
+            await self._flush_wx_media_groups_for_thread(tid)
         removed = data.get("removed") is True
         if queued := self._pending_group_msgs.get(tid):
             if removed:
@@ -3586,6 +3607,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if not self.bot_only:
             self._pair_tg_user_msg(chat_id, _tg_msg_fingerprint(msg), user_id=msg.id)
         if is_native_fwd:
+            await self._flush_pending_tg_albums(chat_id, thread_id)
             if await self._maybe_intercept_native_forward(
                 event, chat_id, thread_id, msg, is_topic=is_topic, noun=noun, tg_side=tg_side,
             ):
@@ -3762,6 +3784,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return  # other commands are not forwarded
 
         await self._flush_pending_native_fwd(chat_id, thread_id)
+        if await self._maybe_buffer_tg_album(chat_id, thread_id, msg, tg_side=tg_side):
+            return
+        await self._flush_pending_tg_albums(chat_id, thread_id)
         await self._send_tg_to_wx(chat_id, thread_id, msg, tg_side=tg_side)
 
     async def _send_tg_to_wx(self, chat_id: int, thread_id: str, msg, *, tg_side: str) -> None:
