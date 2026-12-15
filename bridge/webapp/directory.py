@@ -277,6 +277,7 @@ class DirectoryWebMixin:
                 "eid": safe_eid,
                 "sig": sig,
                 "initialTab": safe_eid or "main",
+                "avatarConcurrency": self.bridge.cfg.bridge.web_app_avatar_concurrency,
             },
             ensure_ascii=False,
         ).replace("<", "\\u003c").replace(">", "\\u003e")
@@ -339,8 +340,8 @@ class DirectoryWebMixin:
         for u in uids:
             if u:
                 av.add(u)
-        if len(av) > 8000:
-            self._directory_allowed_avatars[eid] = set(list(av)[-5000:])
+        if len(av) > 20000:
+            self._directory_allowed_avatars[eid] = set(uids)
 
     def _directory_avatar_url(self, eid: str, uid: str, ticket: str) -> str:
         return f"{self.prefix}/directory/{quote(eid)}/avatar/{quote(uid, safe='')}?ticket={quote(ticket, safe='')}"
@@ -453,10 +454,10 @@ class DirectoryWebMixin:
         if self._bg_prewarm_enabled and getattr(self.bridge, "wx_ready", False):
             self._spawn(self.prewarm_directory(force=False))
 
-    async def _fetch_directory_raw(self, *, force: bool = False) -> dict:
+    async def _fetch_directory_raw(self, *, force: bool = False, preview: bool = False) -> dict:
         """Fetch & sort the ticket-independent directory snapshot with TTL cache, SWR & singleflight."""
         now = time.monotonic()
-        if not force and self._directory_cache is not None:
+        if not preview and not force and self._directory_cache is not None:
             snap, ts = self._directory_cache
             age = now - ts
             if age < _DIRECTORY_CACHE_TTL:
@@ -464,18 +465,18 @@ class DirectoryWebMixin:
                     self._spawn(self._refresh_directory_bg())
                 return snap
 
-        task = None if force else self._directory_inflight
+        task = None if force or preview else self._directory_inflight
         if task is None:
             async def _fetch() -> dict:
                 wx = self.bridge.wx
                 self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
 
                 async def _safe_friends() -> list[dict]:
-                    return await wx.list_contacts(relation="friend", limit=200, max_pages=25)
+                    return await wx.list_contacts(relation="friend", limit=200, max_pages=1 if preview else 25)
 
                 async def _safe_groups() -> list[dict]:
                     try:
-                        return await wx.list_groups(limit=200, max_pages=15)
+                        return await wx.list_groups(limit=200, max_pages=1 if preview else 15)
                     except WeChatError as e:
                         log.info("Directory list_groups failed: %s", e.code)
                         return []
@@ -500,21 +501,26 @@ class DirectoryWebMixin:
                     except WeChatError:
                         return []
 
-                (
-                    raw_friends,
-                    raw_groups,
-                    pending_reqs,
-                    labels_tuple,
-                    raw_oa,
-                    raw_threads,
-                ) = await asyncio.gather(
-                    _safe_friends(),
-                    _safe_groups(),
-                    _safe_pending_requests(),
-                    self._fetch_all_contact_labels(force=force),
-                    _safe_oa_search(),
-                    _safe_threads(),
-                )
+                if preview:
+                    raw_friends, raw_groups = await asyncio.gather(_safe_friends(), _safe_groups())
+                    pending_reqs, labels_tuple = 0, ([], False, False, "")
+                    raw_oa, raw_threads = [], []
+                else:
+                    (
+                        raw_friends,
+                        raw_groups,
+                        pending_reqs,
+                        labels_tuple,
+                        raw_oa,
+                        raw_threads,
+                    ) = await asyncio.gather(
+                        _safe_friends(),
+                        _safe_groups(),
+                        _safe_pending_requests(),
+                        self._fetch_all_contact_labels(force=force),
+                        _safe_oa_search(),
+                        _safe_threads(),
+                    )
                 extra_wecom: list[dict] = []
                 if len(raw_friends) >= 200 * 25:
                     try:
@@ -762,7 +768,7 @@ class DirectoryWebMixin:
                         continue
                     unique_raw_groups.append((gid, raw))
 
-                group_sem = asyncio.Semaphore(12)
+                ttl = self.bridge.cfg.bridge.wechat_group_cache_ttl
 
                 async def _enrich_group(gid: str, raw: dict) -> tuple[str, dict] | None:
                     # agent-wechat's GET /groups only returns catalog summaries (no isInGroup,
@@ -770,26 +776,32 @@ class DirectoryWebMixin:
                     # left/removed groups are filtered out and saved/remark metadata is accurate.
                     if "isInGroup" in raw and "savedToContacts" in raw:
                         return (gid, raw)
+                    detail = None
                     if not force:
-                        cached_g = self._group_cache.get(gid)
-                        if cached_g is not None:
-                            (g_c, _, _), ts_c = cached_g
-                            if (time.monotonic() - ts_c) < 180.0 and "isInGroup" in g_c:
-                                merged = dict(raw)
-                                for k, v in g_c.items():
-                                    if v is not None or k not in merged:
-                                        merged[k] = v
-                                return None if merged.get("isInGroup") is False else (gid, merged)
-                    async with group_sem:
-                        try:
-                            detail = await wx.group(gid)
-                        except WeChatError as e:
-                            if e.code in ("not_found", "group_contact_unavailable"):
-                                return None
-                            log.debug("Directory group detail fetch failed for %s: %s", gid, e.code)
-                            return (gid, raw)
-                    if not isinstance(detail, dict):
+                        cached = self._directory_groups.get(gid)
+                        full = self._group_cache.get(gid)
+                        if full and (not cached or full[1] > cached[1]):
+                            cached = (full[0][0], full[1])
+                        if cached and time.monotonic() - cached[1] < ttl:
+                            detail = cached[0]
+                    if detail is None and self.bridge.cfg.bridge.web_app_directory_fast:
                         return (gid, raw)
+                    if detail is None:
+                        async with self._directory_group_sem:
+                            try:
+                                detail = await wx.group(gid)
+                            except WeChatError as e:
+                                if e.code in ("not_found", "group_contact_unavailable"):
+                                    return None
+                                log.debug("Directory group detail fetch failed for %s: %s", gid, e.code)
+                                return (gid, raw)
+                        if not isinstance(detail, dict):
+                            return (gid, raw)
+                        self._directory_groups[gid] = (detail, time.monotonic())
+                        self._directory_groups.move_to_end(gid)
+                        # The directory lists at most 15 pages of 200 groups.
+                        if len(self._directory_groups) > 3000:
+                            self._directory_groups.popitem(last=False)
                     merged = dict(raw)
                     for k, v in detail.items():
                         if v is not None or k not in merged:
@@ -877,9 +889,13 @@ class DirectoryWebMixin:
                     },
                     "allowedUids": frozenset(allowed_uids),
                 }
+                if preview:
+                    return snap_out
                 self._directory_cache = (snap_out, time.monotonic())
                 return snap_out
 
+            if preview:
+                return await _fetch()
             task = asyncio.create_task(_fetch())
             self._directory_inflight = task
 
@@ -891,6 +907,72 @@ class DirectoryWebMixin:
 
             task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
+
+    def _directory_identity(self) -> str:
+        wxid = self.bridge._self_wxid
+        return f"{self.bridge.wx.account}:{wxid}" if wxid and self.bridge.wx.account else ""
+
+    async def _load_large_directory(self) -> dict:
+        """Publish a small first page while the shared full directory is being assembled."""
+        identity = self._directory_identity()
+        if not self._directory_preview:
+            self._directory_preview = await self._fetch_directory_raw(preview=True)
+        snap = await self._fetch_directory_raw()
+        if identity and identity == self._directory_identity():
+            self._save_directory_snapshot(identity, snap)
+        return snap
+
+    def _save_directory_snapshot(self, identity: str, snap: dict) -> None:
+        # Never persist handoff tickets, signed URLs or live Telegram chat bindings.
+        try:
+            saved = dict(snap, allowedUids=list(snap["allowedUids"]))
+            self.bridge.store.set("directory:v1", json.dumps(
+                [identity, time.time(), saved], ensure_ascii=False, separators=(",", ":"),
+            ))
+        except Exception:
+            log.warning("Could not save directory snapshot", exc_info=True)
+
+    async def _progressive_directory(self, eid: str, ticket: str, polling: bool) -> dict:
+        """Keep each authenticated request short, even behind a proxy with a read deadline."""
+        job = self._directory_job
+        if job is not None and job.done() and not polling and not job.cancelled() and not job.exception() and (
+            not self._directory_cache or time.monotonic() - self._directory_cache[1] >= _DIRECTORY_CACHE_TTL
+        ):
+            # A client may have closed before collecting the previous load.
+            self._directory_job = None
+            job = None
+        if job is None:
+            if self._directory_cache and time.monotonic() - self._directory_cache[1] < _DIRECTORY_CACHE_TTL:
+                return self._materialize_directory_state(self._directory_cache[0], eid, ticket)
+            self._directory_preview = None
+            identity = self._directory_identity()
+            if identity:
+                try:
+                    raw = self.bridge.store.get("directory:v1")
+                    if raw:
+                        owner, saved_at, snap = json.loads(raw)
+                        age = time.time() - saved_at
+                        if owner == identity and 0 <= age < 3600:
+                            # Contact and group events can invalidate RAM many times per minute.
+                            if age < 120:
+                                return self._materialize_directory_state(snap, eid, ticket)
+                            self._directory_preview = snap
+                except (ValueError, TypeError):
+                    log.warning("Ignoring invalid directory snapshot")
+            job = asyncio.create_task(self._load_large_directory())
+            self._directory_job = job
+            job.add_done_callback(lambda t: None if t.cancelled() else t.exception())
+        if not job.done() and (polling or self._directory_preview is None):
+            await asyncio.wait([job], timeout=4 if polling else 0.5)
+        if job.done():
+            if self._directory_job is job:
+                self._directory_job = None
+                self._directory_preview = None
+            return self._materialize_directory_state(job.result(), eid, ticket)
+        if not polling and self._directory_preview:
+            return dict(self._materialize_directory_state(self._directory_preview, eid, ticket),
+                        pending=True, preview=True)
+        return {"pending": True}
 
     def _materialize_directory_state(self, snap: dict, eid: str, ticket: str) -> dict:
         """Stamp fresh per-request ticket avatar URLs and live `hasChat` flags onto a cached snapshot."""
@@ -927,6 +1009,10 @@ class DirectoryWebMixin:
 
     async def _build_directory_state(self, eid: str, ticket: str, *, force: bool = False) -> dict:
         snap = await self._fetch_directory_raw(force=force)
+        if force and self.bridge.cfg.bridge.web_app_directory_fast:
+            identity = self._directory_identity()
+            if identity:
+                self._save_directory_snapshot(identity, snap)
         return self._materialize_directory_state(snap, eid, ticket)
 
     # ------------------------------------------------------------------ HTTP endpoints
@@ -941,7 +1027,10 @@ class DirectoryWebMixin:
         allowed = self._directory_allowed_avatars.get(eid)
         if not allowed or uid not in allowed:
             return web.Response(status=403, text="forbidden")
-        got = await self._get_history_avatar(uid)
+        cfg = self.bridge.cfg.bridge
+        got = await self._get_history_avatar(uid, cache_only=cfg.web_app_avatar_cache_only)
+        if got is None and cfg.web_app_avatar_cache_only:
+            return web.Response(status=204, headers={"Cache-Control": "no-store"})
         if got is None:
             return web.Response(status=404, text="not found")
         raw, content_type = got
@@ -981,6 +1070,13 @@ class DirectoryWebMixin:
         action = str(body.get("action") or "get").strip()
 
         try:
+            if (action == "get" and self.bridge.cfg.bridge.web_app_directory_fast
+                    and body.get("progressive") and not body.get("refresh")):
+                state = await self._progressive_directory(eid, ticket, bool(body.get("poll")))
+                response = web.json_response({"ticket": ticket, "summaryGroups": True, **state},
+                                             headers={"Cache-Control": "private, no-store"})
+                response.enable_compression()
+                return response
             if action == "get":
                 state = await self._build_directory_state(eid, ticket, force=bool(body.get("refresh")))
                 return web.json_response({"ticket": ticket, **state})

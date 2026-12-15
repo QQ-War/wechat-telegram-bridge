@@ -1,6 +1,7 @@
 """WeChat Address Book (通讯录) Mini App tests."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -15,7 +16,7 @@ import aiohttp
 import httpx
 from telethon import types
 
-from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
+from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig, load_config
 from bridge.core import Bridge
 from bridge.formatting import GROUP_HELP, HELP, PRIVATE_BOT_COMMANDS, TOPIC_GROUP_HELP, TOPIC_HELP, format_help
 from bridge.moments import _MOMENTS_OPEN_PROMPT
@@ -277,6 +278,177 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         await self.b.on_bot_command(SimpleNamespace(sender_id=999, raw_text=text, reply=reply))
         return box[-1]
+
+    def test_directory_environment(self):
+        env = {"TG_BOT_TOKEN": "bot", "WECHAT_TOKEN": "token", "WEB_APP_BACKGROUND_CACHE": "false",
+               "WECHAT_GROUP_CONCURRENCY": "2", "WECHAT_GROUP_CACHE_TTL": "3600"}
+        path = Path(self.tmp.name) / "config.toml"
+        cfg = load_config(path, env).bridge
+        self.assertFalse(cfg.web_app_background_cache)
+        self.assertEqual(cfg.wechat_group_concurrency, 2)
+        self.assertEqual(cfg.wechat_group_cache_ttl, 3600)
+        for key in ("WECHAT_GROUP_CONCURRENCY", "WECHAT_GROUP_CACHE_TTL"):
+            with self.assertRaises(ValueError):
+                load_config(path, {**env, key: "0"})
+
+    async def test_on_demand_directory_cache(self):
+        app = self.b.web_app
+        self.b.cfg.bridge.web_app_background_cache = False
+        self.b.cfg.bridge.wechat_group_cache_ttl = 3600
+        app.start_background_cache()
+        self.assertIsNone(app._bg_cache_task)
+        self.assertFalse(app._bg_prewarm_enabled)
+        self.daemon.minimal_group_list = True
+        await app._fetch_directory_raw(force=True)
+        detail, _ = app._directory_groups[ROOM_SAVED]
+        self.assertNotIn(ROOM_SAVED, app._group_cache)
+        stamp = time.monotonic() - 300
+        app._directory_groups[ROOM_SAVED] = (detail, stamp)
+        app.invalidate_directory()
+        await app._fetch_directory_raw()
+        self.assertEqual(app._directory_groups[ROOM_SAVED][1], stamp)
+        await app._fetch_directory_raw(force=True)
+        self.assertGreater(app._directory_groups[ROOM_SAVED][1], stamp)
+        app._directory_groups[ROOM_SAVED] = (detail, stamp - 3600)
+        app.invalidate_directory()
+        await app._fetch_directory_raw()
+        self.assertGreater(app._directory_groups[ROOM_SAVED][1], stamp)
+        app.invalidate_group(ROOM_SAVED)
+        self.assertNotIn(ROOM_SAVED, app._directory_groups)
+
+    async def test_fast_directory_preview_and_snapshot(self):
+        app = self.b.web_app
+        self.b.cfg.bridge.web_app_directory_fast = True
+        self.daemon.minimal_group_list = True
+        ready = asyncio.Event()
+        original = self.b.wx.list_groups
+
+        async def groups(**kwargs):
+            if kwargs["max_pages"] > 1:
+                await ready.wait()
+            return await original(**kwargs)
+
+        async def unexpected(*args, **kwargs):
+            raise AssertionError("group details should be fetched only on demand")
+
+        self.b.wx.group = unexpected
+        self.b.wx.list_groups = groups
+        preview = await app._progressive_directory("main", "private-ticket", False)
+        self.assertTrue(preview["pending"])
+        self.assertTrue(preview["friends"])
+        self.assertTrue(preview["groups"])
+        self.assertIsNone(app._directory_cache)
+        ready.set()
+        full = await app._progressive_directory("main", "private-ticket", True)
+        self.assertNotIn("pending", full)
+        self.assertIn(ROOM_SAVED, {g["id"] for g in full["groups"]})
+        saved = self.b.store.get("directory:v1")
+        self.assertTrue(saved)
+        self.assertNotIn("private-ticket", saved)
+        app.invalidate_directory()
+        cached = await app._progressive_directory("main", "new-ticket", False)
+        self.assertIn("new-ticket", cached["friends"][0]["avatarUrl"])
+        self.assertNotIn("pending", cached)
+        self.assertIsNone(app._directory_job)
+
+    async def test_fast_directory_http(self):
+        self.b.cfg.bridge.web_app_directory_fast = True
+        url = f"{self.base}/directory/main/data"
+        body = {"action": "get", "progressive": True}
+        async with self.http.post(url, json=body) as r:
+            self.assertEqual(r.status, 403)
+        body["initData"] = _make_init_data(self.bot_token, 999)
+        for _ in range(5):
+            async with self.http.post(url, json=body) as r:
+                self.assertEqual(r.status, 200)
+                data = await r.json()
+                self.assertTrue(data["summaryGroups"])
+                if not data.get("pending"):
+                    break
+                body["poll"] = "friends" in data
+        self.assertTrue(data["friends"])
+        self.assertTrue(data["groups"])
+        self.assertFalse(data.get("pending"))
+
+    async def test_directory_avatar_cache_only(self):
+        app = self.b.web_app
+        cfg = self.b.cfg.bridge
+        cfg.web_app_avatar_cache_only = True
+        cfg.web_app_avatar_cache_ttl = 86400
+        requests = []
+
+        def handle(request):
+            requests.append(request.method)
+            self.assertIn("/avatars/", request.url.path)
+            if request.url.path.endswith("missing"):
+                return httpx.Response(404)
+            if request.url.path.endswith("slow"):
+                raise httpx.ReadTimeout("slow")
+            return httpx.Response(200, content=b"image", headers={"Content-Type": "image/jpeg"})
+
+        old = self.b.wx.http
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+            self.b.wx.http = client
+            try:
+                for _ in range(2):
+                    self.assertIsNone(await app._get_history_avatar("missing", cache_only=True))
+                    self.assertIsNone(await app._get_history_avatar("slow", cache_only=True))
+                    self.assertEqual(await app._get_history_avatar("found", cache_only=True),
+                                     (b"image", "image/jpeg"))
+                self.assertEqual(requests, ["GET"] * 4)
+                self.assertGreater(app._avatar_cache["found"][2] - time.monotonic(), 86390)
+                self.assertGreater(app._avatar_missing["missing"] - time.monotonic(), 3590)
+                self.assertNotIn("slow", app._avatar_missing)
+                app._avatar_missing["missing"] = 0
+                await app._get_history_avatar("missing", cache_only=True)
+                self.assertEqual(len(requests), 5)
+            finally:
+                self.b.wx.http = old
+
+    async def test_disk_avatar_hits_after_memory_reset(self):
+        from bridge.webapp.avatar_cache import AvatarDiskCache
+
+        app = self.b.web_app
+        app._avatar_disk = AvatarDiskCache(Path(self.tmp.name) / "avatar-cache", 1)
+        seen = []
+
+        async def lookup(uid):
+            seen.append(uid)
+            return None if uid == "missing" else b"avatar"
+
+        self.b.wx.cached_avatar = lookup
+        for _ in range(2):
+            app._avatar_cache.clear()
+            app._avatar_missing.clear()
+            self.assertEqual(await app._get_history_avatar("found", cache_only=True), (b"avatar", "image/jpeg"))
+            self.assertIsNone(await app._get_history_avatar("missing", cache_only=True))
+        self.assertEqual(seen, ["found", "missing"])
+        self.b._self_wxid = "different-account"
+        await app._get_history_avatar("found", cache_only=True)
+        await app._get_history_avatar("missing", cache_only=True)
+        self.assertEqual(len(seen), 4)
+
+    async def test_avatar_burst_is_bounded(self):
+        app = self.b.web_app
+        active = peak = 0
+        seen = []
+
+        async def lookup(uid):
+            nonlocal active, peak
+            seen.append(uid)
+            active += 1
+            peak = max(active, peak)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return b"image"
+
+        self.b.wx.cached_avatar = lookup
+        ids = ["same"] * 10 + [str(i) for i in range(100)]
+        await asyncio.gather(*(app._get_history_avatar(uid, cache_only=True) for uid in ids))
+        self.assertEqual(peak, 3)
+        self.assertEqual(seen.count("same"), 1)
+        self.assertLessEqual(len(seen), 6)
+        self.assertFalse(app._avatar_fetches)
 
     async def test_private_contacts_command_and_menu_filtering(self):
         self.assertIn("contacts", [c for c, _ in PRIVATE_BOT_COMMANDS])

@@ -1125,6 +1125,7 @@
         data: {
           friends: data.friends,
           groups: data.groups || [],
+          summaryGroups: !!data.summaryGroups,
           labels: data.labels || [],
           labelsSupported: !!data.labelsSupported,
           labelsRefreshPending: !!data.labelsRefreshPending,
@@ -1162,6 +1163,8 @@
     view: 'main', // main | requests | add | chats_only | groups | new_group | labels | label_detail | label_members | oa | wecom | blocked
     prevView: 'main',
     loading: true,
+    partial: false,
+    summaryGroups: false,
     error: '',
     busySync: false,
     busyAction: false,
@@ -1320,24 +1323,58 @@
     return box;
   }
 
+  // Keep initials visible until a real image loads. Avoid native lazy loading's
+  // large prefetch margin on long lists and drop queued work when rows disappear.
+  var avatarQueue = new Set();
+  var avatarActive = 0;
+  var avatarLimit = CFG.avatarConcurrency || 3;
+  var avatarObserver = window.IntersectionObserver && new IntersectionObserver(function (entries) {
+    entries.forEach(function (entry) {
+      var box = entry.target;
+      if (entry.isIntersecting && box.isConnected) avatarQueue.add(box);
+      else avatarQueue.delete(box);
+      if (!box.isConnected) avatarObserver.unobserve(box);
+    });
+    pumpAvatars();
+  });
+
+  function pumpAvatars() {
+    while (!document.hidden && avatarActive < avatarLimit && avatarQueue.size) {
+      var box = avatarQueue.values().next().value;
+      avatarQueue.delete(box);
+      if (!box.isConnected) continue;
+      avatarObserver.unobserve(box);
+      loadAvatar(box);
+    }
+  }
+
+  function loadAvatar(box) {
+    avatarActive++;
+    var img = new Image();
+    img.alt = box.dataset.name;
+    img.decoding = 'async';
+    img.onload = img.onerror = function (event) {
+      if (event.type === 'load' && box.isConnected) {
+        box.textContent = '';
+        box.appendChild(img);
+      }
+      avatarActive--;
+      pumpAvatars();
+    };
+    img.src = box.dataset.avatar;
+    delete box.dataset.avatar;
+  }
+  document.addEventListener('visibilitychange', pumpAvatars);
+
   function makeAvatar(url, name, uid) {
     var box = document.createElement('div');
     box.className = 'av-box';
     box.style.background = colorForId(uid);
-    var initial = String(name || uid || '?').trim().slice(0, 1).toUpperCase();
-    box.textContent = initial;
-    if (url) {
-      var img = document.createElement('img');
-      img.alt = name || '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      img.onerror = function () {
-        if (img.parentNode) img.parentNode.removeChild(img);
-        if (!box.textContent) box.textContent = initial;
-      };
-      img.src = url;
-      box.textContent = '';
-      box.appendChild(img);
+    box.textContent = String(name || uid || '?').trim().slice(0, 1).toUpperCase();
+    if (url && avatarObserver) {
+      box.dataset.avatar = url;
+      box.dataset.name = name || '';
+      avatarObserver.observe(box);
     }
     return box;
   }
@@ -1358,6 +1395,10 @@
   }
 
   function applyDirState(data) {
+    if (data.summaryGroups) {
+      state.summaryGroups = true;
+      if (state.groupTab === 'saved') state.groupTab = 'all';
+    }
     if (Array.isArray(data.friends)) state.friends = data.friends;
     if (Array.isArray(data.groups)) state.groups = data.groups;
     if (Array.isArray(data.labels)) state.labels = data.labels;
@@ -1376,7 +1417,7 @@
     if (typeof data.pendingRequests === 'number') {
       state.counts.pendingRequests = data.pendingRequests;
     }
-    if (Array.isArray(data.friends)) writeCachedDir(data);
+    if (Array.isArray(data.friends) && !data.pending) writeCachedDir(data);
   }
 
   function saveReturnState() {
@@ -1735,7 +1776,10 @@
   })();
 
   // Actions
+  var directoryLoading = false;
   async function loadDirectory(silent) {
+    if (directoryLoading) return;
+    directoryLoading = true;
     var hadCache = false;
     if (!silent) {
       var cached = readCachedDir();
@@ -1757,7 +1801,24 @@
       }
     }
     try {
-      var data = await apiCall({action: 'get'});
+      var previewSeen = false;
+      var data;
+      do {
+        data = await apiCall({action: 'get', progressive: true, poll: previewSeen});
+        if (!data.pending) break;
+        if (Array.isArray(data.friends)) {
+          previewSeen = true;
+          if (!silent && !hadCache) {
+            applyDirState(data);
+            state.loading = false;
+            state.partial = true;
+            hadCache = true;
+            render();
+          }
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, 500); });
+      } while (true);
+      state.partial = false;
       var keepY = (silent || hadCache) ? (window.scrollY || 0) : null;
       applyDirState(data);
       state.loading = false;
@@ -1775,7 +1836,12 @@
         state.loading = false;
         state.error = e.message || '加载通讯录失败';
         render();
+      } else {
+        showToast('更新通讯录失败，当前显示已有数据');
       }
+    } finally {
+      directoryLoading = false;
+      if (state.partial) render();
     }
   }
 
@@ -2394,7 +2460,7 @@
       {kind: 'chats_only', title: '仅聊天的朋友', badge: 0, count: state.counts.chatsOnly || 0, onClick: function () { state.chatsOnlyQuery = ''; navigateTo('chats_only'); }},
       {kind: 'groups', title: '群聊', badge: 0, count: state.counts.groups || 0, onClick: function () {
         state.groupQuery = '';
-        state.groupTab = (state.counts.savedGroups || 0) > 0 ? 'saved' : 'all';
+        state.groupTab = !state.summaryGroups && (state.counts.savedGroups || 0) > 0 ? 'saved' : 'all';
         navigateTo('groups');
       }},
       {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, show: state.labelsSupported, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }},
@@ -2966,7 +3032,7 @@
 
     var showFoldedTab = (state.counts.foldedGroups || 0) > 0 || state.groupTab === 'folded';
     var seg = document.createElement('div');
-    seg.className = 'seg-bar' + (showFoldedTab ? ' cols-3' : '');
+    seg.className = 'seg-bar' + (showFoldedTab && !state.summaryGroups ? ' cols-3' : '');
     var bSaved = document.createElement('button');
     bSaved.className = 'seg-btn' + (state.groupTab === 'saved' ? ' active' : '');
     bSaved.type = 'button';
@@ -2977,7 +3043,8 @@
     bAll.type = 'button';
     bAll.textContent = '全部群聊 (' + state.groups.length + ')';
     bAll.addEventListener('click', function () { state.groupTab = 'all'; render(); });
-    seg.appendChild(bSaved); seg.appendChild(bAll);
+    if (!state.summaryGroups) seg.appendChild(bSaved);
+    seg.appendChild(bAll);
     if (showFoldedTab) {
       var bFolded = document.createElement('button');
       bFolded.className = 'seg-btn' + (state.groupTab === 'folded' ? ' active' : '');
@@ -2987,6 +3054,11 @@
       seg.appendChild(bFolded);
     }
     body.appendChild(seg);
+    if (state.summaryGroups) {
+      var note = document.createElement('p');
+      note.textContent = '群列表可能包含已退出的群，打开群资料查看详情。';
+      body.appendChild(note);
+    }
 
     var host = document.createElement('div'); host.id = 'groupsHost';
     host.appendChild(buildGroupsHost());
@@ -3468,6 +3540,8 @@
     document.body.classList.toggle('view-sheet', isSheet);
     syncTgChrome(isSheet, showNativeBack);
 
+    if (avatarObserver) avatarObserver.disconnect();
+    avatarQueue.clear();
     mainEl.textContent = '';
     if (state.loading) {
       azRail.hidden = true;
@@ -3489,6 +3563,13 @@
       return;
     }
 
+    if (state.partial) {
+      var notice = document.createElement('div');
+      notice.style.cssText = 'text-align:center;padding:8px;font-size:13px';
+      notice.textContent = directoryLoading ? '正在加载其余联系人和群聊，搜索结果暂不完整…' : '更新中断，点击重试';
+      notice.addEventListener('click', function () { loadDirectory(true); });
+      mainEl.appendChild(notice);
+    }
     if (state.view !== 'main') azRail.hidden = true;
 
     if (state.view === 'requests') mainEl.appendChild(renderRequestsView());

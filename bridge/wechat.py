@@ -1827,6 +1827,17 @@ class WeChatClient:
         data = await self._req("POST", self._a("moment-notices/read"), timeout=_SEND_TIMEOUT)
         return data if isinstance(data, dict) else {}
 
+    async def cached_avatar(self, username: str) -> bytes | None:
+        """One local lookup, without retries or a remote refresh. Only 404 means missing."""
+        url = self.base + self._a(f"avatars/{_id(username)}")
+        r = await self.http.get(url, timeout=4.0)
+        if r.status_code == 404:
+            return None
+        r.raise_for_status()
+        if not r.headers.get("content-type", "").startswith("image/"):
+            return b""
+        return r.content
+
     async def avatar(self, username: str) -> bytes | None:
         try:
             r = await self._req("GET", self._a(f"avatars/{_id(username)}"), raw=True)

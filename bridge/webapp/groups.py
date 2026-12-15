@@ -43,8 +43,6 @@ log = logging.getLogger(__name__)
 _GROUP_ENTRY_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 _GROUP_STEM_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,52}$")
 _GROUP_CACHE_MAX = 120
-_GROUP_CACHE_TTL = 180.0
-_GROUP_CACHE_SOFT_TTL = 45.0
 
 
 def _plain_outcome_notes(op: dict, names: dict[str, str] | None = None) -> tuple[str, str]:
@@ -210,9 +208,10 @@ class GroupsWebMixin:
             if cached is not None:
                 val, ts = cached
                 age = now - ts
-                if age < _GROUP_CACHE_TTL:
+                ttl = self.bridge.cfg.bridge.wechat_group_cache_ttl
+                if age < ttl:
                     self._group_cache.move_to_end(room)
-                    if age >= _GROUP_CACHE_SOFT_TTL and room not in self._group_inflight:
+                    if age >= ttl / 4 and room not in self._group_inflight:
                         self._spawn(self._refresh_group_bg(room))
                     g_c, m_c, unavail_c = val
                     return dict(g_c), [dict(m) if isinstance(m, dict) else m for m in m_c], unavail_c

@@ -8,6 +8,7 @@ import re
 import time
 from urllib.parse import quote
 
+import httpx
 from aiohttp import web
 
 from ..formatting import _avatar_photo
@@ -232,10 +233,16 @@ class WebAvatarMixin:
         self,
         uid: str,
         *,
+        cache_only: bool = False,
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
-        """Return `(image_bytes, content_type)` for `uid`, refreshing via `agent-wechat` on cache miss."""
+        """Return `(image_bytes, content_type)` for `uid`, optionally restricting reads to the local cache."""
+        owner = self._directory_identity()
+        if owner != self._avatar_owner:
+            self._avatar_cache.clear()
+            self._avatar_missing.clear()
+            self._avatar_owner = owner
         now = time.monotonic()
         cached = self._avatar_cache.get(uid)
         if cached is not None:
@@ -244,23 +251,86 @@ class WebAvatarMixin:
                 return cached[0], cached[1]
             self._avatar_cache.pop(uid, None)
 
-        task = self._avatar_fetches.get(uid)
+        if cache_only and now < self._avatar_missing.get(uid, 0):
+            return None
+        key = (owner, uid, cache_only)
+        task = self._avatar_fetches.get(key)
         if task is None:
-            task = asyncio.create_task(
-                self._fetch_and_decode_avatar(uid, room_ids=room_ids, source_msg_ids=source_msg_ids)
-            )
-            self._avatar_fetches[uid] = task
-            task.add_done_callback(lambda _t, k=uid: self._avatar_fetches.pop(k, None))
+            # Do not leave hundreds of jobs running after an old client scrolls or closes.
+            if len(self._avatar_fetches) >= 2 * self.bridge.cfg.bridge.web_app_avatar_concurrency:
+                return None
+
+            async def fetch():
+                async with self._avatar_slots:
+                    try:
+                        disk = self._avatar_disk if owner else None
+                        if disk:
+                            disk_key = disk.key(owner, uid)
+                            row = await asyncio.to_thread(disk.get, disk_key)
+                            if row and owner == self._directory_identity():
+                                raw, mime, expires = row
+                                remaining = expires - time.time()
+                                if remaining > 0 and (raw or cache_only):
+                                    result = (raw, mime) if raw else None
+                                    self._remember_avatar(uid, result, remaining)
+                                    return result
+                        if owner != self._directory_identity():
+                            return None
+                        result = await self._fetch_and_decode_avatar(
+                            uid, cache_only=cache_only, room_ids=room_ids, source_msg_ids=source_msg_ids,
+                        )
+                        if owner != self._directory_identity():
+                            return None
+                        if result is not None:
+                            ttl = self.bridge.cfg.bridge.web_app_avatar_cache_ttl
+                            self._remember_avatar(uid, result, ttl)
+                            if disk:
+                                await asyncio.to_thread(disk.put, disk_key, *result, ttl)
+                        return result
+                    except (httpx.HTTPError, asyncio.TimeoutError):
+                        # Transient failures should neither break the page nor poison the negative cache.
+                        return None
+
+            task = asyncio.create_task(fetch())
+            self._avatar_fetches[key] = task
+            task.add_done_callback(lambda _t, k=key: self._avatar_fetches.pop(k, None))
         return await asyncio.shield(task)
+
+    def _remember_avatar(self, uid: str, result: tuple[bytes, str] | None, ttl: float) -> None:
+        expires = time.monotonic() + ttl
+        if result is None:
+            self._avatar_missing[uid] = expires
+            self._avatar_missing.move_to_end(uid)
+            while len(self._avatar_missing) > 10000:
+                self._avatar_missing.popitem(last=False)
+            return
+        self._avatar_missing.pop(uid, None)
+        self._avatar_cache[uid] = (*result, expires)
+        self._avatar_cache.move_to_end(uid)
+        while len(self._avatar_cache) > 512:
+            self._avatar_cache.popitem(last=False)
 
     async def _fetch_and_decode_avatar(
         self,
         uid: str,
         *,
+        cache_only: bool = False,
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
-        raw = await self.bridge.wx.avatar(uid)
+        if cache_only:
+            owner = self._directory_identity()
+            raw = await self.bridge.wx.cached_avatar(uid)
+            if raw is None and owner == self._directory_identity():
+                ttl = self.bridge.cfg.bridge.web_app_avatar_negative_ttl
+                self._remember_avatar(uid, None, ttl)
+                disk = self._avatar_disk
+                if disk and owner:
+                    await asyncio.to_thread(disk.put, disk.key(owner, uid), None, None, ttl)
+            if not raw:
+                return None
+        else:
+            raw = await self.bridge.wx.avatar(uid)
         last_why = ""
         if not raw and getattr(self.bridge, "wx_ready", True):
             if uid.endswith("@openim"):
@@ -338,8 +408,4 @@ class WebAvatarMixin:
             content_type = "image/webp"
         else:
             content_type = "image/jpeg"
-        self._avatar_cache[uid] = (raw, content_type, time.monotonic() + 600.0)
-        self._avatar_cache.move_to_end(uid)
-        while len(self._avatar_cache) > 512:
-            self._avatar_cache.popitem(last=False)
         return raw, content_type

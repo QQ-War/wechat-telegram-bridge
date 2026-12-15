@@ -32,6 +32,7 @@ from .auth import (
     READER_PREFIX,
     RED_PACKET_PREFIX,
 )
+from .avatar_cache import AvatarDiskCache
 from .calls import CallSession, CallsWebMixin
 from .contacts import ContactsWebMixin
 from .directory import DirectoryWebMixin
@@ -90,8 +91,13 @@ class WebApp(
         self._history_item_locks: dict[tuple[str, str, bool], asyncio.Lock] = {}
         self._history_sticker_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._history_sticker_cache_bytes: int = 0
+        disk_mb = bridge.cfg.bridge.web_app_avatar_disk_mb
+        self._avatar_disk = AvatarDiskCache(bridge.cfg.data_dir / "avatar-cache", disk_mb) if disk_mb else None
+        self._avatar_owner = ""
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
-        self._avatar_fetches: dict[str, asyncio.Task] = {}
+        self._avatar_fetches: dict[tuple[str, str, bool], asyncio.Task] = {}
+        self._avatar_slots = asyncio.Semaphore(bridge.cfg.bridge.web_app_avatar_concurrency)
+        self._avatar_missing: OrderedDict[str, float] = OrderedDict()
         self._openim_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._member_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._moments_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -133,7 +139,12 @@ class WebApp(
         self._labels_cache: tuple[tuple[list[dict], bool, bool, str], float] | None = None
         self._labels_inflight: asyncio.Task | None = None
         self._directory_cache: tuple[dict, float] | None = None
+        self._directory_preview: dict | None = None
+        self._directory_job: asyncio.Task | None = None
         self._directory_inflight: asyncio.Task | None = None
+        # Directory summaries have no member list and must not populate the full group cache.
+        self._directory_groups: OrderedDict[str, tuple[dict, float]] = OrderedDict()
+        self._directory_group_sem = asyncio.Semaphore(bridge.cfg.bridge.wechat_group_concurrency)
         self._group_cache: OrderedDict[str, tuple[tuple[dict, list[dict], bool], float]] = OrderedDict()
         self._group_inflight: dict[str, asyncio.Task] = {}
 
@@ -208,6 +219,9 @@ class WebApp(
         if self._labels_inflight is not None:
             pending.append(self._labels_inflight)
             self._labels_inflight = None
+        if self._directory_job is not None:
+            pending.append(self._directory_job)
+            self._directory_job = None
         if self._directory_inflight is not None:
             pending.append(self._directory_inflight)
             self._directory_inflight = None
@@ -229,6 +243,8 @@ class WebApp(
     # ------------------------------------------------------------------ background cache & invalidation
     def start_background_cache(self, *, interval: float = 300.0) -> None:
         """Enable command-triggered prewarming and periodic background directory caching."""
+        if not self.bridge.cfg.bridge.web_app_background_cache:
+            return
         self._bg_prewarm_enabled = True
         if self._bg_cache_task is not None and not self._bg_cache_task.done():
             return
@@ -262,8 +278,10 @@ class WebApp(
 
     def invalidate_group(self, room: str | None = None) -> None:
         if room:
+            self._directory_groups.pop(room, None)
             self._group_cache.pop(room, None)
         else:
+            self._directory_groups.clear()
             self._group_cache.clear()
         self._directory_cache = None
 
@@ -271,10 +289,20 @@ class WebApp(
         self._directory_cache = None
 
     def invalidate_all_caches(self) -> None:
+        self._avatar_cache.clear()
+        self._avatar_missing.clear()
+        self._directory_preview = None
+        if self._directory_job is not None:
+            self._directory_job.cancel()
+            self._directory_job = None
+        if self._directory_inflight is not None:
+            self._directory_inflight.cancel()
+            self._directory_inflight = None
         self._contact_cache.clear()
         self._labels_cache = None
         self._directory_cache = None
         self._group_cache.clear()
+        self._directory_groups.clear()
         self._moments_media_cache.clear()
         self._moments_media_cache_bytes = 0
         self._moments_media_kinds.clear()

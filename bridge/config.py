@@ -80,6 +80,15 @@ class BridgeConfig:
     call_notifications: bool = True
     # Telegram Mini App / web server (calls, chat history, Moments, Favorites, link readers; empty URL = off):
     # web_app_url is the public HTTPS address your reverse proxy forwards to web_app_listen.
+    web_app_avatar_concurrency: int = 3
+    web_app_avatar_disk_mb: int = 0
+    web_app_avatar_cache_ttl: int = 600
+    web_app_avatar_negative_ttl: int = 3600
+    web_app_avatar_cache_only: bool = False
+    web_app_directory_fast: bool = False
+    web_app_background_cache: bool = True
+    wechat_group_concurrency: int = 12
+    wechat_group_cache_ttl: int = 180
     web_app_url: str = ""
     web_app_listen: str = "127.0.0.1:8780"
     web_app_name: str = ""  # optional BotFather Mini App short name: buttons open t.me/<bot>/<app> instead
@@ -147,6 +156,9 @@ class BridgeConfig:
             "outgoing_silent",
             "sync_avatar",
             "mark_read_on_reply",
+            "web_app_avatar_cache_only",
+            "web_app_directory_fast",
+            "web_app_background_cache",
             "call_notifications",
             "link_card_images",
             "article_reader",
@@ -165,6 +177,13 @@ class BridgeConfig:
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"[bridge] {name} must be true or false, not {getattr(self, name)!r}")
+        if type(self.web_app_avatar_disk_mb) is not int or self.web_app_avatar_disk_mb < 0:
+            raise ValueError("[bridge] web_app_avatar_disk_mb must be a non-negative integer")
+        for name in ("wechat_group_concurrency", "wechat_group_cache_ttl",
+                     "web_app_avatar_concurrency", "web_app_avatar_cache_ttl", "web_app_avatar_negative_ttl"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"[bridge] {name} must be a positive integer")
         if isinstance(self.max_media_mb, bool) or isinstance(self.max_media_mb, float):
             raise ValueError(f"[bridge] max_media_mb must be a positive integer, not {self.max_media_mb!r}")
         try:
@@ -313,6 +332,15 @@ ENV = {
     "CALL_WEB_URL": ("bridge", "web_app_url"),
     "CALL_WEB_LISTEN": ("bridge", "web_app_listen"),
     "CALL_WEB_APP": ("bridge", "web_app_name"),
+    "WEB_APP_AVATAR_CONCURRENCY": ("bridge", "web_app_avatar_concurrency"),
+    "WEB_APP_AVATAR_DISK_MB": ("bridge", "web_app_avatar_disk_mb"),
+    "WEB_APP_AVATAR_CACHE_TTL": ("bridge", "web_app_avatar_cache_ttl"),
+    "WEB_APP_AVATAR_NEGATIVE_TTL": ("bridge", "web_app_avatar_negative_ttl"),
+    "WEB_APP_AVATAR_CACHE_ONLY": ("bridge", "web_app_avatar_cache_only"),
+    "WEB_APP_DIRECTORY_FAST": ("bridge", "web_app_directory_fast"),
+    "WEB_APP_BACKGROUND_CACHE": ("bridge", "web_app_background_cache"),
+    "WECHAT_GROUP_CONCURRENCY": ("bridge", "wechat_group_concurrency"),
+    "WECHAT_GROUP_CACHE_TTL": ("bridge", "wechat_group_cache_ttl"),
     "WEB_APP_URL": ("bridge", "web_app_url"),
     "WEB_APP_LISTEN": ("bridge", "web_app_listen"),
     "WEB_APP_NAME": ("bridge", "web_app_name"),
@@ -330,8 +358,13 @@ ENV = {
     "AUTO_RELOGIN": ("bridge", "auto_relogin"),
     "TG_TRANSFER_WORKERS": ("bridge", "tg_transfer_workers"),
 }
-INT_KEYS = {"api_id", "forum_chat", "official_accounts_forum_chat", "tg_transfer_workers"}
+INT_KEYS = {"web_app_avatar_disk_mb", "web_app_avatar_concurrency", "web_app_avatar_cache_ttl", "web_app_avatar_negative_ttl",
+            "wechat_group_concurrency", "wechat_group_cache_ttl",
+            "api_id", "forum_chat", "official_accounts_forum_chat", "tg_transfer_workers"}
 BOOL_KEYS = {
+    "web_app_avatar_cache_only",
+    "web_app_directory_fast",
+    "web_app_background_cache",
     "auto_relogin",
     "bridge_official_accounts",
     "emoji_to_wechat",
