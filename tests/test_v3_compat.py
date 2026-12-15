@@ -1453,7 +1453,8 @@ class MessageSummaryV34Tests(unittest.IsolatedAsyncioTestCase):
             {"id": "wxid_bob", "displayName": "Bob群昵称"},
         ]
 
-        # 1) Exclusive red packet targeting me -> resolves "我"
+        # 1) Exclusive red packet targeting me -> resolves "我" in text summary mode
+        self.b.cfg.bridge.link_card_images = False
         self.daemon.add_message(
             "rp_me", room, "[Red Packet]\n大吉大利",
             type_=49, appMessageType=2001, sender="wxid_alice", server="9501",

@@ -1254,11 +1254,43 @@ class BotApiClient:
         msg_id: int,
         text: str | None = None,
         *,
+        file: Any = None,
         parse_mode: Any = None,
         buttons: Any = _UNSET,
         link_preview: bool = True,
         **_: Any,
     ) -> BotSentMessage:
+        if file is not None:
+            fname, fmime, fsize = _inspect_upload_source(file, "image/png")
+            if self.max_upload_bytes and fsize > self.max_upload_bytes:
+                raise BotApiFileTooBigError(
+                    f"file size {fsize} exceeds official Telegram Bot API "
+                    f"{self.max_upload_bytes // 1048576} MB upload limit"
+                )
+            media_obj: dict[str, Any] = {"type": "photo", "media": "attach://media"}
+            if text is not None and text != "":
+                media_obj["caption"] = text
+                pm = _normalize_parse_mode(parse_mode)
+                if pm:
+                    media_obj["parse_mode"] = pm
+            form_data: dict[str, Any] = {
+                "chat_id": int(chat),
+                "message_id": int(msg_id),
+                "media": json.dumps(media_obj, ensure_ascii=False),
+            }
+            if buttons is None:
+                form_data["reply_markup"] = json.dumps({"inline_keyboard": []})
+            elif buttons is not _UNSET:
+                form_data["reply_markup"] = json.dumps(serialize_buttons(buttons), ensure_ascii=False)
+            upload_tuple, fp = _open_upload_tuple(file, fname, fmime)
+            try:
+                res = await self._api("editMessageMedia", data=form_data, files={"media": upload_tuple})
+            finally:
+                if fp is not None:
+                    fp.close()
+            if isinstance(res, dict):
+                return self._note_sent_raw(res)
+            return BotSentMessage({"message_id": int(msg_id), "chat": {"id": int(chat)}, "caption": text or ""})
         if text is None:
             markup_body: dict[str, Any] = {
                 "chat_id": int(chat),

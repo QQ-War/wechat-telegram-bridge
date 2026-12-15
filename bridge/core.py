@@ -2438,6 +2438,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 self._schedule_card_cache_clear()
                 if card_png:
                     media = Media(card_png, "image/png", "chat-history-card.png")
+        elif is_red_packet_message(msg) and self.cfg.bridge.link_card_images:
+            media = await self._render_red_packet_card_media(msg)
 
         if is_pat_message(msg):
             # Pats never count as unread in WeChat; stay silent unless another user explicitly patted us.
@@ -2822,7 +2824,14 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 is_rendered_contact_card = (
                     is_contact_card and isinstance(send_media, Media) and send_media.filename == "contact-card.png"
                 )
-                if isinstance(send_media, Media) and not is_xhs_video and (is_link or is_chat_history or is_rendered_contact_card):
+                is_rendered_red_packet_card = (
+                    is_red_packet_message(msg)
+                    and isinstance(send_media, Media)
+                    and send_media.filename == "red-packet-card.png"
+                )
+                if isinstance(send_media, Media) and not is_xhs_video and (
+                    is_link or is_chat_history or is_rendered_contact_card or is_rendered_red_packet_card
+                ):
                     f = send_media.tg_file()
                     card_tail = contact_card_caption_tail(summary) if is_rendered_contact_card else ""
                     extra_cap = link_note if is_link else card_tail
@@ -2831,7 +2840,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     buttons = (
                         self._card_buttons(link, link_app_type)
                         if is_link
-                        else (hist_buttons if is_chat_history else card_buttons)
+                        else (
+                            hist_buttons
+                            if is_chat_history
+                            else (rp_buttons if is_rendered_red_packet_card else card_buttons)
+                        )
                     )
                     kw = dict(caption=cap_parts[0] or None, parse_mode="html", reply_to=reply,
                               silent=silent, force_document=False, buttons=buttons)
@@ -3437,8 +3450,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 rp_summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
                 if str(rp_summary.get("status") or "").strip() in SETTLED_RED_PACKET_STATUSES:
                     self._red_packet_uncertain.discard(str(message_id))
-                edit_buttons = await self._red_packet_buttons(msg)
-                update_buttons = True
+                await self._sync_bridged_red_packet_msg(
+                    str(message_id), msg, chat_id=chat_id, msg_id=msg_ids[-1],
+                )
+                return
             else:
                 edit_buttons = None
                 update_buttons = False

@@ -226,7 +226,12 @@ class RedPacketsWebMixin:
             )
             status = str(view.get("redPacketStatus") or "").strip()
             if cleared_uncertain or is_settled:
-                self._spawn(self.bridge._sync_bridged_red_packet_msg(wx_msg, None, red_packet_status=status))
+                vd = view.get("detail") if isinstance(view.get("detail"), dict) else None
+                va = int(vd.get("amountCents") or 0) if vd else 0
+                self._spawn(self.bridge._sync_bridged_red_packet_msg(
+                    wx_msg, None, red_packet_status=status,
+                    claimed_cents=va if (status == "opened" and va > 0) else 0,
+                ))
             return web.json_response(
                 {
                     "ok": True,
@@ -261,7 +266,12 @@ class RedPacketsWebMixin:
             )
             status = str(view.get("redPacketStatus") or "").strip()
             if is_settled:
-                self._spawn(self.bridge._sync_bridged_red_packet_msg(wx_msg, None, red_packet_status=status))
+                vd = view.get("detail") if isinstance(view.get("detail"), dict) else None
+                va = int(vd.get("amountCents") or 0) if vd else 0
+                self._spawn(self.bridge._sync_bridged_red_packet_msg(
+                    wx_msg, None, red_packet_status=status,
+                    claimed_cents=va if (status == "opened" and va > 0) else 0,
+                ))
             return web.json_response(
                 {
                     "ok": True,
@@ -385,7 +395,12 @@ class RedPacketsWebMixin:
 
             if outcome in ("done", "settled"):
                 resolved_status = _resolved_red_packet_status(open_res)
-                await self.bridge._sync_bridged_red_packet_msg(wx_msg, None, red_packet_status=resolved_status)
+                od = open_res.get("detail") if isinstance(open_res.get("detail"), dict) else None
+                oa = int(od.get("amountCents") or 0) if od else 0
+                await self.bridge._sync_bridged_red_packet_msg(
+                    wx_msg, None, red_packet_status=resolved_status,
+                    claimed_cents=oa if (resolved_status == "opened" and oa > 0) else 0,
+                )
             elif outcome == "unknown":
                 await self.bridge._sync_bridged_red_packet_msg(wx_msg, None)
 

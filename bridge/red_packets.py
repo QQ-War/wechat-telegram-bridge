@@ -9,6 +9,7 @@ Supports a hybrid dual-surface flow:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from datetime import datetime
@@ -16,18 +17,23 @@ from datetime import datetime
 import httpx
 from telethon import Button, errors
 
+from . import cards
 from .formatting import (
     MEDIA_REASONS,
+    TG_CAPTION_LIMIT,
     _RED_PACKET_STATUS_LABELS,
     _chunks,
     _esc,
     _fmt_wx_text,
+    _normalize_wx_text,
 )
 from .wechat import (
     _CHINA_TZ,
+    Media,
     WeChatError,
     is_group_id,
     is_ordinary_red_packet,
+    is_red_packet_message,
 )
 
 log = logging.getLogger("red_packets")
@@ -256,7 +262,6 @@ def format_red_packet_open_reply(
     status_msg = str(res.get("statusMessage") or "").strip()
 
     amt_cents = int(detail.get("amountCents") or 0) if detail else 0
-    change_wording = str(detail.get("changeWording") or "").strip() if detail else ""
     tot_cnt = int(detail.get("totalCount") or 0) if detail else 0
     records = detail.get("records") if (detail and isinstance(detail.get("records"), list)) else []
     is_group_rp = kind == "lucky_draw" or tot_cnt > 1
@@ -267,11 +272,7 @@ def format_red_packet_open_reply(
             lines.append(f"🧧 <b>已拆开红包 · {format_cents(amt_cents)}</b>")
         else:
             lines.append("🧧 <b>已拆开红包</b>")
-        if change_wording:
-            lines.append(_esc(change_wording))
-        elif sys_msg:
-            lines.append(_fmt_wx_text(sys_msg))
-        if sys_msg and change_wording and sys_msg != change_wording:
+        if sys_msg:
             lines.append(f"<i>{_fmt_wx_text(sys_msg)}</i>")
         if detail and is_group_rp:
             if prog := _detail_progress_line(detail):
@@ -490,16 +491,51 @@ class RedPacketsMixin:
             rpid = self.store.red_packet_id(mid, thread_id, server_id or None)
         return mid, thread_id, rpid
 
+    async def _render_red_packet_card_media(self, msg: dict, *, amount_cents: int = 0) -> Media | None:
+        """Render a WeChat-style red packet PNG card when `link_card_images` is enabled, else None."""
+        if not self.cfg.bridge.link_card_images or not is_red_packet_message(msg):
+            return None
+        summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+        thread_id = str(msg.get("threadId") or "")
+        mid = str(msg.get("id") or "").strip()
+        status = str(summary.get("status") or "").strip()
+        scene = str(summary.get("scene") or "").strip()
+        greeting = _normalize_wx_text(summary.get("greeting"))
+        recipient_id = str(summary.get("recipientId") or "").strip()
+        recipient_name = ""
+        if recipient_id:
+            recipient_name = _normalize_wx_text(self._cached_display_name(thread_id, recipient_id))
+        eff_cents = int(amount_cents or 0)
+        if status == "opened" and eff_cents <= 0 and mid:
+            eff_cents = self.store.get_red_packet_claimed_cents(mid, thread_id, msg.get("serverId"))
+        amount_text = format_cents(eff_cents) if (status == "opened" and eff_cents > 0) else ""
+        card_png = await asyncio.to_thread(
+            cards.render_red_packet_card,
+            greeting=greeting,
+            status=status,
+            scene=scene,
+            recipient_name=recipient_name,
+            amount_text=amount_text,
+        )
+        self._schedule_card_cache_clear()
+        if not card_png:
+            return None
+        return Media(card_png, "image/png", "red-packet-card.png")
+
     async def _sync_bridged_red_packet_msg(
         self,
         mid: str,
         msg: dict | None = None,
         *,
         red_packet_status: str = "",
+        claimed_cents: int = 0,
         chat_id: int | None = None,
         msg_id: int | None = None,
-    ) -> None:
-        """Refresh a bridged Telegram red-packet message's text and buttons in place."""
+    ) -> bool:
+        """Refresh a bridged Telegram red-packet message (card photo or text) and buttons in place.
+
+        Returns True when updated in place as a rendered visual card photo, False when updated as plain text.
+        """
         if red_packet_status in SETTLED_RED_PACKET_STATUSES:
             self._red_packet_uncertain.discard(mid)
         if msg is None:
@@ -509,10 +545,17 @@ class RedPacketsMixin:
                 msg = None
         if msg is None:
             rpid = self.store.find_red_packet_id(mid, "") or ""
+            rec = self.store.get_red_packet(rpid) if rpid else None
+            if claimed_cents > 0:
+                self.store.set_red_packet_claimed_cents(
+                    mid, claimed_cents,
+                    wx_thread=str((rec or {}).get("wx_thread") or ""),
+                    wx_server=(rec or {}).get("wx_server") or None,
+                )
             fallback_targets: list[tuple[int, list[int]]] = []
             if chat_id is not None and msg_id is not None:
                 fallback_targets.append((chat_id, [msg_id]))
-            elif rpid and (rec := self.store.get_red_packet(rpid)):
+            elif rec:
                 rec_thread = str(rec.get("wx_thread") or "")
                 if rec_thread:
                     dest = self._dest_for_thread(rec_thread)
@@ -543,7 +586,7 @@ class RedPacketsMixin:
                 for target_chat, target_ids in fallback_targets:
                     if target_ids:
                         await self._edit_red_packet_msg_buttons(target_chat, target_ids[-1], fallback_btns)
-            return
+            return False
 
         updated_msg = dict(msg)
         summary = dict(msg.get("summary") or {}) if isinstance(msg.get("summary"), dict) else {}
@@ -554,6 +597,10 @@ class RedPacketsMixin:
             self._red_packet_uncertain.discard(mid)
 
         thread_id = str(updated_msg.get("threadId") or "")
+        if claimed_cents > 0:
+            self.store.set_red_packet_claimed_cents(
+                mid, claimed_cents, wx_thread=thread_id, wx_server=updated_msg.get("serverId"),
+            )
         targets: list[tuple[int, list[int]]] = []
         if thread_id:
             dest = self._dest_for_thread(thread_id)
@@ -564,7 +611,7 @@ class RedPacketsMixin:
         if not targets and chat_id is not None and msg_id is not None:
             targets.append((chat_id, [msg_id]))
         if not targets:
-            return
+            return False
 
         try:
             thread = await self.wx.thread(thread_id) if thread_id else {"id": "", "kind": "direct"}
@@ -573,24 +620,70 @@ class RedPacketsMixin:
         header = await self._msg_header(thread, updated_msg)
         await self._warm_summary_names(updated_msg)
         buttons = await self._red_packet_buttons(updated_msg)
+        card_media = await self._render_red_packet_card_media(updated_msg, amount_cents=claimed_cents)
+        updated_as_card = False
+        try:
+            for target_chat, msg_ids in targets:
+                _, prefix = await self._resolve_quote(target_chat, updated_msg)
+                if card_media is not None and msg_ids:
+                    raw_cap = (header + prefix).rstrip("\n")
+                    cap_text = _chunks(raw_cap, TG_CAPTION_LIMIT)[0] if raw_cap else ""
+                    target_mid = msg_ids[0]
+                    is_single = len(msg_ids) == 1
+                    try:
+                        edited = await self.bot.edit_message(
+                            target_chat,
+                            target_mid,
+                            cap_text or None,
+                            file=card_media.tg_file(),
+                            parse_mode="html",
+                            buttons=buttons if is_single else None,
+                        )
+                        if not is_single:
+                            await self._edit_red_packet_msg_buttons(target_chat, msg_ids[-1], buttons)
+                        if edited is not None and hasattr(self, "_index_tg_fwd_msg"):
+                            self._index_tg_fwd_msg(
+                                target_chat, "bot", edited, thread_id,
+                                updated_msg["id"], updated_msg.get("serverId"), sender_kind="bot",
+                            )
+                        updated_as_card = True
+                        continue
+                    except errors.MessageNotModifiedError:
+                        await self._edit_red_packet_msg_buttons(target_chat, msg_ids[-1], buttons)
+                        updated_as_card = True
+                        continue
+                    except Exception as e:
+                        # Legacy plain-text red-packet messages cannot be edited into photo media on Telegram;
+                        # fall through to the plain-text editor below.
+                        log.debug(
+                            "Could not edit red-packet card media %s/%s (%s); falling back to text edit",
+                            target_chat, target_mid, e,
+                        )
 
-        for target_chat, msg_ids in targets:
-            _, prefix = await self._resolve_quote(target_chat, updated_msg)
-            parts = _chunks(header + prefix + self._body(updated_msg))
-            for idx, (tid_msg, part) in enumerate(zip(msg_ids, parts, strict=False)):
-                is_last = idx == min(len(msg_ids), len(parts)) - 1 and len(parts) <= len(msg_ids)
-                kw: dict = {"parse_mode": "html", "link_preview": False}
-                if is_last:
-                    kw["buttons"] = buttons
-                try:
-                    await self.bot.edit_message(target_chat, tid_msg, part, **kw)
-                except errors.MessageNotModifiedError:
+                parts = _chunks(header + prefix + self._body(updated_msg))
+                for idx, (tid_msg, part) in enumerate(zip(msg_ids, parts, strict=False)):
+                    is_last = idx == min(len(msg_ids), len(parts)) - 1 and len(parts) <= len(msg_ids)
+                    kw: dict = {"parse_mode": "html", "link_preview": False}
                     if is_last:
-                        await self._edit_red_packet_msg_buttons(target_chat, tid_msg, buttons)
-                except Exception as e:
-                    log.debug("Could not refresh bridged red-packet message %s/%s: %s", target_chat, tid_msg, e)
-                    if is_last:
-                        await self._edit_red_packet_msg_buttons(target_chat, tid_msg, buttons)
+                        kw["buttons"] = buttons
+                    try:
+                        edited = await self.bot.edit_message(target_chat, tid_msg, part, **kw)
+                        if edited is not None and hasattr(self, "_index_tg_fwd_msg"):
+                            self._index_tg_fwd_msg(
+                                target_chat, "bot", edited, thread_id,
+                                updated_msg["id"], updated_msg.get("serverId"), sender_kind="bot",
+                            )
+                    except errors.MessageNotModifiedError:
+                        if is_last:
+                            await self._edit_red_packet_msg_buttons(target_chat, tid_msg, buttons)
+                    except Exception as e:
+                        log.debug("Could not refresh bridged red-packet message %s/%s: %s", target_chat, tid_msg, e)
+                        if is_last:
+                            await self._edit_red_packet_msg_buttons(target_chat, tid_msg, buttons)
+        finally:
+            if card_media is not None:
+                card_media.close()
+        return updated_as_card
 
     def _is_bridged_msg(self, mid: str, thread_id: str, chat_id: int, msg_id: int) -> bool:
         entry = (
@@ -722,43 +815,45 @@ class RedPacketsMixin:
         assert res is not None
         if outcome in ("done", "settled"):
             resolved_status = _resolved_red_packet_status(res)
-            await self._sync_bridged_red_packet_msg(
+            detail = res.get("detail") if isinstance(res.get("detail"), dict) else None
+            amt_cents = int(detail.get("amountCents") or 0) if detail else 0
+            updated_as_card = await self._sync_bridged_red_packet_msg(
                 mid, None, red_packet_status=resolved_status,
+                claimed_cents=amt_cents if (resolved_status == "opened" and amt_cents > 0) else 0,
                 chat_id=chat_id if is_bridged else None,
                 msg_id=msg_id if is_bridged else None,
             )
             if not is_bridged:
                 await self._edit_red_packet_msg_buttons(chat_id, msg_id, None)
 
-            url = self._red_packet_link_for_rpid(rpid)
-            detail = res.get("detail") if isinstance(res.get("detail"), dict) else None
-            next_btn = None
-            if (
-                outcome == "done"
-                and not url
-                and detail
-                and detail.get("nextOffset") is not None
-                and detail.get("beforeTimestamp")
-            ):
-                next_btn = Button.inline("下一页 ➡️", self._make_ui_token({
-                    "action": "rp_more",
-                    "mid": mid,
-                    "rpid": rpid,
-                    "offset": int(detail["nextOffset"]),
-                    "before_ts": str(detail["beforeTimestamp"]),
-                }))
-            reply_text, reply_btns = format_red_packet_open_reply(
-                res,
-                detail_url=url,
-                rpid=rpid,
-                next_btn=next_btn,
-                show_records=not bool(url),
-            )
-            await self.bot.send_message(
-                chat_id, reply_text, parse_mode="html", reply_to=msg_id,
-                buttons=reply_btns, link_preview=False,
-            )
-            amt_cents = int(detail.get("amountCents") or 0) if detail else 0
+            if not (is_bridged and updated_as_card):
+                url = self._red_packet_link_for_rpid(rpid)
+                next_btn = None
+                if (
+                    outcome == "done"
+                    and not url
+                    and detail
+                    and detail.get("nextOffset") is not None
+                    and detail.get("beforeTimestamp")
+                ):
+                    next_btn = Button.inline("下一页 ➡️", self._make_ui_token({
+                        "action": "rp_more",
+                        "mid": mid,
+                        "rpid": rpid,
+                        "offset": int(detail["nextOffset"]),
+                        "before_ts": str(detail["beforeTimestamp"]),
+                    }))
+                reply_text, reply_btns = format_red_packet_open_reply(
+                    res,
+                    detail_url=url,
+                    rpid=rpid,
+                    next_btn=next_btn,
+                    show_records=not bool(url),
+                )
+                await self.bot.send_message(
+                    chat_id, reply_text, parse_mode="html", reply_to=msg_id,
+                    buttons=reply_btns, link_preview=False,
+                )
             if outcome == "done":
                 toast = f"🧧 领到了 {format_cents(amt_cents)}" if amt_cents > 0 else "🧧 已拆开红包"
             else:
@@ -830,8 +925,13 @@ class RedPacketsMixin:
             self._red_packet_uncertain, mid, view, from_cover_inspect=True,
         )
         status = str(view.get("redPacketStatus") or "").strip()
+        view_detail = view.get("detail") if isinstance(view.get("detail"), dict) else None
+        view_amt = int(view_detail.get("amountCents") or 0) if view_detail else 0
         if cleared_uncertain or is_settled:
-            await self._sync_bridged_red_packet_msg(mid, None, red_packet_status=status)
+            await self._sync_bridged_red_packet_msg(
+                mid, None, red_packet_status=status,
+                claimed_cents=view_amt if (status == "opened" and view_amt > 0) else 0,
+            )
 
         text, buttons = self._render_bot_red_packet_view(view, mid=mid, rpid=rpid, offset=0)
         await self.bot.send_message(
@@ -871,8 +971,11 @@ class RedPacketsMixin:
             self._red_packet_uncertain, mid, view, from_cover_inspect=True,
         )
         status = str(view.get("redPacketStatus") or "").strip()
+        detail = view.get("detail") if isinstance(view.get("detail"), dict) else None
+        amt_cents = int(detail.get("amountCents") or 0) if detail else 0
         await self._sync_bridged_red_packet_msg(
             mid, None, red_packet_status=status,
+            claimed_cents=amt_cents if (status == "opened" and amt_cents > 0) else 0,
             chat_id=chat_id if is_bridged else None,
             msg_id=msg_id if is_bridged else None,
         )
@@ -985,7 +1088,12 @@ class RedPacketsMixin:
                 )
                 status = str(view.get("redPacketStatus") or "").strip()
                 if is_settled:
-                    await self._sync_bridged_red_packet_msg(mid, None, red_packet_status=status)
+                    vd = view.get("detail") if isinstance(view.get("detail"), dict) else None
+                    va = int(vd.get("amountCents") or 0) if vd else 0
+                    await self._sync_bridged_red_packet_msg(
+                        mid, None, red_packet_status=status,
+                        claimed_cents=va if (status == "opened" and va > 0) else 0,
+                    )
                 can_open = bool(payload.get("can_open")) and not is_settled and (mid not in self._red_packet_uncertain)
                 text, buttons = self._render_bot_red_packet_view(
                     view, mid=mid, rpid=rpid, offset=0, can_open_override=can_open,
@@ -1016,7 +1124,12 @@ class RedPacketsMixin:
                 )
                 status = str(view.get("redPacketStatus") or "").strip()
                 if cleared_uncertain or is_settled:
-                    await self._sync_bridged_red_packet_msg(mid, None, red_packet_status=status)
+                    vd = view.get("detail") if isinstance(view.get("detail"), dict) else None
+                    va = int(vd.get("amountCents") or 0) if vd else 0
+                    await self._sync_bridged_red_packet_msg(
+                        mid, None, red_packet_status=status,
+                        claimed_cents=va if (status == "opened" and va > 0) else 0,
+                    )
                 if want_detail:
                     can_open_ov: bool | None = (
                         bool(payload.get("can_open"))

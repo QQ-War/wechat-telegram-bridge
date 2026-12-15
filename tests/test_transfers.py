@@ -348,7 +348,14 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
             "data": {"messageId": "rp_phone", "threadId": BOB, "origin": "live"},
         })
         rp_msg = self.b.bot.sent[-1]
-        self.assertIn("待领取", rp_msg.text)
+        if rp_msg.file is not None:
+            import io
+            from PIL import Image
+            rp_msg.file.seek(0)
+            with Image.open(io.BytesIO(rp_msg.file.read())) as im_before:
+                self.assertEqual(im_before.getpixel((6, 6)), (235, 147, 56))
+        else:
+            self.assertIn("待领取", rp_msg.text)
         self.daemon.messages["rp_phone"]["summary"]["status"] = "opened"
         await self.b.handle_event({
             "cursor": "43", "kind": "message.updated",
@@ -357,8 +364,15 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
                 "origin": "live", "change": "payment_status_changed",
             },
         })
-        self.assertIn("已领取", rp_msg.text)
-        self.assertNotIn("待领取", rp_msg.text)
+        if rp_msg.file is not None:
+            import io
+            from PIL import Image
+            rp_msg.file.seek(0)
+            with Image.open(io.BytesIO(rp_msg.file.read())) as im_after:
+                self.assertEqual(im_after.getpixel((6, 6)), (175, 110, 42))
+        else:
+            self.assertIn("已领取", rp_msg.text)
+            self.assertNotIn("待领取", rp_msg.text)
 
     async def test_private_transfers_list_detail_accept_syncs_bridged_chat_and_status(self):
         # Empty state

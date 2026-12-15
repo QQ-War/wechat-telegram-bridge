@@ -1338,3 +1338,251 @@ def render_contact_card(
     out = io.BytesIO()
     canvas.save(out, "PNG", optimize=True)
     return out.getvalue()
+
+
+_RED_PACKET_PALETTES = {
+    "unopened": {
+        "bg": (235, 147, 56),          # classic WeChat warm orange (#EB9338)
+        "title": (255, 253, 249),      # crisp cream-white
+        "subtitle": (255, 234, 208),   # soft warm cream
+        "divider": (244, 173, 98),     # subtle warm hairline
+        "footer": (253, 224, 190),     # soft cream footer
+        "icon_flap": (251, 86, 82),    # bright vermilion upper flap
+        "icon_body": (226, 72, 70),    # classic WeChat red lower body
+        "icon_shadow": (205, 58, 56),  # subtle fold shadow
+        "coin_bg": (251, 211, 91),     # warm gold coin
+        "coin_yen": (222, 68, 63),     # red-orange ¥
+    },
+    "settled": {
+        "bg": (175, 110, 42),          # WeChat dark-mode muted amber-ochre (#AF6E2A)
+        "title": (232, 200, 166),      # muted warm cream
+        "subtitle": (214, 173, 130),   # muted status subtitle
+        "divider": (191, 130, 66),     # subtle divider
+        "footer": (209, 165, 120),     # muted footer
+        "icon_flap": (156, 115, 84),   # muted opened flap
+        "icon_body": (158, 96, 49),    # muted pouch body
+        "icon_shadow": (140, 84, 42),
+        "coin_bg": (214, 186, 148),    # muted gold-tan coin
+        "coin_yen": (150, 92, 47),
+    },
+}
+
+_RED_PACKET_SETTLED_ZH = {
+    "opened": "已领取",
+    "all_opened": "已被领完",
+    "expired": "已过期",
+}
+_RED_PACKET_SETTLED_EN = {
+    "opened": "Opened",
+    "all_opened": "All Claimed",
+    "expired": "Expired",
+}
+
+
+def _draw_yen_symbol(
+    draw: ImageDraw.ImageDraw, cx: float, cy: float, r: float, color: tuple[int, int, int, int],
+) -> None:
+    """Draw a crisp geometric ¥ mark centered at `(cx, cy)` inside a coin of radius `r`."""
+    stroke = max(2, round(r * 0.175))
+    top_y = cy - r * 0.44
+    mid_y = cy + r * 0.02
+    arm_dx = r * 0.36
+    bot_y = cy + r * 0.48
+    draw.line([(cx - arm_dx, top_y), (cx, mid_y)], fill=color, width=stroke)
+    draw.line([(cx + arm_dx, top_y), (cx, mid_y)], fill=color, width=stroke)
+    jr = stroke * 0.48
+    for px, py in ((cx - arm_dx, top_y), (cx + arm_dx, top_y), (cx, mid_y), (cx, bot_y)):
+        draw.ellipse((px - jr, py - jr, px + jr, py + jr), fill=color)
+    draw.line([(cx, mid_y - stroke * 0.1), (cx, bot_y)], fill=color, width=stroke)
+    bar_dx = r * 0.33
+    bar_stroke = max(2, round(r * 0.145))
+    br = bar_stroke * 0.45
+    for by in (cy + r * 0.04, cy + r * 0.25):
+        draw.line([(cx - bar_dx, by), (cx + bar_dx, by)], fill=color, width=bar_stroke)
+        draw.ellipse((cx - bar_dx - br, by - br, cx - bar_dx + br, by + br), fill=color)
+        draw.ellipse((cx + bar_dx - br, by - br, cx + bar_dx + br, by + br), fill=color)
+
+
+def _draw_red_packet_icon(
+    canvas: Image.Image,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    settled: bool,
+    palette: dict[str, tuple[int, int, int]],
+) -> None:
+    """Draw a 4x supersampled WeChat-style red packet icon (sealed before claim, opened after)."""
+    _ensure_pil()
+    scale = 4
+    sw, sh = w * scale, h * scale
+    icon = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+    d = ImageDraw.Draw(icon)
+    radius = 10 * scale
+
+    body_col = (*palette["icon_body"], 255)
+    flap_col = (*palette["icon_flap"], 255)
+    shadow_col = (*palette["icon_shadow"], 255)
+    coin_col = (*palette["coin_bg"], 255)
+    yen_col = (*palette["coin_yen"], 255)
+
+    if not settled:
+        d.rounded_rectangle((0, 0, sw - 1, sh - 1), radius=radius, fill=body_col)
+        flap_layer = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        fd = ImageDraw.Draw(flap_layer)
+        arc_bottom = int(sh * 0.455)
+        shadow_pad = 3 * scale
+        fd.ellipse(
+            (-int(sw * 0.45), -int(sh * 0.58), int(sw * 1.45), arc_bottom + shadow_pad),
+            fill=shadow_col,
+        )
+        fd.ellipse(
+            (-int(sw * 0.45), -int(sh * 0.60), int(sw * 1.45), arc_bottom),
+            fill=flap_col,
+        )
+        env_mask = Image.new("L", (sw, sh), 0)
+        ImageDraw.Draw(env_mask).rounded_rectangle((0, 0, sw - 1, sh - 1), radius=radius, fill=255)
+        flap_clipped = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        flap_clipped.paste(flap_layer, (0, 0), env_mask)
+        icon.alpha_composite(flap_clipped)
+
+        cx = sw / 2
+        cy = sh * 0.435
+        cr = sw * 0.215
+        d = ImageDraw.Draw(icon)
+        d.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=coin_col)
+        _draw_yen_symbol(d, cx, cy, cr, yen_col)
+    else:
+        dome_h = int(sh * 0.30)
+        body_top = dome_h // 2
+        outer_mask = Image.new("L", (sw, sh), 0)
+        om = ImageDraw.Draw(outer_mask)
+        om.ellipse((0, 0, sw - 1, dome_h), fill=255)
+        om.rectangle((0, body_top, sw - 1, sh - 1 - radius), fill=255)
+        om.rounded_rectangle((0, body_top, sw - 1, sh - 1), radius=radius, fill=255)
+
+        pouch = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        pd = ImageDraw.Draw(pouch)
+        pd.rectangle((0, 0, sw - 1, sh - 1), fill=body_col)
+
+        cx = sw / 2
+        cy = sh * 0.435
+        cr = sw * 0.205
+        pd.ellipse((cx - cr, cy - cr, cx + cr, cy + cr), fill=coin_col)
+        _draw_yen_symbol(pd, cx, cy, cr, yen_col)
+
+        flap_cut = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+        fc = ImageDraw.Draw(flap_cut)
+        fc.ellipse(
+            (-int(sw * 0.42), -int(sh * 0.56), int(sw * 1.42), int(sh * 0.375)),
+            fill=flap_col,
+        )
+        pouch.alpha_composite(flap_cut)
+        icon.paste(pouch, (0, 0), outer_mask)
+
+    resized = icon.resize((w, h), Image.Resampling.LANCZOS)
+    canvas.paste(resized, (x, y), resized)
+
+
+def render_red_packet_card(
+    *,
+    greeting: str | None = None,
+    status: str | None = None,
+    scene: str | None = None,
+    recipient_name: str | None = None,
+    amount_text: str | None = None,
+) -> bytes | None:
+    """Render a WeChat-style red packet PNG card (unopened bright orange vs settled dark ochre), or None without CJK font."""
+    reg_path, _, _, has_cjk = _font_paths()
+    settled_map = _RED_PACKET_SETTLED_ZH if has_cjk else _RED_PACKET_SETTLED_EN
+    status_norm = (status or "").strip()
+    is_settled = status_norm in settled_map
+    palette = _RED_PACKET_PALETTES["settled" if is_settled else "unopened"]
+
+    clean_greeting = " ".join((greeting or "").split()) or ("恭喜发财，大吉大利" if has_cjk else "Best Wishes")
+    clean_recipient = " ".join((recipient_name or "").split())
+    clean_amount = " ".join((amount_text or "").split())
+    clean_scene = (scene or "").strip()
+
+    sub_parts: list[str] = []
+    if is_settled:
+        lbl = settled_map[status_norm]
+        if status_norm == "opened" and clean_amount:
+            lbl = f"{lbl} · {clean_amount}" if has_cjk else f"{lbl} - {clean_amount}"
+        sub_parts.append(lbl)
+    if clean_recipient:
+        sub_parts.append(f"仅限 {clean_recipient} 领取" if has_cjk else f"Only for {clean_recipient}")
+    subtitle_text = (" · " if has_cjk else " - ").join(sub_parts)
+
+    if clean_recipient:
+        footer_label = "专属红包" if has_cjk else "Exclusive Red Packet"
+    elif clean_scene == "enterprise":
+        footer_label = "企业微信红包" if has_cjk else "WeCom Red Packet"
+    else:
+        footer_label = "微信红包" if has_cjk else "WeChat Red Packet"
+
+    all_texts = (clean_greeting, subtitle_text, footer_label)
+    if not has_cjk and any(_NON_ASCII_RE.search(t) for t in all_texts if t):
+        return None
+
+    _ensure_pil()
+    title_size = 42
+    title_line_h = 54
+    sub_size = 28
+    sub_line_h = 36
+    footer_size = 25
+
+    title_font = _load_font(reg_path, title_size)
+    sub_font = _load_font(reg_path, sub_size)
+    footer_font = _load_font(reg_path, footer_size)
+
+    pad_x = 38
+    pad_top = 38
+    pad_bottom = 24
+    icon_w = 108
+    icon_h = 132
+    icon_gap = 30
+
+    text_x = pad_x + icon_w + icon_gap
+    text_w = CARD_WIDTH - text_x - pad_x
+
+    max_title_lines = 1 if subtitle_text else 2
+    title_lines = _wrap_lines(clean_greeting, title_font, title_size, text_w, max_lines=max_title_lines)
+    sub_lines = _wrap_lines(subtitle_text, sub_font, sub_size, text_w, max_lines=1) if subtitle_text else []
+
+    title_h = len(title_lines) * title_line_h
+    sub_h = len(sub_lines) * sub_line_h
+    gap_ts = 10 if (title_lines and sub_lines) else 0
+    right_h = title_h + gap_ts + sub_h
+    body_h = max(icon_h, right_h)
+
+    divider_gap_top = 26
+    divider_gap_bottom = 14
+    footer_h = 32
+    total_h = pad_top + body_h + divider_gap_top + 2 + divider_gap_bottom + footer_h + pad_bottom
+
+    canvas = Image.new("RGB", (CARD_WIDTH, total_h), palette["bg"])
+    draw = ImageDraw.Draw(canvas)
+
+    icon_y = pad_top + (body_h - icon_h) // 2
+    _draw_red_packet_icon(canvas, pad_x, icon_y, icon_w, icon_h, settled=is_settled, palette=palette)
+
+    ty = pad_top + (body_h - right_h) // 2 - 4
+    for ln in title_lines:
+        _draw_mixed_text(canvas, draw, (text_x, ty), ln, title_font, title_size, palette["title"])
+        ty += title_line_h
+    if gap_ts:
+        ty += gap_ts
+    for ln in sub_lines:
+        _draw_mixed_text(canvas, draw, (text_x, ty), ln, sub_font, sub_size, palette["subtitle"])
+        ty += sub_line_h
+
+    div_y = pad_top + body_h + divider_gap_top
+    draw.line([(pad_x, div_y), (CARD_WIDTH - pad_x, div_y)], fill=palette["divider"], width=2)
+    foot_y = div_y + 2 + divider_gap_bottom
+    _draw_mixed_text(canvas, draw, (pad_x, foot_y), footer_label, footer_font, footer_size, palette["footer"])
+
+    out = io.BytesIO()
+    canvas.save(out, "PNG", optimize=True)
+    return out.getvalue()

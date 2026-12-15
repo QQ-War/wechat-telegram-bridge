@@ -69,6 +69,38 @@ class RedPacketStoreAndClientTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 st.close()
 
+    def test_store_red_packet_claimed_cents_persistence_and_migration(self):
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "legacy.db"
+            # Simulate a pre-existing DB whose red_packets table lacks `claimed_cents`.
+            conn = sqlite3.connect(db_path)
+            conn.executescript("""
+                CREATE TABLE red_packets (
+                    id         TEXT PRIMARY KEY,
+                    wx_msg     TEXT NOT NULL UNIQUE,
+                    wx_thread  TEXT NOT NULL,
+                    wx_server  TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO red_packets(id, wx_msg, wx_thread, wx_server, created_at)
+                VALUES('LegacyRpId000001', 'mid_old', 'wxid_bob', '8001', 1700000000);
+            """)
+            conn.commit()
+            conn.close()
+
+            st = Store(db_path)
+            try:
+                self.assertEqual(st.get_red_packet_claimed_cents("mid_old", "wxid_bob", "8001"), 0)
+                st.set_red_packet_claimed_cents("mid_old", 888, wx_thread="wxid_bob", wx_server="8001")
+                self.assertEqual(st.get_red_packet_claimed_cents("mid_old", "wxid_bob", "8001"), 888)
+                rec = st.get_red_packet("LegacyRpId000001")
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec["claimed_cents"], 888)
+            finally:
+                st.close()
+
     def test_red_packet_message_predicates(self):
         ordinary = {"type": 49, "appMessageType": 2001, "summary": {"kind": "red_packet", "scene": "ordinary", "status": "unopened"}}
         enterprise = {"type": 49, "appMessageType": 2001, "summary": {"kind": "red_packet", "scene": "enterprise", "status": "unknown"}}
@@ -372,6 +404,9 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("?startapp=p_", self._btn_url(btns_unc[1][0]))
 
     async def test_one_click_open_done_syncs_message_and_replies_with_receipt(self):
+        # Plain-text mode (`link_card_images=False`) keeps text status updates and compact receipt reply
+        # without noisy `已存入零钱` boilerplate.
+        self.b.cfg.bridge.link_card_images = False
         long_mid = "bXNnXzA6TXNnXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmOjAwMDAx"
         self._add_rp(long_mid, ROOM, status="unopened", greeting="发个红包", server="7201")
         async def _noop():
@@ -422,11 +457,11 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[2] is not None)
         self.assertIn("已领取", last_edit[2])
         self.assertEqual([b.text for b in self._flat_buttons(last_edit[3]["buttons"])], ["🧧 查看红包详情"])
-        # Reply card shows claimed amount, change wording, progress, and Mini App full-detail button.
+        # Reply card shows claimed amount, progress, and Mini App full-detail button, without noisy `已存入零钱`.
         reply = self.b.bot.sent[-1]
         self.assertEqual(reply.kwargs.get("reply_to"), bridged.id)
         self.assertIn("¥8.88", reply.text)
-        self.assertIn("已存入零钱", reply.text)
+        self.assertNotIn("已存入零钱", reply.text)
         self.assertIn("2/5", reply.text)
         self.assertEqual([b.text for b in self._flat_buttons(reply.kwargs["buttons"])], ["📋 查看完整领取记录"])
 
@@ -578,12 +613,19 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("2. 张三", more_text)
         self.assertIn("手气最佳", more_text)
 
-        # message.updated (payment_status_changed from phone) updates original bridged message text & buttons
+        # message.updated (payment_status_changed from phone) updates original bridged message card/text & buttons
         self.daemon.messages[mid]["summary"]["status"] = "expired"
         await self.b.handle_event({"cursor": "31", "kind": "message.updated",
                                    "data": {"messageId": mid, "threadId": ROOM, "change": "payment_status_changed"}})
         upd_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
-        self.assertIn("已过期", upd_edit[2])
+        if upd_edit[3].get("file") is not None:
+            import io
+            from PIL import Image
+            upd_edit[3]["file"].seek(0)
+            with Image.open(io.BytesIO(upd_edit[3]["file"].read())) as im:
+                self.assertEqual(im.getpixel((6, 6)), (175, 110, 42))
+        else:
+            self.assertIn("已过期", upd_edit[2])
         self.assertEqual([b.text for b in self._flat_buttons(upd_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
     async def test_open_guardrails_auth_busy_403_404_settled_and_pruned_rpid_fallback(self):
@@ -633,9 +675,17 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         }
         ev_settled = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
         await self.b.on_bot_callback(ev_settled)
-        self.assertIn("派完了", self.b.bot.sent[-1].text)
+        self.assertIn("派完了", ev_settled.answers[-1][0])
         last_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id)
-        self.assertIn("已领完", last_edit[2])
+        if last_edit[3].get("file") is not None:
+            import io
+            from PIL import Image
+            last_edit[3]["file"].seek(0)
+            with Image.open(io.BytesIO(last_edit[3]["file"].read())) as im:
+                self.assertEqual(im.getpixel((6, 6)), (175, 110, 42))
+        else:
+            self.assertIn("派完了", self.b.bot.sent[-1].text)
+            self.assertIn("已领完", last_edit[2])
         self.assertEqual([b.text for b in self._flat_buttons(last_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
     async def test_message_updated_button_only_refresh_on_not_modified(self):
@@ -665,6 +715,114 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([b.text for b in self._flat_buttons(btn_only_calls[0][2])], ["🧧 拆红包", "📋 查看详情"])
         finally:
             self.b.bot.edit_message = orig_edit
+
+    async def test_red_packet_card_mode_send_open_in_place_and_zero_extra_reply(self):
+        import io
+        from PIL import Image
+        from telethon import errors as tg_errors
+        from bridge import cards
+
+        if not cards._font_paths()[3]:
+            self.skipTest("CJK font unavailable in environment")
+
+        # 1) Bridging a red packet with link_card_images=True sends a bright orange PNG card with header-only caption.
+        mid = "rp_card_1"
+        self._add_rp(mid, ROOM, status="unopened", greeting="恭喜发财，大吉大利", server="8801")
+        await self.b.handle_event({"cursor": "90", "kind": "message.committed",
+                                   "data": {"messageId": mid, "threadId": ROOM, "origin": "live"}})
+        bridged = self.b.bot.sent[-1]
+        self.assertIsNotNone(bridged.file)
+        self.assertEqual(getattr(bridged.file, "name", ""), "red-packet-card.png")
+        self.assertNotIn("微信红包", bridged.kwargs.get("caption") or "")
+        self.assertIn("小王", bridged.kwargs.get("caption") or "")
+        bridged.file.seek(0)
+        with Image.open(io.BytesIO(bridged.file.read())) as im_before:
+            self.assertEqual(im_before.getpixel((6, 6)), (235, 147, 56))
+        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+
+        # 2) Opening via one-click callback replaces photo in place (dark ochre), persists claimed_cents,
+        #    updates buttons to [查看红包详情], answers toast with amount, and sends ZERO extra reply message!
+        sent_count_before_open = len(self.b.bot.sent)
+        self.daemon.red_packet_open_results[mid] = {
+            "messageId": mid,
+            "outcome": "done",
+            "sent": True,
+            "kind": "lucky_draw",
+            "redPacketStatus": "opened",
+            "senderName": "小王",
+            "wishing": "恭喜发财，大吉大利",
+            "detail": {
+                "amountCents": 888,
+                "receivedCount": 1,
+                "totalCount": 3,
+                "changeWording": "已存入零钱，可直接消费",
+                "records": [],
+            },
+        }
+        ev = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
+        await self.b.on_bot_callback(ev)
+        self.assertEqual(len(self.b.bot.sent), sent_count_before_open)
+        self.assertIn("¥8.88", ev.answers[-1][0])
+        self.assertEqual(self.b.store.get_red_packet_claimed_cents(mid, ROOM, "8801"), 888)
+        media_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[3].get("file") is not None)
+        self.assertEqual([b.text for b in self._flat_buttons(media_edit[3]["buttons"])], ["🧧 查看红包详情"])
+        f_after = media_edit[3]["file"]
+        f_after.seek(0)
+        after_bytes = f_after.read()
+        with Image.open(io.BytesIO(after_bytes)) as im_after:
+            self.assertEqual(im_after.getpixel((6, 6)), (175, 110, 42))
+
+        # 3) Subsequent message.updated keeps the persisted ¥8.88 on the dark-ochre card!
+        self.daemon.messages[mid]["summary"]["status"] = "opened"
+        await self.b.handle_event({"cursor": "91", "kind": "message.updated",
+                                   "data": {"messageId": mid, "threadId": ROOM, "change": "payment_status_changed"}})
+        upd_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[3].get("file") is not None)
+        f_upd = upd_edit[3]["file"]
+        f_upd.seek(0)
+        self.assertEqual(f_upd.read(), after_bytes)
+
+        # 4) Legacy plain-text red packet message (where Telegram rejects media edit) cleanly falls back to text edit
+        #    and compact receipt reply WITHOUT "已存入零钱".
+        mid_legacy = "rp_legacy_txt"
+        self._add_rp(mid_legacy, BOB, status="unopened", server="8802")
+        self.b.cfg.bridge.link_card_images = False
+        await self.b.handle_event({"cursor": "92", "kind": "message.committed",
+                                   "data": {"messageId": mid_legacy, "threadId": BOB, "origin": "live"}})
+        legacy_msg = self.b.bot.sent[-1]
+        self.assertIsNone(legacy_msg.file)
+        legacy_cb = self._btn_data(legacy_msg.kwargs["buttons"][0][0])
+
+        self.b.cfg.bridge.link_card_images = True
+        orig_edit = self.b.bot.edit_message
+
+        async def reject_media_on_legacy(chat, msg_id, text=None, **kw):
+            if msg_id == legacy_msg.id and kw.get("file") is not None:
+                raise tg_errors.BadRequestError(request=None, message="There is no media in the message to edit")
+            return await orig_edit(chat, msg_id, text, **kw)
+
+        self.b.bot.edit_message = reject_media_on_legacy
+        self.daemon.red_packet_open_results[mid_legacy] = {
+            "messageId": mid_legacy,
+            "outcome": "done",
+            "sent": True,
+            "kind": "direct",
+            "redPacketStatus": "opened",
+            "senderName": "小王",
+            "detail": {
+                "amountCents": 520,
+                "changeWording": "已存入零钱，可直接消费",
+                "records": [],
+            },
+        }
+        try:
+            ev_leg = _CallbackEvent(999, legacy_cb, chat_id=self.bob_chat, msg_id=legacy_msg.id)
+            await self.b.on_bot_callback(ev_leg)
+        finally:
+            self.b.bot.edit_message = orig_edit
+        reply = self.b.bot.sent[-1]
+        self.assertEqual(reply.kwargs.get("reply_to"), legacy_msg.id)
+        self.assertIn("¥5.20", reply.text)
+        self.assertNotIn("已存入零钱", reply.text)
 
 
 def _make_init_data(bot_token: str, user_id: int) -> str:
@@ -952,7 +1110,15 @@ class RedPacketWebAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(done_body["openResult"]["outcome"], "done")
             self.assertEqual(done_body["openResult"]["detail"]["amountCents"], 666)
         done_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[2] is not None)
-        self.assertIn("已领取", done_edit[2])
+        self.assertEqual(self.b.store.get_red_packet_claimed_cents(mid, ROOM, "8102"), 666)
+        if done_edit[3].get("file") is not None:
+            import io
+            from PIL import Image
+            done_edit[3]["file"].seek(0)
+            with Image.open(io.BytesIO(done_edit[3]["file"].read())) as im:
+                self.assertEqual(im.getpixel((6, 6)), (175, 110, 42))
+        else:
+            self.assertIn("已领取", done_edit[2])
         self.assertEqual([b.text for b in self._flat_buttons(done_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
     def test_red_packet_html_is_self_contained_and_xss_safe(self):
@@ -1205,42 +1371,47 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             nb_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == non_bridged_msg_id)
             self.assertEqual([b.text for b in self._flat(nb_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
-            # 2) Important #3: pure-Bot `settled` with nextOffset attaches [查看领取详情], NOT [下一页];
+            # 2) Important #3: pure-Bot text-mode `settled` with nextOffset attaches [查看领取详情], NOT [下一页];
             #    and `done` with detail=None also attaches [查看领取详情]
-            mid_s = "rp_i3_settled"
-            bridged_s, rpid_s = await self._deliver_rp(mid_s, server="9505")
-            self.daemon.red_packet_open_results[mid_s] = {
-                "messageId": mid_s,
-                "outcome": "settled",
-                "sent": False,
-                "redPacketStatus": "all_opened",
-                "statusMessage": "手慢了，红包派完了",
-                "detail": {
-                    "amountCents": 0, "receivedCount": 11, "receivedAmountCents": 1000,
-                    "totalCount": 20, "totalAmountCents": 2000,
-                    "records": [{"recipientName": "老李", "amountCents": 100}],
-                    "nextOffset": 11, "beforeTimestamp": "ts11",
-                },
-            }
-            ev_s = _CallbackEvent(999, f"rpo:{rpid_s}".encode(), chat_id=self.room_chat, msg_id=bridged_s.id)
-            await self.b.on_bot_callback(ev_s)
-            s_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
-            self.assertEqual(s_btns, ["📋 查看领取详情"])
+            saved_cards = self.b.cfg.bridge.link_card_images
+            self.b.cfg.bridge.link_card_images = False
+            try:
+                mid_s = "rp_i3_settled"
+                bridged_s, rpid_s = await self._deliver_rp(mid_s, server="9505")
+                self.daemon.red_packet_open_results[mid_s] = {
+                    "messageId": mid_s,
+                    "outcome": "settled",
+                    "sent": False,
+                    "redPacketStatus": "all_opened",
+                    "statusMessage": "手慢了，红包派完了",
+                    "detail": {
+                        "amountCents": 0, "receivedCount": 11, "receivedAmountCents": 1000,
+                        "totalCount": 20, "totalAmountCents": 2000,
+                        "records": [{"recipientName": "老李", "amountCents": 100}],
+                        "nextOffset": 11, "beforeTimestamp": "ts11",
+                    },
+                }
+                ev_s = _CallbackEvent(999, f"rpo:{rpid_s}".encode(), chat_id=self.room_chat, msg_id=bridged_s.id)
+                await self.b.on_bot_callback(ev_s)
+                s_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
+                self.assertEqual(s_btns, ["📋 查看领取详情"])
 
-            mid_d = "rp_i3_done_nodet"
-            bridged_d, rpid_d = await self._deliver_rp(mid_d, server="9506")
-            self.daemon.red_packet_open_results[mid_d] = {
-                "messageId": mid_d,
-                "outcome": "done",
-                "sent": True,
-                "redPacketStatus": "opened",
-                "systemMessage": "你领取了小王的红包",
-                "detail": None,
-            }
-            ev_d = _CallbackEvent(999, f"rpo:{rpid_d}".encode(), chat_id=self.room_chat, msg_id=bridged_d.id)
-            await self.b.on_bot_callback(ev_d)
-            d_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
-            self.assertEqual(d_btns, ["📋 查看领取详情"])
+                mid_d = "rp_i3_done_nodet"
+                bridged_d, rpid_d = await self._deliver_rp(mid_d, server="9506")
+                self.daemon.red_packet_open_results[mid_d] = {
+                    "messageId": mid_d,
+                    "outcome": "done",
+                    "sent": True,
+                    "redPacketStatus": "opened",
+                    "systemMessage": "你领取了小王的红包",
+                    "detail": None,
+                }
+                ev_d = _CallbackEvent(999, f"rpo:{rpid_d}".encode(), chat_id=self.room_chat, msg_id=bridged_d.id)
+                await self.b.on_bot_callback(ev_d)
+                d_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
+                self.assertEqual(d_btns, ["📋 查看领取详情"])
+            finally:
+                self.b.cfg.bridge.link_card_images = saved_cards
 
             # 3) Important #5: `rp_refresh` on unopened group detail card preserves [拆红包]
             mid_g = "rp_i5_grp"
@@ -1292,7 +1463,14 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         ) as r:
             self.assertEqual(r.status, 409)
         upd = next(e for e in reversed(self.b.bot.edited) if e[1] == bridged.id and e[2] is not None)
-        self.assertIn("已过期", upd[2])
+        if upd[3].get("file") is not None:
+            import io
+            from PIL import Image
+            upd[3]["file"].seek(0)
+            with Image.open(io.BytesIO(upd[3]["file"].read())) as im:
+                self.assertEqual(im.getpixel((6, 6)), (175, 110, 42))
+        else:
+            self.assertIn("已过期", upd[2])
         self.assertEqual([b.text for b in self._flat(upd[3]["buttons"])], ["🧧 查看红包详情"])
 
         # Valid `action=more` pagination & page-2 avatar allowlist

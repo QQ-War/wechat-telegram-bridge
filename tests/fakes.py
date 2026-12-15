@@ -1117,9 +1117,11 @@ class FakeBot:
                 if text is not None:
                     s.text = text
                     s.message = text
+                if "file" in kw and kw["file"] is not None:
+                    s.file = kw["file"]
                 s.kwargs.update(kw)
                 return s
-        return Sent(chat, text=text, kwargs=kw)
+        return Sent(chat, text=text, file=kw.get("file"), kwargs=kw)
 
     async def delete_messages(self, chat, ids):
         self.deleted.extend(ids)
@@ -1232,9 +1234,11 @@ class FakeUser:
                 if text is not None:
                     s.text = text
                     s.message = text
+                if "file" in kw and kw["file"] is not None:
+                    s.file = kw["file"]
                 s.kwargs.update(kw)
                 return s
-        return Sent(chat, text=text, kwargs=kw)
+        return Sent(chat, text=text, file=kw.get("file"), kwargs=kw)
 
     async def delete_messages(self, chat, ids):
         self.deleted.extend(ids)

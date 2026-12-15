@@ -2329,3 +2329,36 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
                 with Image.open(io.BytesIO(png)) as im:
                     self.assertEqual((im.format, im.width), ("PNG", cards.CARD_WIDTH))
                     self.assertGreater(im.height, 200)
+
+    def test_render_red_packet_card_png(self):
+        import io
+        from unittest import mock
+        from PIL import Image
+        from bridge import cards
+
+        with mock.patch("bridge.cards._font_paths", return_value=(None, None, None, False)):
+            self.assertIsNone(cards.render_red_packet_card(greeting="恭喜发财，大吉大利", status="unopened"))
+            ascii_card = cards.render_red_packet_card(greeting="Happy New Year", status="unopened")
+            self.assertIsNotNone(ascii_card)
+            with Image.open(io.BytesIO(ascii_card)) as im_ascii:
+                self.assertEqual((im_ascii.format, im_ascii.width), ("PNG", cards.CARD_WIDTH))
+
+        if cards._font_paths()[3]:
+            unopened = cards.render_red_packet_card(greeting="恭喜发财，大吉大利", status="unopened")
+            opened = cards.render_red_packet_card(greeting="恭喜发财，大吉大利", status="opened", amount_text="¥8.88")
+            all_opened = cards.render_red_packet_card(greeting="周末聚餐拼手气！", status="all_opened")
+            expired = cards.render_red_packet_card(greeting="恭喜发财，大吉大利", status="expired")
+            exclusive = cards.render_red_packet_card(greeting="辛苦了", status="unopened", recipient_name="林小雨")
+            enterprise = cards.render_red_packet_card(greeting="开工大吉", status="unopened", scene="enterprise")
+
+            for png in (unopened, opened, all_opened, expired, exclusive, enterprise):
+                self.assertIsNotNone(png)
+                with Image.open(io.BytesIO(png)) as im:
+                    self.assertEqual((im.format, im.width), ("PNG", cards.CARD_WIDTH))
+                    self.assertGreater(im.height, 200)
+
+            with Image.open(io.BytesIO(unopened)) as im_u, Image.open(io.BytesIO(opened)) as im_o:
+                self.assertEqual(im_u.getpixel((6, 6)), (235, 147, 56))
+                self.assertEqual(im_o.getpixel((6, 6)), (175, 110, 42))
+            self.assertNotEqual(unopened, opened)
+            self.assertNotEqual(opened, expired)

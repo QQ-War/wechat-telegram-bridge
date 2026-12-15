@@ -219,6 +219,18 @@ class FakeTelegramBotApiServer:
                     "caption": params.get("caption", ""),
                 },
             })
+        if method == "editMessageMedia":
+            media_raw = params.get("media")
+            media_obj = json.loads(media_raw) if isinstance(media_raw, str) else (media_raw or {})
+            return httpx.Response(200, json={
+                "ok": True,
+                "result": {
+                    "message_id": int(params["message_id"]),
+                    "chat": {"id": int(params["chat_id"])},
+                    "caption": media_obj.get("caption", ""),
+                    "photo": [{"file_id": "edited_photo_id", "file_unique_id": "u_edited", "file_size": 123}],
+                },
+            })
         if method in (
             "sendMessage", "sendPhoto", "sendDocument", "sendVideo", "sendVoice", "sendSticker",
             "sendVenue", "sendLocation",
@@ -1438,6 +1450,37 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(batch_sends), 1)
         self.assertTrue(batch_sends[0]["asSet"])
         self.assertEqual(len(batch_sends[0]["items"]), 3)
+
+    async def test_bot_api_edit_message_media_replaces_photo_and_buttons(self):
+        from telethon import Button
+        import io
+
+        buf = io.BytesIO(_png(64, 32, (175, 110, 42)))
+        buf.name = "red-packet-card.png"
+        edited = await self.b.bot.edit_message(
+            FORUM,
+            777,
+            "<b>小王：</b>",
+            file=buf,
+            parse_mode="html",
+            buttons=[[Button.inline("🧧 查看红包详情", b"rpv:abc123")]],
+        )
+        self.assertEqual(edited.id, 777)
+        media_calls = [(p, f) for m, p, f in self.tg_server.calls if m == "editMessageMedia"]
+        self.assertEqual(len(media_calls), 1)
+        params, files = media_calls[0]
+        self.assertEqual(int(params["chat_id"]), FORUM)
+        self.assertEqual(int(params["message_id"]), 777)
+        media_spec = json.loads(params["media"]) if isinstance(params["media"], str) else params["media"]
+        self.assertEqual(media_spec["type"], "photo")
+        self.assertEqual(media_spec["media"], "attach://media")
+        self.assertEqual(media_spec["caption"], "<b>小王：</b>")
+        self.assertEqual(media_spec["parse_mode"], "HTML")
+        rm = json.loads(params["reply_markup"]) if isinstance(params["reply_markup"], str) else params["reply_markup"]
+        self.assertEqual(rm["inline_keyboard"][0][0]["text"], "🧧 查看红包详情")
+        self.assertIn("media", files)
+        uploaded = {f: b for m, f, b in self.tg_server.uploaded_files if m == "editMessageMedia"}
+        self.assertTrue(uploaded["media"].startswith(b"\x89PNG"))
 
 
 if __name__ == "__main__":
