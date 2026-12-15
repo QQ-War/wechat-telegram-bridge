@@ -129,9 +129,20 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.b.store.link_topic("wxid_bob", FORUM, 3001, "Bob")
 
     async def asyncTearDown(self):
+        await self._drain_bg()
         await self.b.wx.http.aclose()
         self.b.store.close()
         self.tmp.cleanup()
+
+    async def _drain_bg(self) -> None:
+        while True:
+            pending = [t for t in list(self.b._bg_tasks) if not t.done()]
+            if not pending:
+                await asyncio.sleep(0)
+                pending = [t for t in list(self.b._bg_tasks) if not t.done()]
+                if not pending:
+                    break
+            await asyncio.gather(*pending, return_exceptions=True)
 
     async def test_basic_group_typing_and_recording_throttle_and_cancel(self):
         upd_type = types.UpdateChatUserTyping(
@@ -169,7 +180,7 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.daemon.typing_calls, [("wxid_bob", {"active": True, "mode": "typing"})])
 
         # Idle timeout clears automatically
-        await asyncio.sleep(0.15)
+        await self._drain_bg()
         self.assertEqual(self.daemon.typing_calls, [
             ("wxid_bob", {"active": True, "mode": "typing"}),
             ("wxid_bob", {"active": False, "mode": "typing"}),
@@ -190,7 +201,7 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         # Sending a photo clears active recording indicator explicitly with active=False
         await self.b.on_tg_message(_tg_media_event(sg_chat, 88, kind="photo"))
-        await asyncio.sleep(0.05)
+        await self._drain_bg()
         self.assertEqual(self.daemon.typing_calls, [
             ("wxid_bob", {"active": True, "mode": "recording"}),
             ("wxid_bob", {"active": False, "mode": "recording"}),
@@ -222,7 +233,7 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         ))
         # Sending a text message cancels local idle timer without firing a redundant active=False
         await self.b.on_tg_message(tg_event(-501, 10, "hello"))
-        await asyncio.sleep(0.15)
+        await self._drain_bg()
         self.assertEqual(self.daemon.typing_calls, [("wxid_alice", {"active": True, "mode": "typing"})])
 
         # Old daemon 404 caches _wx_typing_supported = False and stops further requests

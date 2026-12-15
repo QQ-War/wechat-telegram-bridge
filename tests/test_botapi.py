@@ -1396,9 +1396,19 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.media_bytes["ba1"] = (_png(64, 64, (200, 30, 30)), "image/png")
         self.daemon.media_bytes["ba2"] = (b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom", "video/mp4")
 
+        async def _drain_bg() -> None:
+            while True:
+                pending = [t for t in list(self.b._bg_tasks) if not t.done()]
+                if not pending:
+                    await asyncio.sleep(0)
+                    pending = [t for t in list(self.b._bg_tasks) if not t.done()]
+                    if not pending:
+                        break
+                await asyncio.gather(*pending, return_exceptions=True)
+
         await self.b.on_wx_message("bm1", "live")
         await self.b.on_wx_message("bm2", "live")
-        await asyncio.sleep(0.08)
+        await _drain_bg()
 
         mg_call = [p for m, p, _ in self.tg_server.calls if m == "sendMediaGroup"][-1]
         media_spec = json.loads(mg_call["media"]) if isinstance(mg_call["media"], str) else mg_call["media"]
@@ -1422,7 +1432,7 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 },
             })
         await self._flush_handlers()
-        await asyncio.sleep(0.12)
+        await _drain_bg()
 
         batch_sends = [b for b, _ in self.daemon.sends if b.get("kind") == "media_batch"]
         self.assertEqual(len(batch_sends), 1)

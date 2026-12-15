@@ -223,9 +223,22 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.b.store.link("12345@chatroom", -1002, "👥 周末群")
 
     async def asyncTearDown(self):
+        await self._drain_bg()
         await self.b.wx.http.aclose()
         self.b.store.close()
         self.tmp.cleanup()
+
+    async def _drain_bg(self) -> None:
+        import asyncio
+
+        while True:
+            pending = [t for t in list(self.b._bg_tasks) if not t.done()]
+            if not pending:
+                await asyncio.sleep(0)
+                pending = [t for t in list(self.b._bg_tasks) if not t.done()]
+                if not pending:
+                    break
+            await asyncio.gather(*pending, return_exceptions=True)
 
     # ------------------------------------------------------------------
     # Direction A: Telegram -> WeChat (media_batch)
@@ -242,7 +255,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_tg_message(ev1)
         await self.b.on_tg_message(ev2)
         await self.b.on_tg_message(ev3)
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
 
         # Should send ONE media_batch (asSet=True) followed by ONE text caption with quoteRef
         self.assertEqual(len(self.daemon.sends), 2)
@@ -267,7 +280,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         await self.b.on_tg_message(_tg_media_event(-1001, 111, kind="photo", grouped_id=9002))
         await self.b.on_tg_message(_tg_media_event(-1001, 112, kind="photo", grouped_id=9002))
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
 
         self.assertEqual(len(self.daemon.sends), 1)
         body, _ = self.daemon.sends[0]
@@ -291,7 +304,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         await self.b.on_tg_message(_tg_media_event(-1001, 131, kind="file", filename="a.pdf", grouped_id=9004))
         await self.b.on_tg_message(_tg_media_event(-1001, 132, kind="file", filename="b.pdf", grouped_id=9004))
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
 
         self.assertEqual(len(self.daemon.sends), 2)
         self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["file", "file"])
@@ -302,7 +315,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.media_batch_error = (400, "invalid_request")
         await self.b.on_tg_message(_tg_media_event(-1001, 141, kind="photo", grouped_id=9005))
         await self.b.on_tg_message(_tg_media_event(-1001, 142, kind="photo", grouped_id=9005))
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
 
         # Fallback sent 2 individual image sends and cached unsupported=False
         self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["image", "image"])
@@ -312,7 +325,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.media_batch_error = (500, "should_not_be_called")
         await self.b.on_tg_message(_tg_media_event(-1001, 143, kind="photo", grouped_id=9006))
         await self.b.on_tg_message(_tg_media_event(-1001, 144, kind="photo", grouped_id=9006))
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
         self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["image", "image", "image", "image"])
 
     async def test_tg_album_partial_failure_shows_retry_button_and_retries_in_place(self):
@@ -338,7 +351,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         }
         for mid in (151, 152, 153):
             await self.b.on_tg_message(_tg_media_event(-1001, mid, kind="photo", grouped_id=9007))
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
 
         # Item 0 mapped, items 1 & 2 not yet mapped
         self.assertEqual(self.b.store.wx_for_tg(-1001, 151, side="user"), ("local-p-0", "710"))
@@ -405,7 +418,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_wx_message("m2", "live")
         await self.b.on_wx_message("m1", "live")
         await self.b.on_wx_message("m3", "live")
-        await asyncio.sleep(0.05)
+        await self._drain_bg()
 
         # Delivered as ONE 3-item album in numeric serverId order: m1 (photo), m2 (video), m3 (photo)
         self.assertEqual(len(self.bot.sent), 3)
@@ -432,7 +445,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.daemon.media[mid] = [{"id": aid, "kind": "image", "variant": "original", "state": "available", "sizeBytes": 100}]
             self.daemon.media_bytes[aid] = (_png(32, 32, (i * 20, 40, 80)), "image/png")
             await self.b.on_wx_message(mid, "live")
-        await asyncio.sleep(0.08)
+        await self._drain_bg()
 
         self.assertEqual(len(self.bot.sent), 12)
         self.assertEqual([s.kwargs.get("_album_len") for s in self.bot.sent[:10]], [10] * 10)
@@ -457,7 +470,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         # Text message arrives before idle timeout: must flush the 2 buffered photos first!
         self.daemon.add_message("mgi-txt", "wxid_alice", "后发文字", type_=1, sender="wxid_alice", server="402")
         await self.b.on_wx_message("mgi-txt", "live")
-        await asyncio.sleep(0.05)
+        await self._drain_bg()
 
         self.assertEqual(len(self.bot.sent), 3)
         self.assertEqual([s.kwargs.get("_album_len") for s in self.bot.sent[:2]], [2, 2])
@@ -479,7 +492,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
                 self.daemon.media[mid] = [{"id": aid, "kind": "image", "variant": "original", "state": "available", "sizeBytes": 100}]
                 self.daemon.media_bytes[aid] = (_png(32, 32, (50, 50, i * 80)), "image/png")
             await self.b.on_wx_message(mid, "live")
-        await asyncio.sleep(0.08)
+        await self._drain_bg()
 
         # 2 valid items sent as album + 1 failure notice message
         self.assertEqual(len(self.bot.sent), 3)
@@ -502,7 +515,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.daemon.media[mid] = [{"id": aid, "kind": "image", "variant": "original", "state": "available", "sizeBytes": 100}]
             self.daemon.media_bytes[aid] = (_png(32, 32, (120, 60, i * 80)), "image/png")
             await self.b.on_wx_message(mid, "live")
-        await asyncio.sleep(0.08)
+        await self._drain_bg()
 
         # Fallback attempted album send (consuming album_send_errors) then forwarded each item individually
         self.assertEqual(self.bot.album_send_errors, [])
@@ -527,7 +540,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         # Recall arrives before idle timeout flushes the incomplete group
         await self.b.on_wx_recall({"threadId": "wxid_alice", "messageId": "mgrc-1", "serverId": "701"})
-        await asyncio.sleep(0.05)
+        await self._drain_bg()
 
         # Group flushed (2 album items) + recall notice replied specifically to the 2nd photo!
         self.assertEqual(len(self.bot.sent), 3)
@@ -559,7 +572,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         }
         for mid in (201, 202, 203):
             await self.b.on_tg_message(_tg_media_event(-1001, mid, kind="photo", grouped_id=9099))
-        await asyncio.sleep(0.12)
+        await self._drain_bg()
 
         card = self.bot.sent[-1]
         btn = card.kwargs["buttons"][0][0]
