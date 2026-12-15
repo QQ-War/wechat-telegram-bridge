@@ -254,6 +254,48 @@ def is_group_id(wx_id: str | None) -> bool:
     """True for both ordinary WeChat groups (`@chatroom`) and WeCom external groups (`@im.chatroom`)."""
     return bool(wx_id) and wx_id.endswith(("@chatroom", "@im.chatroom"))
 
+
+_MAX_TYPING_THREAD_ID_BYTES = 256
+_TYPING_SYSTEM_PEERS = frozenset({
+    "filehelper",
+    "weixin",
+    "weibo",
+    "fmessage",
+    "floatbottle",
+    "medianote",
+    "qmessage",
+    "tmessage",
+    "masssendapp",
+    "newsapp",
+    "blogapp",
+    "qqmail",
+    "qqsync",
+    "lbsapp",
+    "shakeapp",
+    "brandsessionholder",
+    "brandservicesessionholder",
+    "appbrandcustomerservicemsg",
+    "service_officialaccounts",
+    "notifymessage",
+    "notification_messages",
+    "wa_app_kefu_message",
+    "wxzhifu",
+})
+_TYPING_TIMEOUT = httpx.Timeout(5.0, connect=3.0)
+
+
+def is_typing_supported_thread(thread_id: str | None, own_username: str | None = None) -> bool:
+    """True when `thread_id` is a 1:1 personal WeChat chat that supports typing indicators (agent-wechat >= 4.8.0)."""
+    if not thread_id or len(thread_id.encode("utf-8", errors="ignore")) > _MAX_TYPING_THREAD_ID_BYTES:
+        return False
+    if own_username and thread_id == own_username:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in thread_id):
+        return False
+    if "@" in thread_id or thread_id.startswith("gh_"):
+        return False
+    return thread_id not in _TYPING_SYSTEM_PEERS
+
 SEND_DONE = {"accepted", "completed", "succeeded", "available", "failed", "needs_review", "cancelled"}
 SEND_OK = {"accepted", "completed", "succeeded", "available"}
 JOB_DONE = {"accepted", "completed", "succeeded", "available", "failed", "partial", "cancelled",
@@ -1056,6 +1098,20 @@ class WeChatClient:
         """Fold a muted chat into 'Minimized Groups' (折叠的群聊) or unfold it (agent-wechat >= 4.3.0, `admin` scope)."""
         return await self._group_mutation("PUT", f"threads/{_id(thread_id)}/fold", None,
                                           {"folded": bool(folded)})
+
+    async def set_thread_typing(
+        self, thread_id: str, *, active: bool = True, mode: str = "typing",
+    ) -> dict:
+        """Send or clear a typing or voice-recording indicator in a 1:1 personal chat (agent-wechat >= 4.8.0, `send` scope)."""
+        if mode not in ("typing", "recording"):
+            raise ValueError(f"typing mode must be 'typing' or 'recording', got {mode!r}")
+        res = await self._req(
+            "PUT",
+            self._a(f"threads/{_id(thread_id)}/typing"),
+            json={"active": bool(active), "mode": mode},
+            timeout=_TYPING_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
 
     async def refresh_group(self, room: str, *, members: bool = False, timeout: float = 45) -> dict:
         """Ask WeChat for the latest group details (or member list) and wait for the operation."""

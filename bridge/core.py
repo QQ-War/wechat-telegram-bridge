@@ -124,6 +124,7 @@ from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
 from .store import Store
 from .stt import CloudflareWhisperClient, STTError
 from .transfers import TransfersMixin
+from .typing import TypingMixin
 from .wechat import (
     APP,
     APP_BIG_XML,
@@ -258,7 +259,7 @@ def _extract_action_service_msg_ids(
     return ids if ids else ([] if saw_service else fallback_ids)
 
 
-class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, CallsMixin, CommandsMixin, LoginMixin):
+class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, TypingMixin, CallsMixin, CommandsMixin, LoginMixin):
     def __init__(self, cfg: Config, *, user_client: object = _UNSET, bot_client: object = _UNSET):
         self.cfg = cfg
         self._init_login()
@@ -395,6 +396,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._card_cache_handle: asyncio.TimerHandle | None = None
         self._card_cache_idle_seconds: float = CARD_CACHE_IDLE_SECONDS
         self._init_media_groups()
+        self._init_typing()
         self.forum_chat: int | None = (
             cfg.bridge.forum_chat or int(self.store.get("forum_chat") or 0) or None) if self.topics else None
         # Optional dedicated forum supergroup for official/service accounts (works in both modes).
@@ -484,6 +486,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             incoming=True, func=lambda e: not e.is_private and e.sender_id == self.owner_id
             and (self._is_forum_chat(e.chat_id)
                  or (e.raw_text or "").lstrip().lower().startswith("/oaforum"))))
+        if isinstance(self.bot, TelegramClient):
+            self.bot.add_event_handler(
+                self.on_tg_typing,
+                events.Raw((types.UpdateChatUserTyping, types.UpdateChannelUserTyping)),
+            )
         self._resume_moment_notice_cleanups()
         await asyncio.gather(self.wechat_side(), self.user.run_until_disconnected())
 
@@ -508,6 +515,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             incoming=True, func=lambda e: not e.is_private and e.sender_id == self.owner_id))
         self.bot.add_event_handler(self.on_tg_delete, events.MessageDeleted())
         self.bot.add_event_handler(self.on_raw_update, events.Raw(types.UpdateNewMessage))
+        if isinstance(self.bot, TelegramClient):
+            self.bot.add_event_handler(
+                self.on_tg_typing,
+                events.Raw((types.UpdateChatUserTyping, types.UpdateChannelUserTyping)),
+            )
         if self.topics and not self.forum_chat:
             await self.notify(forum_setup_text(self.bot_me.username), parse_mode="html")
         self._resume_moment_notice_cleanups()
@@ -3811,10 +3823,14 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         fail_prefix = f"发送{label}到微信失败：" if label.startswith("「") else f"发送[{label}]到微信失败："
         key = f"tg-{chat_id}-{msg.id}"
         self.pending_sends[thread_id] += 1
+        has_send_media = bool(
+            msg.media and not isinstance(msg.media, (types.MessageMediaWebPage, types.MessageMediaDice,
+                                                     types.MessageMediaEmpty))
+        )
+        self._clear_wx_typing_on_send(thread_id, is_text=not has_send_media)
         try:
             result = None
-            if msg.media and not isinstance(msg.media, (types.MessageMediaWebPage, types.MessageMediaDice,
-                                                        types.MessageMediaEmpty)):
+            if has_send_media:
                 t_m0 = time.monotonic()
                 kind, media = await self._tg_media(msg)
                 t_dl = time.monotonic() - t_m0

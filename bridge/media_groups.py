@@ -443,6 +443,7 @@ class MediaGroupsMixin:
 
         first_msg = items[0]["msg"]
         key = f"tg-batch-{chat_id}-{first_msg.id}-{len(items)}"
+        self._clear_wx_typing_on_send(thread_id, is_text=False)
         self.pending_sends[thread_id] += 1
         downloaded: list[tuple[dict, str, Media]] = []
         should_trim = False

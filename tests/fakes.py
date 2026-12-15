@@ -157,6 +157,10 @@ class FakeDaemon:
         self.media_batch_retries: list[tuple[str, dict]] = []
         self.media_batch_retry_override: dict[str, dict] = {}
         self.media_batch_retry_errors: dict[str, tuple[int, str]] = {}
+        # outbound typing indicator (agent-wechat >= 4.8.0)
+        self.typing_calls: list[tuple[str, dict]] = []
+        self.typing_error: tuple[int, str] | None = None
+        self.typing_status_override: dict[str, tuple[bool, str]] = {}
 
     def add_thread(self, tid, name, kind="direct"):
         self.threads[tid] = {"id": tid, "accountId": ACC, "peerId": tid, "kind": kind, "displayName": name,
@@ -380,6 +384,32 @@ class FakeDaemon:
         if rest[0] == "threads" and len(rest) == 3 and rest[2] == "messages":
             items = [m for m in self.messages.values() if m.get("threadId") == rest[1]]
             return httpx.Response(200, json={"items": items})
+        if rest[0] == "threads" and len(rest) == 3 and rest[2] == "typing" and m == "PUT":
+            body = json.loads(request.content) if request.content else {}
+            tid = rest[1]
+            self.typing_calls.append((tid, body))
+            if self.typing_error:
+                st, code = self.typing_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            unknown = set(body) - {"active", "mode"}
+            if unknown or not isinstance(body.get("active"), bool):
+                return httpx.Response(400, json={"error": {"code": "invalid_request", "retryable": False}})
+            mode = body.get("mode", "typing")
+            if mode not in ("typing", "recording"):
+                return httpx.Response(400, json={"error": {"code": "invalid_request", "retryable": False}})
+            if tid in self.typing_status_override:
+                delivered, status = self.typing_status_override[tid]
+            elif "@" in tid or tid.startswith("gh_") or tid in ("filehelper", "weixin"):
+                delivered, status = False, "unsupported_thread"
+            else:
+                delivered, status = True, "sent"
+            return httpx.Response(200, json={
+                "threadId": tid,
+                "active": body["active"],
+                "mode": mode,
+                "delivered": delivered,
+                "status": status,
+            })
         if rest[0] == "threads" and rest[2] == "read-state":
             self.marked_read.append(rest[1])
             return httpx.Response(200, json={})
