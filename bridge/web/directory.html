@@ -226,6 +226,7 @@
     transition: border-color 0.14s ease;
   }
   .subbar.canvas { background: var(--bg); border-bottom-color: transparent; }
+  .subbar.main-bar { padding: var(--safe-top) 16px 0; }
   .subbar.scrolled { border-bottom-color: var(--divider); }
   .subbar-left, .subbar-right { min-width: 72px; display: flex; align-items: center; gap: 6px; }
   .subbar-right { justify-content: flex-end; }
@@ -300,12 +301,13 @@
   .ghost-icon-btn.spinning { color: var(--accent); border-color: var(--accent-border); }
   .ghost-icon-btn.spinning svg { animation: spin 0.8s linear infinite; }
 
-  /* Search bar */
+  /* Search bar (native WeChat borderless compact style) */
   .main-search-wrap {
-    padding: 4px 12px 12px;
+    padding: 2px 10px 10px;
     background: var(--bg);
   }
   .wx-search {
+    position: relative;
     background: var(--input-bg);
     border: 0.5px solid var(--card-border);
     border-radius: 12px;
@@ -314,9 +316,45 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    transition: border-color 0.15s ease;
+    transition: border-color 0.15s ease, background 0.15s ease;
   }
   .wx-search:focus-within { border-color: var(--accent-border); }
+  .wx-search.wx-compact {
+    border: 0;
+    border-radius: 8px;
+    height: 36px;
+    padding: 0 10px;
+    background: var(--card);
+  }
+  .wx-search.wx-compact:focus-within {
+    background: var(--card-raised);
+  }
+  .wx-search.wx-compact .search-input {
+    font-size: 14.5px;
+    caret-color: var(--accent);
+  }
+  .wx-search-idle {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 14.5px;
+    pointer-events: none;
+    transition: opacity 0.12s ease;
+  }
+  .wx-search.wx-compact:not(:focus-within):not(.has-value) > .search-ico {
+    opacity: 0;
+  }
+  .wx-search.wx-compact:not(:focus-within):not(.has-value) .search-input::placeholder {
+    color: transparent;
+  }
+  .wx-search.wx-compact:focus-within .wx-search-idle,
+  .wx-search.wx-compact.has-value .wx-search-idle {
+    opacity: 0;
+  }
   .wx-search.sub { background: var(--input-bg); height: 38px; border-radius: 12px; }
   .search-ico { color: var(--muted); }
   .search-input {
@@ -365,7 +403,7 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    padding: 2px 12px 10px;
+    padding: 2px 10px 10px;
     overflow-x: auto;
     scrollbar-width: none;
   }
@@ -402,41 +440,45 @@
     padding: 0;
   }
 
-  /* Inset grouped menu cards (Hub B: iOS rounded card groups with official WeChat icons) */
+  /* Full-bleed WeChat-native menu groups & friend list sections */
   .menu-group-card {
-    margin: 0 12px 10px;
+    margin: 0;
     background: var(--card);
-    border: 0.5px solid var(--card-border);
-    border-radius: 14px;
+    border-top: 0.5px solid var(--card-border);
+    border-bottom: 0.5px solid var(--card-border);
+    border-radius: 0;
     overflow: hidden;
   }
-  .has-az .menu-group-card {
-    margin-right: 28px;
+  .menu-group-card + .menu-group-card {
+    margin-top: 8px;
   }
   .menu-group-card .wx-row {
-    min-height: 54px;
-    padding: 9px 14px;
+    min-height: 52px;
+    padding: 7px 28px 7px 16px;
   }
   .menu-group-card .wx-row + .wx-row::before {
-    left: 62px;
+    left: 66px;
   }
   .az-section {
     position: relative;
   }
 
-  /* Full-bleed friend list sections (Row B: Pure clean rows) */
+  /* Full-bleed friend list sections (unified with menu groups) */
   .wx-list {
+    margin: 0;
     background: var(--card);
     border-top: 0.5px solid var(--card-border);
     border-bottom: 0.5px solid var(--card-border);
+    border-radius: 0;
+    overflow: hidden;
   }
   .wx-row {
     position: relative;
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 56px;
-    padding: 8px 34px 8px 16px;
+    min-height: 54px;
+    padding: 8px 28px 8px 16px;
     width: 100%;
     border: 0;
     background: transparent;
@@ -446,12 +488,12 @@
     cursor: pointer;
     transition: background 0.12s ease;
   }
-  .wx-row.no-index { padding-right: 14px; }
+  .wx-row.no-index { padding: 8px 14px; }
   .wx-row + .wx-row::before {
     content: "";
     position: absolute;
     top: 0;
-    left: 68px;
+    left: 66px;
     right: 0;
     height: 0.5px;
     background: var(--divider);
@@ -460,16 +502,16 @@
 
   /* Official WeChat solid colorful function icons */
   .fn-icon {
-    width: 36px;
-    height: 36px;
+    width: 38px;
+    height: 38px;
     border-radius: 9px;
-    flex: 0 0 36px;
+    flex: 0 0 38px;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #ffffff;
   }
-  .fn-icon svg { width: 21px; height: 21px; }
+  .fn-icon svg { width: 20px; height: 20px; }
   .fn-icon.orange { background: #fa9d3b; }
   .fn-icon.green { background: #07c160; }
   .fn-icon.blue { background: #1485ee; }
@@ -477,18 +519,18 @@
   .fn-icon.blocked { background: #fa5151; }
 
   .av-box {
-    width: 40px;
-    height: 40px;
+    width: 38px;
+    height: 38px;
     border-radius: 9px;
     overflow: hidden;
     background: var(--avatar-bg);
     box-shadow: inset 0 0 0 0.5px var(--avatar-ring);
-    flex: 0 0 40px;
+    flex: 0 0 38px;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #ffffff;
-    font-size: 16px;
+    font-size: 15px;
     font-weight: 600;
   }
   .av-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
@@ -588,7 +630,7 @@
     position: sticky;
     top: calc(50px + var(--safe-top));
     z-index: 12;
-    padding: 7px 34px 5px 16px;
+    padding: 8px 28px 6px 16px;
     font-size: 12.5px;
     font-weight: 600;
     letter-spacing: 0.02em;
@@ -597,7 +639,7 @@
     line-height: 1.4;
   }
   .dir-footer {
-    padding: 22px 16px 30px;
+    padding: 20px 16px 30px;
     text-align: center;
     color: var(--muted);
     font-size: 13px;
@@ -621,21 +663,22 @@
   }
   .dir-sync-link:active { background: var(--card-active); }
 
-  /* Floating A-Z Index Bar (slim pill capsule) */
+  /* Floating A-Z Index Bar (lightweight borderless index, native WeChat style) */
   .az-rail {
     position: fixed;
-    right: max(3px, calc((100vw - 640px) / 2 + 3px));
-    top: 56%;
+    right: max(3px, calc(50% - 320px + 3px));
+    top: 54%;
     transform: translateY(-50%);
     z-index: 36;
+    width: 16px;
     display: flex;
     flex-direction: column;
     align-items: center;
     gap: 1px;
-    padding: 5px 2px;
+    padding: 4px 0;
     border-radius: 999px;
-    background: var(--az-rail-bg);
-    border: 0.5px solid var(--az-rail-border);
+    background: transparent;
+    border: 0;
     user-select: none;
     touch-action: none;
   }
@@ -746,7 +789,7 @@
     content: "";
     position: absolute;
     top: 0;
-    left: 66px;
+    left: 64px;
     right: 0;
     height: 0.5px;
     background: var(--divider);
@@ -919,12 +962,12 @@
     content: "";
     position: absolute;
     top: 0;
-    left: 66px;
+    left: 64px;
     right: 0;
     height: 0.5px;
     background: var(--divider);
   }
-  .person-list.pickable .person-row + .person-row::before { left: 100px; }
+  .person-list.pickable .person-row + .person-row::before { left: 98px; }
   .person-row:active { background: var(--card-active); }
   .chk-circle {
     width: 22px;
@@ -1063,32 +1106,33 @@
   .action-strip .btn-sm { flex: 1 1 0; height: 38px; border-radius: 11px; font-size: 13.5px; }
 
   /* Search results sections */
-  .search-results-wrap { padding: 0 12px 24px; }
+  .search-results-wrap { padding: 0 10px 24px; }
   .search-group-hd {
     padding: 12px 6px 6px;
     font-size: 12.5px;
     font-weight: 600;
     color: var(--sub);
   }
-  .search-results-wrap .card-box .wx-row { padding: 9px 14px; }
-  .search-results-wrap .card-box .wx-row + .wx-row::before { left: 66px; }
+  .search-results-wrap .card-box .wx-row { padding: 8px 14px; }
+  .search-results-wrap .card-box .wx-row + .wx-row::before { left: 64px; }
 
   /* Skeleton loader */
-  .skel-dir { padding: 6px 12px 24px; }
-  .skel-bar { height: 38px; border-radius: 12px; margin-bottom: 12px; animation: skelPulse 1.4s ease-in-out infinite; }
+  .skel-dir { padding: 2px 0 24px; }
+  .skel-bar { height: 36px; border-radius: 8px; margin: 0 10px 10px; animation: skelPulse 1.4s ease-in-out infinite; }
   .skel-card {
     background: var(--card);
-    border: 0.5px solid var(--card-border);
-    border-radius: 14px;
-    margin-bottom: 10px;
+    border-top: 0.5px solid var(--card-border);
+    border-bottom: 0.5px solid var(--card-border);
+    border-radius: 0;
+    margin-bottom: 8px;
     overflow: hidden;
   }
-  .skel-row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+  .skel-row { display: flex; align-items: center; gap: 12px; padding: 8px 16px; }
   .skel-row + .skel-row { border-top: 0.5px solid var(--divider); }
   .skel-av { width: 38px; height: 38px; border-radius: 9px; flex: 0 0 38px; animation: skelPulse 1.4s ease-in-out infinite; }
   .skel-lines { flex: 1 1 auto; display: flex; flex-direction: column; gap: 7px; }
   .skel-line { height: 12px; border-radius: 6px; animation: skelPulse 1.4s ease-in-out infinite; }
-  .skel-sec { width: 42px; height: 11px; border-radius: 5px; margin: 14px 4px 8px; animation: skelPulse 1.4s ease-in-out infinite; }
+  .skel-sec { width: 42px; height: 11px; border-radius: 5px; margin: 10px 16px 6px; animation: skelPulse 1.4s ease-in-out infinite; }
 
   /* Empty / Loading / Error */
   .state-box {
@@ -1385,7 +1429,7 @@
   var LIST_BATCH_SIZE = 80;
   var MAIN_LAZY_THRESHOLD = 150;
   var MAIN_EAGER_ROWS = 100;
-  var MAIN_ROW_EST_PX = 56;
+  var MAIN_ROW_EST_PX = 54;
   var cacheWriteTimer = null;
   var pendingCacheSnap = null;
 
@@ -2797,7 +2841,9 @@
 
   function buildDirectorySkeleton() {
     var wrap = document.createElement('div');
-    wrap.appendChild(makeSubbar('通讯录', null, true, document.createElement('span')));
+    var skelBar = makeSubbar('通讯录', null, true, document.createElement('span'));
+    skelBar.classList.add('main-bar');
+    wrap.appendChild(skelBar);
     var body = document.createElement('div');
     body.className = 'skel-dir';
     var bar = document.createElement('div');
@@ -2818,8 +2864,7 @@
       }
       body.appendChild(card);
     }
-    addSkelCard(3);
-    addSkelCard(4);
+    addSkelCard(7);
     var sec = document.createElement('div'); sec.className = 'skel-sec';
     body.appendChild(sec);
     addSkelCard(4);
@@ -2866,9 +2911,10 @@
     return bar;
   }
 
-  function makeSearchBox(value, placeholder, isSub, onChange, onEnter, debounceMs) {
+  function makeSearchBox(value, placeholder, isSub, onChange, onEnter, debounceMs, idleLabel) {
     var box = document.createElement('div');
-    box.className = 'wx-search' + (isSub ? ' sub' : '');
+    var isCompact = !isSub && !!idleLabel;
+    box.className = 'wx-search' + (isSub ? ' sub' : '') + (isCompact ? ' wx-compact' : '') + (value ? ' has-value' : '');
     box.appendChild(makeSearchSvg());
     var inp = document.createElement('input');
     inp.className = 'search-input';
@@ -2885,11 +2931,14 @@
       if (timer) { clearTimeout(timer); timer = null; }
       inp.value = '';
       clr.hidden = true;
+      box.classList.remove('has-value');
       onChange('');
       inp.focus();
     });
     inp.addEventListener('input', function () {
-      clr.hidden = !inp.value;
+      var hasVal = !!inp.value;
+      clr.hidden = !hasVal;
+      box.classList.toggle('has-value', hasVal);
       if (debounceMs && debounceMs > 0) {
         if (timer) clearTimeout(timer);
         var val = inp.value;
@@ -2909,6 +2958,19 @@
     }
     box.appendChild(inp);
     box.appendChild(clr);
+    if (isCompact) {
+      var idle = document.createElement('div');
+      idle.className = 'wx-search-idle';
+      idle.setAttribute('aria-hidden', 'true');
+      idle.appendChild(makeSearchSvg());
+      var idleTxt = document.createElement('span');
+      idleTxt.textContent = idleLabel;
+      idle.appendChild(idleTxt);
+      box.appendChild(idle);
+      box.addEventListener('click', function (ev) {
+        if (ev.target !== clr) inp.focus();
+      });
+    }
     return {box: box, input: inp};
   }
 
@@ -3251,7 +3313,7 @@
       return frag;
     }
 
-    // 1. Two grouped inset cards using official WeChat colorful icons
+    // 1. Unified full-bleed functional entries list using official WeChat colorful icons
     var hasAz = !!(state.friends.length || state.wecom.some(function (w) { return w.starred; }));
     var dirWrap = document.createElement('div');
     dirWrap.className = hasAz ? 'main-dir-inner has-az' : 'main-dir-inner';
@@ -3264,9 +3326,7 @@
           state.groupTab = (!state.summaryGroups && (state.counts.savedGroups || 0) > 0) ? 'saved' : 'all';
           navigateTo('groups');
         }},
-        {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }}
-      ],
-      [
+        {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }},
         {kind: 'wecom', title: '企业微信联系人', badge: 0, count: state.counts.wecom || 0, onClick: function () { state.wecomQuery = ''; navigateTo('wecom'); }},
         {kind: 'oa', title: '公众号', badge: 0, count: state.counts.oa || 0, onClick: function () { state.oaQuery = ''; navigateTo('oa'); }},
         {kind: 'chats_only', title: '仅聊天的朋友', badge: 0, count: state.counts.chatsOnly || 0, onClick: function () { state.chatsOnlyQuery = ''; navigateTo('chats_only'); }},
@@ -3503,7 +3563,7 @@
   function renderMainView() {
     var frag = document.createDocumentFragment();
     var refBtn = document.createElement('button');
-    refBtn.className = 'ghost-icon-btn muted' + (state.busySync ? ' spinning' : '');
+    refBtn.className = 'ghost-icon-btn' + (state.busySync ? ' spinning' : '');
     refBtn.type = 'button';
     refBtn.setAttribute('aria-label', '从微信同步通讯录');
     refBtn.appendChild(makeRefreshSvg(17));
@@ -3520,7 +3580,9 @@
       navigateTo('add', {from: 'main'});
     });
 
-    frag.appendChild(makeSubbar('通讯录', addBtn, true, refBtn));
+    var mainBar = makeSubbar('通讯录', addBtn, true, refBtn);
+    mainBar.classList.add('main-bar');
+    frag.appendChild(mainBar);
 
     var sw = document.createElement('div');
     sw.className = 'main-search-wrap';
@@ -3528,7 +3590,7 @@
       state.mainQuery = val;
       if (!val.trim()) state.searchFilter = 'all';
       refreshMainContentHost();
-    }, null, 90);
+    }, null, 90, '搜索');
     sw.appendChild(sb.box);
     frag.appendChild(sw);
 
