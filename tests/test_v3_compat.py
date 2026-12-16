@@ -636,7 +636,7 @@ class WeComExternalGroupAndMediaTests(unittest.IsolatedAsyncioTestCase):
         cands, _ = await self.b._friend_candidates("", set())
         self.assertNotIn(room, [c["id"] for c in cands])
 
-    def test_wecom_tp_media_error_reasons_and_im_chatroom_note(self):
+    def test_wecom_tp_media_error_reasons(self):
         from bridge.core import MEDIA_REASONS, _media_failure_text
 
         for code in (
@@ -651,13 +651,6 @@ class WeComExternalGroupAndMediaTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(code, MEDIA_REASONS)
             rendered = _media_failure_text({"type": 3, "threadId": "12345@im.chatroom", "senderId": "10001@openim"}, code)
             self.assertNotIn(code, rendered)
-
-        note_im_room = _media_failure_text(
-            {"type": 3, "threadId": "12345@im.chatroom", "senderId": "wxid_bob"},
-            "unsupported_media_transport",
-        )
-        self.assertIn("3.0", note_im_room)
-        self.assertIn("企业微信", note_im_room)
 
 
 class BigXmlAndMessageUpdatedTests(unittest.IsolatedAsyncioTestCase):

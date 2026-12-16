@@ -45,7 +45,6 @@ def _make_init_data(bot_token: str, user_id: int) -> str:
 class ContactMiniAppDaemon(LabelDaemon):
     def __init__(self):
         super().__init__()
-        self.labels_404: bool = False
         self.stale_once: bool = False
         self.keep_remark_pending_until_refresh: bool = False
         self.refresh_calls: list[str] = []
@@ -57,8 +56,6 @@ class ContactMiniAppDaemon(LabelDaemon):
         path = request.url.path.removeprefix("/v1/")
         rest = path.split("/")[2:]
         m = request.method
-        if self.labels_404 and rest == ["contact-labels"] and m == "GET":
-            return httpx.Response(404, json={"error": {"code": "not_found"}})
         if len(rest) == 3 and rest[0] == "threads" and rest[2] in ("notifications", "pin", "fold") and m == "PUT":
             tid = rest[1]
             body = json.loads(request.content) if request.content else {}
@@ -164,7 +161,7 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
             alias="bob_wx",
             nickname="Wang",
             remark="小王",
-            region="上海",
+            region={"country": "CN", "province": "上海", "city": "上海"},
             signature="测试签名[微笑]",
             gender=1,
             relation="friend",
@@ -447,16 +444,6 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rem_res["contact"]["relation"], "non_contact")
         self.assertFalse(rem_res["contact"]["canRemove"])
         self.assertFalse(rem_res["contact"]["canEditLabels"])
-
-    async def test_graceful_fallback_when_daemon_lacks_contact_labels(self):
-        self.daemon.labels_404 = True
-        owner_init = _make_init_data(self.bot_token, 999)
-        async with self.http.post(f"{self.base}/contact/u_{BOB}/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            data = await r.json()
-        self.assertFalse(data["labelsSupported"])
-        self.assertFalse(data["contact"]["canEditLabels"])
-        self.assertTrue(data["contact"]["canEditRemark"])
 
     async def test_remark_pending_reconciles_via_get_reconcile(self):
         self.daemon.keep_remark_pending_until_refresh = True
@@ -1070,21 +1057,12 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(needle, html_src)
         self.assertNotIn("backdrop-filter", html_src)
 
-    async def test_v43_contact_star_and_block_rpc_retry_wecom_and_fallback(self):
+    async def test_v43_contact_star_and_block_rpc_retry_wecom(self):
         from bridge.web import load_text
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) Legacy daemon contact (no starred/blocked keys) hides star/block controls cleanly
-        async with self.http.post(f"{self.base}/contact/u_{BOB}/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            legacy = await r.json()
-        self.assertIsNone(legacy["contact"]["starred"])
-        self.assertIsNone(legacy["contact"]["blocked"])
-        self.assertFalse(legacy["contact"]["canStar"])
-        self.assertFalse(legacy["contact"]["canBlock"])
-
-        # 2) v4.3.0 ordinary friend exposes starred/blocked and supports set_starred / set_blocked + stale retry
+        # 1) Ordinary friend exposes starred/blocked and supports set_starred / set_blocked + stale retry
         self.daemon.contacts[BOB]["starred"] = False
         self.daemon.contacts[BOB]["blocked"] = False
         self.b.web_app.invalidate_contact(BOB)
@@ -1186,14 +1164,7 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) Legacy daemon without `folded` key on thread -> canFold=False, folded=None
-        async with self.http.post(f"{self.base}/contact/u_{BOB}/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            legacy = await r.json()
-        self.assertFalse(legacy["contact"]["canFold"])
-        self.assertIsNone(legacy["contact"]["folded"])
-
-        # 2) v4.3.0 ordinary friend: fold requires mute, auto-unpins on fold, auto-unfolds on unmute
+        # Ordinary friend: fold requires mute, auto-unpins on fold, auto-unfolds on unmute
         self.daemon.threads[BOB]["folded"] = False
         self.b.web_app.invalidate_contact(BOB)
         async with self.http.post(f"{self.base}/contact/u_{BOB}/data", json={"initData": owner_init}) as r:

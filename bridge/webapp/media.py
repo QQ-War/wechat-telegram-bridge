@@ -141,18 +141,7 @@ async def _proxy_passthrough_stream(
 
 
 class WebAvatarMixin:
-    """Cached WeChat avatar fetch/decode and shared media capability checks mixed into `WebApp`."""
-
-    async def _video_stream_v46_supported(self) -> bool:
-        """Detect whether the daemon supports v4.6.0 on-demand HTTP Range video streaming on `/media/{id}/content`."""
-        now = time.monotonic()
-        cached = getattr(self, "_video_stream_v46_supported_cache", None)
-        if cached is not None and now - cached[1] < 60.0:
-            return cached[0]
-        ver = await self.bridge.wx.daemon_version()
-        supported = bool(ver is not None and ver >= (4, 6, 0))
-        self._video_stream_v46_supported_cache = (supported, now)
-        return supported
+    """Cached WeChat avatar fetch/decode helpers mixed into `WebApp`."""
 
     def _remember_openim_room(self, uid: str, room_id: str) -> None:
         if not uid or not uid.endswith("@openim") or not is_group_id(room_id):

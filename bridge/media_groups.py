@@ -1,14 +1,15 @@
-"""Bidirectional WeChat media groups (`mediaGroup`) and batch sends (`media_batch`, agent-wechat >= 4.8.0).
+"""Bidirectional WeChat media groups (`mediaGroup`) and batch sends (`media_batch`).
 
 Telegram -> WeChat:
 - Debounces photo/video items sharing a Telegram `grouped_id` (`media_group_id` in Bot API) into one
-  `POST /sends` (`kind="media_batch"`) request (2 items with `asSet=False`, 3..99 items with `asSet=True`).
-- Sends any album caption afterwards as a separate text message (carrying `quoteRef` when replying).
+  `POST /sends` (`kind="media_batch"`) request (2 items with `asSet=False`, 3..99 items with `asSet=True`),
+  carrying `quote` directly on the batch when replying (agent-wechat >= 4.9.0).
+- Sends any album caption afterwards as a separate text message (carrying `quote` only when the album
+  consisted of unquotable items such as plain files).
 - Maps every Telegram message ID individually to its returned WeChat `messageId`/`serverMessageId`
   so echo suppression, quoting, and single-item recall keep working.
 - On `partial` / failed batches with retryable items, posts a summary card with an inline
   `[🔄 重试失败项 (N)]` button that invokes `POST /media-jobs/{id}/retry` in the original media group.
-- Automatically falls back to sequential `send_media` when connected to `agent-wechat < 4.8.0`.
 
 WeChat -> Telegram:
 - Buffers incoming/outgoing WeChat `IMAGE`/`VIDEO` messages carrying `mediaGroup` (`id`, `count`, `type`),
@@ -39,6 +40,8 @@ from .wechat import (
     MEDIA_BATCH_MAX_ITEMS,
     MEDIA_BATCH_MIN_ITEMS,
     MEDIA_BATCH_SET_MIN_ITEMS,
+    QUOTE_ERROR_CODES,
+    QUOTED_MEDIA_SEND_KINDS,
     SEND_OK,
     VIDEO,
     Media,
@@ -54,20 +57,6 @@ WX_MEDIA_GROUP_MAX_WAIT_SECONDS = 6.0
 TG_MEDIA_GROUP_MAX_ITEMS = 10
 TRIM_MEDIA_BYTES = 1 * 1024 * 1024
 _RETRY_CACHE_MAX_ENTRIES = 256
-_BATCH_UNSUPPORTED_CODES = frozenset({
-    "invalid_request",
-    "unsupported_media",
-    "unsupported_media_kind",
-    "unsupported_send_kind",
-    "not_found",
-})
-
-
-def _is_media_batch_unsupported_error(err: WeChatError) -> bool:
-    """True when an older agent-wechat (< 4.8.0) rejects `kind="media_batch"`."""
-    if err.status in (404, 405, 501):
-        return True
-    return err.status in (400, 422) and err.code in _BATCH_UNSUPPORTED_CODES
 
 
 def _numeric_server_id_key(msg: dict) -> tuple[int, int, str]:
@@ -163,7 +152,6 @@ class MediaGroupsMixin:
         self._tg_album_batches: dict[tuple[int, str], dict] = {}
         self._tg_album_locks: dict[tuple[int, str], asyncio.Lock] = {}
         self._tg_album_inflight: dict[tuple[int, str], asyncio.Task] = {}
-        self._wx_media_batch_supported: bool | None = None
         self._media_batch_retries: OrderedDict[str, dict] = OrderedDict()
         self._media_batch_retry_busy: set[str] = set()
         # WeChat -> Telegram mediaGroup buffering
@@ -314,58 +302,43 @@ class MediaGroupsMixin:
                 self._record_send(chat_id, tg_msg.id, thread_id, synth, media=True, tg_msg_obj=tg_msg)
         return accepted
 
+    async def _resolve_album_quote_ref(
+        self, chat_id: int, thread_id: str, entries: list[dict],
+    ) -> dict | None:
+        for entry in entries:
+            if ref := await self._resolve_tg_reply_quote_ref(
+                chat_id, thread_id, entry["msg"], tg_side=entry["tg_side"],
+            ):
+                return ref
+        return None
+
     async def _send_caption_after_album(
         self,
         chat_id: int,
         thread_id: str,
         entries: list[dict],
         key_prefix: str,
+        *,
+        quote_ref: dict | None = None,
     ) -> bool:
-        """Send album caption text(s) after the media batch, preserving reply quote when present."""
+        """Send album caption text(s) after the media batch, carrying `quote_ref` if media did not."""
         caption_parts: list[str] = []
         caption_msg = None
-        quote_ref = None
         for entry in entries:
             m = entry["msg"]
-            tg_side = entry["tg_side"]
             txt = (m.message or "").strip()
             if txt:
                 caption_parts.append(txt)
                 if caption_msg is None:
                     caption_msg = m
-            if quote_ref is None:
-                from .core import _reply_target
-
-                if reply_id := _reply_target(m):
-                    if hit := self.store.wx_entry_for_tg(chat_id, reply_id, side=tg_side):
-                        r_thread, r_wx_msg, r_server = hit
-                        if r_thread == thread_id and r_server:
-                            if not r_wx_msg:
-                                r_wx_msg = await self._resolve_wx_msg_id(
-                                    chat_id, reply_id, r_thread, r_wx_msg, r_server,
-                                )
-                            if r_wx_msg:
-                                quote_ref = {"messageId": r_wx_msg, "serverId": r_server}
         if not caption_parts or caption_msg is None:
             return False
         full_text = "\n".join(caption_parts)
         wx_text, mentions = await self._prepare_text_for_wx(thread_id, full_text)
         cap_key = f"{key_prefix}-caption"
-        result = None
-        if quote_ref:
-            try:
-                result = await self.wx.send_text(thread_id, wx_text, cap_key, quote_ref, mentions)
-            except WeChatError as e:
-                if e.status >= 500:
-                    raise
-                log.info("WeChat refused album caption quote (%s); sending without it", e.code)
-            if result is not None and result.get("state") == "failed":
-                log.info("Album caption quote send failed (%s); sending without it", result.get("errorCode"))
-                result = None
-            if result is None:
-                result = await self.wx.send_text(thread_id, wx_text, cap_key + "-plain", mentions=mentions)
-        else:
-            result = await self.wx.send_text(thread_id, wx_text, cap_key, mentions=mentions)
+        result = await self._send_wx_text_with_optional_quote(
+            thread_id, wx_text, cap_key, quote_ref, mentions,
+        )
         self._record_send(chat_id, caption_msg.id, thread_id, result, tg_msg_obj=caption_msg)
         if result.get("state") not in SEND_OK:
             raw_reason = str(result.get("errorCode") or result.get("reason") or result.get("state"))
@@ -382,17 +355,33 @@ class MediaGroupsMixin:
         chat_id: int,
         thread_id: str,
         downloaded: list[tuple[dict, str, Media]],
-    ) -> bool:
-        """Fallback: send pre-downloaded Telegram album items one by one via `send_media`/`send_sticker`."""
+        *,
+        quote_ref: dict | None = None,
+    ) -> tuple[bool, bool]:
+        """Send non-batchable Telegram album items (e.g. files or single surviving item) one by one.
+
+        Only the first quotable item carries `quote_ref` (matching `media_batch` semantics).
+        Returns `(any_ok, quote_handled)`.
+        """
         any_ok = False
+        quote_handled = False
+        quote_attempted = False
         for entry, kind, media in downloaded:
             m = entry["msg"]
             key = f"tg-{chat_id}-{m.id}"
+            item_quote = (
+                quote_ref
+                if (quote_ref and not quote_attempted and kind in QUOTED_MEDIA_SEND_KINDS)
+                else None
+            )
+            if item_quote is not None:
+                quote_attempted = True
             try:
-                if kind == "sticker":
-                    res = await self.wx.send_sticker(thread_id, media, key)
-                else:
-                    res = await self.wx.send_media(thread_id, kind, media, key)
+                res, handled = await self._send_wx_media_with_optional_quote(
+                    thread_id, kind, media, key, item_quote,
+                )
+                if handled:
+                    quote_handled = True
                 self._record_send(chat_id, m.id, thread_id, res, media=True, tg_msg_obj=m)
                 if res.get("state") in SEND_OK:
                     any_ok = True
@@ -409,7 +398,7 @@ class MediaGroupsMixin:
                     await self._bot_reply_id(chat_id, m.id),
                     f"发送媒体到微信失败：{_format_reason_zh(e.code)}",
                 )
-        return any_ok
+        return any_ok, quote_handled
 
     def _register_media_batch_retry(
         self,
@@ -433,6 +422,8 @@ class MediaGroupsMixin:
         return token
 
     async def _flush_tg_album_batch(self, chat_id: int, thread_id: str, batch: dict) -> None:
+        from .core import _is_quote_fallback_error, _result_error_code
+
         items: list[dict] = sorted(batch.get("items") or [], key=lambda it: int(it["msg"].id))
         if not items:
             return
@@ -443,6 +434,7 @@ class MediaGroupsMixin:
 
         first_msg = items[0]["msg"]
         key = f"tg-batch-{chat_id}-{first_msg.id}-{len(items)}"
+        quote_ref = await self._resolve_album_quote_ref(chat_id, thread_id, items)
         self._clear_wx_typing_on_send(thread_id, is_text=False)
         self.pending_sends[thread_id] += 1
         downloaded: list[tuple[dict, str, Media]] = []
@@ -466,36 +458,77 @@ class MediaGroupsMixin:
                 return
 
             all_batchable = all(k in ("image", "video") for _, k, _ in downloaded)
-            use_batch = (
-                self._wx_media_batch_supported is not False
-                and len(downloaded) >= MEDIA_BATCH_MIN_ITEMS
-                and all_batchable
-            )
+            use_batch = len(downloaded) >= MEDIA_BATCH_MIN_ITEMS and all_batchable
             any_ok = False
+            quote_handled = False
             if use_batch:
                 batch_entries = [entry for entry, _, _ in downloaded]
                 batch_payload = [(k, med) for _, k, med in downloaded]
                 as_set = len(batch_payload) >= MEDIA_BATCH_SET_MIN_ITEMS
-                try:
-                    res = await self.wx.send_media_batch(thread_id, batch_payload, key, as_set=as_set)
-                    self._wx_media_batch_supported = True
-                except WeChatError as e:
-                    if _is_media_batch_unsupported_error(e):
-                        log.info(
-                            "agent-wechat rejected media_batch (%s %s); falling back to sequential send_media",
-                            e.status, e.code,
-                        )
-                        self._wx_media_batch_supported = False
-                        any_ok = await self._send_downloaded_items_individually(chat_id, thread_id, downloaded)
-                    else:
+                res: dict | None = None
+                if quote_ref:
+                    source_ids: list[str] = []
+                    uploads_consumed = False
+                    quote_handled = True
+                    try:
+                        for _, med in batch_payload:
+                            source_ids.append((await self.wx.upload_media(med))["id"])
+                        try:
+                            res = await self.wx.send_media_batch(
+                                thread_id, batch_payload, key, as_set=as_set,
+                                quote_ref=quote_ref, source_ids=source_ids,
+                            )
+                            uploads_consumed = True
+                            if res.get("state") == "failed" and _result_error_code(res) in QUOTE_ERROR_CODES:
+                                log.info(
+                                    "Quoted media_batch send failed (%s); retrying without quote",
+                                    _result_error_code(res),
+                                )
+                                res = await self.wx.send_media_batch(
+                                    thread_id, batch_payload, key + "-plain", as_set=as_set,
+                                )
+                        except WeChatError as e:
+                            if _is_quote_fallback_error(e):
+                                log.info(
+                                    "WeChat refused media_batch quote (%s); retrying media_batch without quote",
+                                    e.code,
+                                )
+                                try:
+                                    res = await self.wx.send_media_batch(
+                                        thread_id, batch_payload, key + "-plain", as_set=as_set,
+                                        source_ids=source_ids,
+                                    )
+                                    uploads_consumed = True
+                                except WeChatError as e2:
+                                    log.warning("Telegram -> WeChat media_batch failed (key=%s): %s", key, e2)
+                                    await self._report(
+                                        chat_id,
+                                        await self._bot_reply_id(chat_id, first_msg.id),
+                                        f"发送批量媒体到微信失败：{_format_reason_zh(e2.code)}",
+                                    )
+                            else:
+                                log.warning("Telegram -> WeChat media_batch failed (key=%s): %s", key, e)
+                                await self._report(
+                                    chat_id,
+                                    await self._bot_reply_id(chat_id, first_msg.id),
+                                    f"发送批量媒体到微信失败：{_format_reason_zh(e.code)}",
+                                )
+                    finally:
+                        if not uploads_consumed:
+                            for sid in source_ids:
+                                await self.wx.release_upload(sid)
+                else:
+                    try:
+                        res = await self.wx.send_media_batch(thread_id, batch_payload, key, as_set=as_set)
+                    except WeChatError as e:
                         log.warning("Telegram -> WeChat media_batch failed (key=%s): %s", key, e)
                         await self._report(
                             chat_id,
                             await self._bot_reply_id(chat_id, first_msg.id),
                             f"发送批量媒体到微信失败：{_format_reason_zh(e.code)}",
                         )
-                        res = None
-                else:
+
+                if res is not None:
                     res_body = res.get("result") if isinstance(res.get("result"), dict) else {}
                     outcomes = list(res_body.get("items") or [])
                     accepted = self._record_batch_item_outcomes(chat_id, thread_id, batch_entries, outcomes)
@@ -528,9 +561,15 @@ class MediaGroupsMixin:
                                 link_preview=False,
                             )
             else:
-                any_ok = await self._send_downloaded_items_individually(chat_id, thread_id, downloaded)
+                any_ok, quote_handled = await self._send_downloaded_items_individually(
+                    chat_id, thread_id, downloaded, quote_ref=quote_ref,
+                )
 
-            cap_ok = await self._send_caption_after_album(chat_id, thread_id, items, key) if any_ok else False
+            cap_quote = None if quote_handled else quote_ref
+            cap_ok = (
+                await self._send_caption_after_album(chat_id, thread_id, items, key, quote_ref=cap_quote)
+                if any_ok else False
+            )
             if (any_ok or cap_ok) and self.cfg.bridge.mark_read_on_reply:
                 try:
                     await self.wx.mark_read(thread_id)
@@ -878,7 +917,8 @@ class MediaGroupsMixin:
             outgoing = self._is_user_outgoing(first_msg)
             silent = outgoing and self.cfg.bridge.outgoing_silent
             header = await self._msg_header(thread, first_msg)
-            reply_to, prefix = await self._resolve_quote(chat, first_msg)
+            quote_msg = next((m for m in ordered_msgs if isinstance(m.get("quote"), dict)), first_msg)
+            reply_to, prefix = await self._resolve_quote(chat, quote_msg)
             dl_cap = self._wx_to_tg_max_media
             has_ffmpeg = stickers.find_ffmpeg() is not None
 

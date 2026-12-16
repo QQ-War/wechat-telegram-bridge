@@ -12,7 +12,6 @@ from tests.fakes import ACC, FakeDaemon, _png
 class WeChatMediaBatchClientTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.daemon = FakeDaemon()
-        self.daemon.daemon_version = "4.8.0"
         self.http = httpx.AsyncClient(
             base_url="http://daemon/v1/",
             transport=httpx.MockTransport(self.daemon.handler),
@@ -182,7 +181,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         self.tmp = tempfile.TemporaryDirectory()
         self.daemon = FakeDaemon()
-        self.daemon.daemon_version = "4.8.0"
         self.daemon.add_thread("wxid_alice", "Alice", kind="direct")
         self.daemon.add_thread("12345@chatroom", "周末群", kind="group")
         self.daemon.add_contact("wxid_bob", "Bob")
@@ -243,9 +241,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
     # ------------------------------------------------------------------
     # Direction A: Telegram -> WeChat (media_batch)
     # ------------------------------------------------------------------
-    async def test_tg_3_item_mixed_album_sends_media_batch_as_set_then_caption_with_quote(self):
-        import asyncio
-
+    async def test_tg_3_item_mixed_album_sends_media_batch_as_set_with_quote_then_unquoted_caption(self):
         # Existing bridged message to quote
         self.b.store.map_message(-1001, "user", 50, "wxid_alice", "wx-orig-50", "5001")
         ev1 = _tg_media_event(-1001, 101, kind="photo", caption="三张合集", grouped_id=9001, reply_to=50)
@@ -257,17 +253,18 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_tg_message(ev3)
         await self._drain_bg()
 
-        # Should send ONE media_batch (asSet=True) followed by ONE text caption with quoteRef
+        # On agent-wechat >= 4.9.0: media_batch carries the quote on the first item, caption stays unquoted
         self.assertEqual(len(self.daemon.sends), 2)
         batch_body, _ = self.daemon.sends[0]
         self.assertEqual(batch_body["kind"], "media_batch")
         self.assertEqual(batch_body["threadId"], "wxid_alice")
         self.assertTrue(batch_body["asSet"])
         self.assertEqual([it["kind"] for it in batch_body["items"]], ["image", "video", "image"])
+        self.assertEqual(batch_body["quote"], {"messageId": "wx-orig-50", "serverId": "5001"})
 
         cap_body, _ = self.daemon.sends[1]
         self.assertEqual(cap_body["text"], "三张合集")
-        self.assertEqual(cap_body["quote"], {"messageId": "wx-orig-50", "serverId": "5001"})
+        self.assertNotIn("quote", cap_body)
 
         # Every TG message in the album is mapped individually to its own WeChat message & echo-tracked
         self.assertEqual(self.b.store.wx_for_tg(-1001, 101, side="user"), ("local-batch-1-0", "88100"))
@@ -308,25 +305,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(self.daemon.sends), 2)
         self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["file", "file"])
-
-    async def test_tg_album_old_daemon_fallback_and_caches_unsupported(self):
-        import asyncio
-
-        self.daemon.media_batch_error = (400, "invalid_request")
-        await self.b.on_tg_message(_tg_media_event(-1001, 141, kind="photo", grouped_id=9005))
-        await self.b.on_tg_message(_tg_media_event(-1001, 142, kind="photo", grouped_id=9005))
-        await self._drain_bg()
-
-        # Fallback sent 2 individual image sends and cached unsupported=False
-        self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["image", "image"])
-        self.assertFalse(self.b._wx_media_batch_supported)
-
-        # Second album goes straight to individual sends without hitting media_batch again
-        self.daemon.media_batch_error = (500, "should_not_be_called")
-        await self.b.on_tg_message(_tg_media_event(-1001, 143, kind="photo", grouped_id=9006))
-        await self.b.on_tg_message(_tg_media_event(-1001, 144, kind="photo", grouped_id=9006))
-        await self._drain_bg()
-        self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["image", "image", "image", "image"])
 
     async def test_tg_album_partial_failure_shows_retry_button_and_retries_in_place(self):
         import asyncio

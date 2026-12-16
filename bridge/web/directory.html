@@ -1187,10 +1187,7 @@
         groups: data.groups || [],
         summaryGroups: !!data.summaryGroups,
         labels: data.labels || [],
-        labelsSupported: !!data.labelsSupported,
         labelsRefreshPending: !!data.labelsRefreshPending,
-        marksSupported: !!data.marksSupported,
-        foldSupported: !!data.foldSupported,
         officialAccounts: data.officialAccounts || [],
         wecom: data.wecom || [],
         blocked: data.blocked || [],
@@ -1434,10 +1431,7 @@
     friends: [],
     groups: [],
     labels: [],
-    labelsSupported: true,
     labelsRefreshPending: false,
-    marksSupported: false,
-    foldSupported: false,
     officialAccounts: [],
     wecom: [],
     blocked: [],
@@ -1679,10 +1673,7 @@
       h2 = Math.imul(h2 ^ h1, 2246822519) >>> 0;
     }
     mix(state.summaryGroups ? 1 : 0);
-    mix(state.labelsSupported ? 1 : 0);
     mix(state.labelsRefreshPending ? 1 : 0);
-    mix(state.marksSupported ? 1 : 0);
-    mix(state.foldSupported ? 1 : 0);
     var c = state.counts || {};
     mix(c.friends || 0); mix(c.starred || 0); mix(c.blocked || 0);
     mix(c.pendingRequests || 0); mix(c.chatsOnly || 0); mix(c.groups || 0);
@@ -1744,10 +1735,7 @@
     if (Array.isArray(data.groups)) state.groups = data.groups;
     if (typeof data.summaryGroups === 'boolean') state.summaryGroups = data.summaryGroups;
     if (Array.isArray(data.labels)) state.labels = data.labels;
-    if (typeof data.labelsSupported === 'boolean') state.labelsSupported = data.labelsSupported;
     if (typeof data.labelsRefreshPending === 'boolean') state.labelsRefreshPending = data.labelsRefreshPending;
-    if (typeof data.marksSupported === 'boolean') state.marksSupported = data.marksSupported;
-    if (typeof data.foldSupported === 'boolean') state.foldSupported = data.foldSupported;
     if (Array.isArray(data.officialAccounts)) state.officialAccounts = data.officialAccounts;
     if (Array.isArray(data.wecom)) state.wecom = data.wecom;
     if (Array.isArray(data.blocked)) state.blocked = data.blocked;
@@ -2912,10 +2900,10 @@
         state.groupTab = (!state.summaryGroups && (state.counts.savedGroups || 0) > 0) ? 'saved' : 'all';
         navigateTo('groups');
       }},
-      {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, show: state.labelsSupported, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }},
+      {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }},
       {kind: 'oa', title: '公众号', badge: 0, count: state.counts.oa || 0, onClick: function () { state.oaQuery = ''; navigateTo('oa'); }},
       {kind: 'wecom', title: '企业微信联系人', badge: 0, count: state.counts.wecom || 0, onClick: function () { state.wecomQuery = ''; navigateTo('wecom'); }},
-      {kind: 'blocked', title: '黑名单', badge: 0, count: state.counts.blocked || 0, show: state.marksSupported, onClick: function () { state.blockedQuery = ''; navigateTo('blocked'); }}
+      {kind: 'blocked', title: '黑名单', badge: 0, count: state.counts.blocked || 0, onClick: function () { state.blockedQuery = ''; navigateTo('blocked'); }}
     ];
 
     entries.forEach(function (ent) {

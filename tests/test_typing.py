@@ -54,7 +54,6 @@ class TypingFilterAndClientTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_wechat_client_set_thread_typing_sends_put_and_validates_mode(self):
         daemon = FakeDaemon()
-        daemon.daemon_version = "4.8.0"
         wx = WeChatClient("http://daemon", "secret-token", account=ACC, poll_initial_delay=0.0)
         await wx.http.aclose()
         wx.http = httpx.AsyncClient(
@@ -88,7 +87,6 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.daemon = FakeDaemon()
-        self.daemon.daemon_version = "4.8.0"
         self.daemon.add_thread("wxid_alice", "Alice", kind="direct")
         self.daemon.add_thread("wxid_bob", "Bob", kind="direct")
         self.daemon.add_thread("12345@chatroom", "周末群", kind="group")
@@ -227,7 +225,7 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         ))
         self.assertEqual(self.daemon.typing_calls, [])
 
-    async def test_text_send_cancels_idle_clear_and_old_daemon_caches_unsupported(self):
+    async def test_text_send_cancels_idle_clear_and_errors_are_best_effort(self):
         await self.b.on_tg_typing(types.UpdateChatUserTyping(
             chat_id=501, from_id=types.PeerUser(OWNER), action=types.SendMessageTypingAction(),
         ))
@@ -236,17 +234,18 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self._drain_bg()
         self.assertEqual(self.daemon.typing_calls, [("wxid_alice", {"active": True, "mode": "typing"})])
 
-        # Old daemon 404 caches _wx_typing_supported = False and stops further requests
+        # Transient daemon errors do not raise or break future typing updates
         self.daemon.typing_calls.clear()
-        self.daemon.typing_error = (404, "not_found")
+        self.daemon.typing_error = (503, "transport_unavailable")
         await self.b.on_tg_typing(types.UpdateChatUserTyping(
             chat_id=501, from_id=types.PeerUser(OWNER), action=types.SendMessageTypingAction(),
         ))
-        self.assertFalse(self.b._wx_typing_supported)
+        self.assertEqual(len(self.daemon.typing_calls), 1)
+        self.daemon.typing_error = None
         await self.b.on_tg_typing(types.UpdateChatUserTyping(
             chat_id=501, from_id=types.PeerUser(OWNER), action=types.SendMessageRecordAudioAction(),
         ))
-        self.assertEqual(len(self.daemon.typing_calls), 1)
+        self.assertEqual(len(self.daemon.typing_calls), 2)
 
 
 if __name__ == "__main__":

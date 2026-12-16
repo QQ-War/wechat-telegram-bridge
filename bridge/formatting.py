@@ -30,8 +30,11 @@ from .wechat import (
     APP_PAT,
     APP_QUOTE,
     APP_SHARED_STICKER,
+    CALL_RECORD,
+    CONTACT_CARD_TYPES,
     IMAGE,
     LOCATION,
+    SHORT_VIDEO,
     STICKER,
     SYSTEM,
     TEXT,
@@ -40,7 +43,6 @@ from .wechat import (
     Media,
     is_pat_message,
     is_sticker_message,
-    is_wecom_group_id,
 )
 
 log = logging.getLogger("bridge")
@@ -1428,6 +1430,16 @@ MEDIA_REASONS = {
     "media_not_available": "该媒体暂不可用或尚未缓存",
     "unsupported_image_size": "图片尺寸超出支持范围",
     "unsupported_image_variant": "暂不支持该图片格式或规格",
+    # agent-wechat v4.9.0: quoted media/voice/sticker/batch sends & single-ID quote refs (#1293, #1302)
+    "invalid_quote_reference": "引用消息参数无效",
+    "invalid_quote_request": "引用消息请求无效",
+    "unsupported_quote_send_kind": "当前消息类型不支持引用回复",
+    "unsupported_quote_type": "暂不支持引用该类型的消息",
+    "quote_content_unavailable": "被引用消息内容不可用",
+    "quote_sender_unavailable": "被引用消息发送者信息不可用",
+    "quote_target_ambiguous": "匹配到多条相同的被引用消息",
+    "quote_target_mismatch": "被引用消息标识不匹配",
+    "quote_target_unavailable": "找不到被引用消息或该消息不可引用",
 }
 
 WX_TYPE_NAMES = {
@@ -1470,12 +1482,6 @@ APP_TYPE_NAMES = {
 }
 
 
-# agent-wechat < 3.0 only knows ordinary WeChat CDN fields; images and files from WeCom (`@openim` / `@im.chatroom`)
-# use encrypted HTTP (`tp*`) downloads added in agent-wechat 3.0.0 (thisnick/agent-wechat#660).
-UNSUPPORTED_TRANSPORT_CODES = {"unsupported_media", "unsupported_media_transport", "unsupported_attachment_transport"}
-OPENIM_MEDIA_NOTE = "企业微信发来的图片/文件需 agent-wechat 3.0 及以上版本才能下载，请升级或先在手机微信查看"
-
-
 def _is_openim(wx_id: str | None) -> bool:
     """True for WeCom contacts (`…@openim`) and WeCom customer service (`…@kefu.openim`)."""
     return bool(wx_id) and wx_id.rsplit("@", 1)[-1].endswith("openim")
@@ -1489,12 +1495,7 @@ def _media_failure_text(msg: dict, reason: str) -> str:
         name = ((msg.get("link") or {}).get("title") or msg.get("body") or "").strip()
         if name:
             label += f"「{name}」"
-    if reason in UNSUPPORTED_TRANSPORT_CODES and (
-        _is_openim(msg.get("senderId")) or _is_openim(msg.get("threadId")) or is_wecom_group_id(msg.get("threadId"))
-    ):
-        why = OPENIM_MEDIA_NOTE
-    else:
-        why = MEDIA_REASONS.get(reason, reason)
+    why = MEDIA_REASONS.get(reason, reason)
     return f"[{_esc(label)}，无法获取：{_esc(why)}]"
 
 
@@ -2912,7 +2913,42 @@ def format_wx_body(msg: dict, *, resolve_name=None, has_video: bool = False) -> 
     return _unsupported_label(t, sub)
 
 
+def quote_has_embedded_content(q: dict) -> bool:
+    """True when `q` carries actual quoted content (not just bare type/sender attribution from #1286)."""
+    if not isinstance(q, dict) or q.get("state") == "recalled":
+        return False
+    emb_summary = q.get("embeddedSummary")
+    if isinstance(emb_summary, dict):
+        if emb_summary.get("kind") == "pat" and (q.get("embeddedText") or "").strip():
+            return True
+        if format_summary_quote(emb_summary, direction=q.get("direction")):
+            return True
+    if q.get("embeddedText"):
+        return True
+    if any(
+        q.get(k)
+        for k in ("embeddedImage", "embeddedSticker", "embeddedVideo", "embeddedVoice", "embeddedFile", "embeddedLocation")
+    ):
+        return True
+    el = q.get("embeddedLink")
+    if isinstance(el, dict) and any(
+        el.get(k) for k in ("title", "description", "sourceName")
+    ):
+        return True
+    if isinstance(el, dict) and el.get("durationSeconds") is not None:
+        return True
+    for key in ("text", "body", "content", "title"):
+        val = q.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
 def quote_inline_text(q: dict) -> str:
+    if not isinstance(q, dict):
+        return ""
+    if q.get("state") == "recalled":
+        return "引用内容已撤回"
     emb_summary = q.get("embeddedSummary")
     if isinstance(emb_summary, dict) and emb_summary.get("kind") == "pat":
         if emb_pat := (q.get("embeddedText") or "").strip():
@@ -2958,7 +2994,7 @@ def quote_inline_text(q: dict) -> str:
             return val.strip()
     qt, qsub = q.get("type"), q.get("appMessageType")
     if qt == APP:
-        return {
+        mapped = {
             APP_FILE: "[文件]",
             APP_FILE_VARIANT: "[文件]",
             APP_SHARED_STICKER: "[表情]",
@@ -2969,11 +3005,33 @@ def quote_inline_text(q: dict) -> str:
             APP_GROUP_NOTE: "[群接龙]",
             APP_QUOTE: "[引用消息]",
             APP_PAT: "[拍一拍]",
-        }.get(qsub, "")
-    return {IMAGE: "[图片]", VOICE: "[语音]", VIDEO: "[视频]", STICKER: "[表情]", LOCATION: "[位置]"}.get(qt, "")
+        }.get(qsub)
+        if mapped:
+            return mapped
+        if qsub in APP_TYPE_NAMES:
+            return f"[{APP_TYPE_NAMES[qsub]}]"
+        return "[应用消息]" if q.get("state") == "missing" else ""
+    if qt in (IMAGE, VOICE, VIDEO, SHORT_VIDEO, STICKER, LOCATION):
+        return {
+            IMAGE: "[图片]",
+            VOICE: "[语音]",
+            VIDEO: "[视频]",
+            SHORT_VIDEO: "[视频]",
+            STICKER: "[表情]",
+            LOCATION: "[位置]",
+        }[qt]
+    if qt == TEXT:
+        return "[文字]"
+    if qt in WX_TYPE_NAMES:
+        return f"[{WX_TYPE_NAMES[qt]}]"
+    return ""
 
 
 def quote_msg_summary(orig: dict) -> str:
+    if not isinstance(orig, dict):
+        return ""
+    if orig.get("recall"):
+        return "引用内容已撤回"
     t, sub, body = orig.get("type"), orig.get("appMessageType"), (orig.get("body") or "").strip()
     if is_pat_message(orig) and body:
         return f"[拍一拍] {' '.join(body.split())}"
@@ -2985,8 +3043,10 @@ def quote_msg_summary(orig: dict) -> str:
         return body
     if is_sticker_message(orig):
         return "[表情]"
-    if t in (IMAGE, VOICE, VIDEO):
-        return {IMAGE: "[图片]", VOICE: "[语音]", VIDEO: "[视频]"}[t]
+    if t in (IMAGE, VOICE, VIDEO, SHORT_VIDEO):
+        return {IMAGE: "[图片]", VOICE: "[语音]", VIDEO: "[视频]", SHORT_VIDEO: "[视频]"}[t]
+    if t in CONTACT_CARD_TYPES or t == CALL_RECORD:
+        return f"[{WX_TYPE_NAMES[t]}]" if t in WX_TYPE_NAMES else "[消息]"
     if t == LOCATION:
         loc = orig.get("location") or {}
         label = " ".join(x for x in (loc.get("name"), loc.get("address")) if x) or body
@@ -3014,4 +3074,6 @@ def quote_msg_summary(orig: dict) -> str:
             return f"📜 聊天记录 · {previews[0]}" if previews else "[聊天记录]"
         if link:
             return (link.get("title") or link.get("description") or link.get("url") or "").strip()
+        if sub in APP_TYPE_NAMES:
+            return f"[{APP_TYPE_NAMES[sub]}]"
     return body

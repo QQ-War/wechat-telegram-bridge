@@ -341,11 +341,9 @@ def _build_directory_snapshot_sync(
     enriched_groups: list[tuple[str, dict] | None],
     all_labels: list[dict],
     labels_refresh_pending: bool,
-    labels_supported: bool,
     pending_reqs: int,
-    thread_prefs: dict[str, tuple[bool | None, bool | None, bool | None, bool]],
+    thread_prefs: dict[str, tuple[bool | None, bool | None, bool | None]],
     group_folded: dict[str, bool],
-    fold_supported: bool,
 ) -> tuple[dict, list[tuple[str, dict]]]:
     """Build sorted directory buckets & contact seed candidates (safe to run off the event loop)."""
 
@@ -358,9 +356,8 @@ def _build_directory_snapshot_sync(
             enriched["_threadMuted"] = prefs[0]
         if prefs[1] is not None:
             enriched["_threadPinned"] = prefs[1]
-        if prefs[3]:
-            enriched["_threadFolded"] = bool(prefs[2])
-            enriched["_threadFoldSupported"] = True
+        if prefs[2] is not None:
+            enriched["_threadFolded"] = prefs[2]
         return enriched
 
     allowed_uids: set[str] = set()
@@ -371,7 +368,6 @@ def _build_directory_snapshot_sync(
     seen_friends: set[str] = set()
     label_counts: dict[int, int] = {}
     seed_candidates: list[tuple[str, dict]] = []
-    marks_supported = False
 
     def _maybe_collect_seed(cid: str, raw: dict) -> None:
         if (
@@ -382,12 +378,7 @@ def _build_directory_snapshot_sync(
             seed_candidates.append((cid, _with_thread_prefs(cid, raw)))
 
     def _note_marks(raw: dict) -> tuple[bool, bool]:
-        nonlocal marks_supported
-        st = raw.get("starred")
-        bl = raw.get("blocked")
-        if isinstance(st, bool) or isinstance(bl, bool):
-            marks_supported = True
-        return st is True, bl is True
+        return raw.get("starred") is True, raw.get("blocked") is True
 
     def _record_blocked(raw: dict, cid: str, *, is_wecom: bool, is_starred: bool) -> None:
         if cid in blocked_map:
@@ -597,10 +588,7 @@ def _build_directory_snapshot_sync(
         "friends": friends_out,
         "groups": groups_out,
         "labels": labels_out,
-        "labelsSupported": labels_supported,
         "labelsRefreshPending": labels_refresh_pending,
-        "marksSupported": marks_supported,
-        "foldSupported": fold_supported,
         "officialAccounts": oa_out,
         "wecom": wecom_out,
         "blocked": blocked_out,
@@ -1057,7 +1045,7 @@ class DirectoryWebMixin:
                         except WeChatError:
                             return 0
 
-                async def _safe_labels() -> tuple[list[dict], bool, bool, str]:
+                async def _safe_labels() -> tuple[list[dict], bool, str]:
                     async with catalog_sem:
                         return await self._fetch_all_contact_labels(force=force)
 
@@ -1078,7 +1066,7 @@ class DirectoryWebMixin:
                 if preview:
                     raw_friends, raw_groups = await asyncio.gather(_safe_friends(), _safe_groups())
                     pending_reqs = 0
-                    labels_tuple: tuple[list[dict], bool, bool, str] = ([], False, False, "")
+                    labels_tuple: tuple[list[dict], bool, str] = ([], False, "")
                     raw_oa: list[dict] = []
                     raw_threads: list[dict] = []
                 else:
@@ -1105,14 +1093,12 @@ class DirectoryWebMixin:
                         )
                     except WeChatError:
                         extra_wecom = []
-                all_labels, labels_refresh_pending, labels_supported, _ = labels_tuple
+                all_labels, labels_refresh_pending, _ = labels_tuple
 
-                thread_prefs: dict[str, tuple[bool | None, bool | None, bool | None, bool]] = {}
+                thread_prefs: dict[str, tuple[bool | None, bool | None, bool | None]] = {}
                 group_folded: dict[str, bool] = {}
-                fold_supported = False
 
                 def _ingest_threads(rows: list[dict]) -> None:
-                    nonlocal fold_supported
                     for t in rows:
                         if not isinstance(t, dict):
                             continue
@@ -1120,8 +1106,6 @@ class DirectoryWebMixin:
                         if not tid or tid in _DIR_SYSTEM_IDS:
                             continue
                         has_fold = "folded" in t
-                        if has_fold:
-                            fold_supported = True
                         if t.get("kind") == "group" or is_group_id(tid):
                             if has_fold:
                                 group_folded[tid] = bool(t.get("folded"))
@@ -1135,11 +1119,10 @@ class DirectoryWebMixin:
                                 t_muted if t_muted is not None else (prev[0] if prev else None),
                                 t_pinned if t_pinned is not None else (prev[1] if prev else None),
                                 t_folded if has_fold else (prev[2] if prev else None),
-                                has_fold or (prev[3] if prev else False),
                             )
 
                 _ingest_threads(raw_threads)
-                if not preview and fold_supported and len(raw_threads) >= 200:
+                if not preview and len(raw_threads) >= 200:
                     try:
                         _ingest_threads(await wx.list_threads(limit=200, folded=True))
                     except WeChatError:
@@ -1254,11 +1237,9 @@ class DirectoryWebMixin:
                     enriched_groups,
                     all_labels,
                     labels_refresh_pending,
-                    labels_supported,
                     pending_reqs,
                     thread_prefs,
                     group_folded,
-                    fold_supported,
                 )
                 raw_total = len(raw_friends) + len(raw_oa) + len(extra_wecom) + len(enriched_groups)
                 if raw_total >= _DIRECTORY_OFFLOAD_THRESHOLD:
@@ -1427,10 +1408,7 @@ class DirectoryWebMixin:
             "groups": _stamp(snap["groups"]),
             "summaryGroups": bool(snap.get("summaryGroups")),
             "labels": [dict(lb) for lb in snap["labels"]],
-            "labelsSupported": snap["labelsSupported"],
             "labelsRefreshPending": snap["labelsRefreshPending"],
-            "marksSupported": bool(snap.get("marksSupported")),
-            "foldSupported": bool(snap.get("foldSupported")),
             "officialAccounts": _stamp(snap["officialAccounts"]),
             "wecom": _stamp(snap["wecom"]),
             "blocked": _stamp(snap.get("blocked") or []),

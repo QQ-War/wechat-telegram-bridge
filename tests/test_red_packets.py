@@ -656,7 +656,7 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.b._red_packet_busy.discard(mid)
 
-        # 403 insufficient_scope & 404 old daemon
+        # 403 insufficient_scope & 404 not_found
         self.daemon.red_packet_open_errors[mid] = (403, "insufficient_scope")
         ev_403 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
         await self.b.on_bot_callback(ev_403)
@@ -665,7 +665,7 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.red_packet_open_errors[mid] = (404, "not_found")
         ev_404 = _CallbackEvent(999, open_cb, chat_id=self.bob_chat, msg_id=bridged.id)
         await self.b.on_bot_callback(ev_404)
-        self.assertIn("4.7.0", self.b.bot.sent[-1].text)
+        self.assertIn("找不到该红包记录", self.b.bot.sent[-1].text)
 
         # Pruned red_packets table row still resolves via msgmap fallback and handles settled outcome
         self.daemon.red_packet_open_errors.pop(mid)

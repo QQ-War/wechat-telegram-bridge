@@ -1,10 +1,10 @@
-"""Outbound WeChat typing & voice-recording indicators mirrored from Telegram MTProto (agent-wechat >= 4.8.0).
+"""Outbound WeChat typing & voice-recording indicators mirrored from Telegram MTProto.
 
 In MTProto mode (both `groups` and `topics` when `TG_API_ID` + `TG_API_HASH` are configured), the bot
 client receives `UpdateChatUserTyping` / `UpdateChannelUserTyping` whenever the bridge owner types or
 records voice in a bridged group/topic. We mirror those actions best-effort to 1:1 personal WeChat
 chats via `PUT /v1/accounts/{a}/threads/{id}/typing`, with refresh throttling, 6s idle auto-clear,
-clear-on-send, and silent downgrade on `agent-wechat < 4.8.0`.
+and clear-on-send.
 """
 from __future__ import annotations
 
@@ -60,7 +60,6 @@ class TypingMixin:
     """Mixin on `Bridge` mirroring Telegram MTProto typing/recording state to WeChat 1:1 chats."""
 
     def _init_typing(self) -> None:
-        self._wx_typing_supported: bool | None = None
         self._typing_refresh_seconds: float = TYPING_REFRESH_MIN_SECONDS
         self._typing_idle_seconds: float = TYPING_IDLE_CLEAR_SECONDS
         # thread_id -> {"active": bool, "mode": str, "last_sent": float, "timer": Task | None}
@@ -83,8 +82,6 @@ class TypingMixin:
     async def on_tg_typing(self, update: Any) -> None:
         """Handle Telegram MTProto typing/recording updates from the bridge owner."""
         if not self.cfg.bridge.typing_indicator or not self.wx_ready or not self.owner_id:
-            return
-        if self._wx_typing_supported is False:
             return
         from_id = getattr(update, "from_id", None)
         if not (isinstance(from_id, types.PeerUser) and from_id.user_id == self.owner_id):
@@ -161,26 +158,19 @@ class TypingMixin:
         old = st.get("timer")
         if old is not None and not old.done():
             old.cancel()
-        if not st.get("active") or self._wx_typing_supported is False:
+        if not st.get("active"):
             return
         last_mode = st.get("mode") if st.get("mode") in ("typing", "recording") else "typing"
         if not is_text or last_mode == "recording":
             self._spawn_bg(self._send_wx_typing_best_effort(thread_id, active=False, mode=last_mode))
 
     async def _send_wx_typing_best_effort(self, thread_id: str, *, active: bool, mode: str) -> None:
-        if self._wx_typing_supported is False or not self.wx_ready:
+        if not self.wx_ready:
             return
         try:
             await self.wx.set_thread_typing(thread_id, active=active, mode=mode)
-            self._wx_typing_supported = True
         except WeChatError as e:
-            if e.status in (404, 405, 501):
-                self._wx_typing_supported = False
-                log.info("agent-wechat does not support PUT /threads/{id}/typing (%s %s); disabling typing indicator",
-                         e.status, e.code)
-                self._cancel_all_typing_timers()
-            else:
-                log.debug("WeChat typing update failed for %s: %s", thread_id, e)
+            log.debug("WeChat typing update failed for %s: %s", thread_id, e)
         except Exception as e:
             log.debug("WeChat typing update error for %s: %s", thread_id, e)
 

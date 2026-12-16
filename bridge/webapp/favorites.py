@@ -71,7 +71,6 @@ _FAV_CAT_ORDER = (
     "channels",
 )
 _FAV_CAT_SET = frozenset(_FAV_CAT_ORDER)
-_FAV_NOTE_CAP_TTL = 60.0
 _FAV_JSON_MAX_BYTES = 768 * 1024
 _FAV_NOTE_SUMMARY_CACHE_MAX = 256
 _FAV_NOTE_FULL_TEXT_CACHE_MAX = 64
@@ -241,28 +240,6 @@ class FavoritesWebMixin:
             return existing
         bucket = int(time.time() // _FAV_TICKET_BUCKET_SEC) * _FAV_TICKET_BUCKET_SEC
         return make_handoff_ticket(f"f:{eid}", bot_token, ttl=1800.0, now=bucket)
-
-    async def _favorites_note_supported(self) -> bool:
-        """Detect whether the daemon supports v4.4.0 native Favorites note creation & editing."""
-        now = time.monotonic()
-        cached = self._favorites_note_supported_cache
-        if cached is not None and now - cached[1] < _FAV_NOTE_CAP_TTL:
-            return cached[0]
-        ver = await self.bridge.wx.daemon_version()
-        supported = bool(ver is not None and ver >= (4, 4, 0))
-        self._favorites_note_supported_cache = (supported, now)
-        return supported
-
-    async def _favorites_v45_supported(self) -> bool:
-        """Detect whether the daemon supports v4.5.0 Favorites media, Channels playback, and rich notes."""
-        now = time.monotonic()
-        cached = self._favorites_v45_supported_cache
-        if cached is not None and now - cached[1] < _FAV_NOTE_CAP_TTL:
-            return cached[0]
-        ver = await self.bridge.wx.daemon_version()
-        supported = bool(ver is not None and ver >= (4, 5, 0))
-        self._favorites_v45_supported_cache = (supported, now)
-        return supported
 
     def _note_fav_allowed_item(self, eid: str, fid: int, data_id: str, meta: dict[str, Any]) -> None:
         if not eid or fid <= 0 or not data_id:
@@ -544,8 +521,6 @@ class FavoritesWebMixin:
         *,
         detail: bool = False,
         note_summary: str = "",
-        note_supported: bool = False,
-        v45_supported: bool = False,
         eid: str = "",
         ticket: str = "",
         preview_meta: dict[str, Any] | None = None,
@@ -602,7 +577,7 @@ class FavoritesWebMixin:
             raw_channels = preview_meta["channels"]
 
         thumb_url = ""
-        if v45_supported and eid and ticket and fid > 0:
+        if eid and ticket and fid > 0:
             if ftype == "channels" and raw_channels and raw_channels.get("hasCover"):
                 self._note_fav_allowed_channel(eid, fid)
                 thumb_url = (
@@ -628,9 +603,9 @@ class FavoritesWebMixin:
         if raw_channels is not None:
             has_cover = bool(raw_channels.get("hasCover"))
             playable = bool(raw_channels.get("playable"))
-            if v45_supported and eid and fid > 0 and (has_cover or playable):
+            if eid and fid > 0 and (has_cover or playable):
                 self._note_fav_allowed_channel(eid, fid)
-            ch_base = f"{self.prefix}/favorites/{quote(eid)}/channels/{fid}/content" if (v45_supported and eid and ticket and fid > 0) else ""
+            ch_base = f"{self.prefix}/favorites/{quote(eid)}/channels/{fid}/content" if (eid and ticket and fid > 0) else ""
             t_q = quote(ticket, safe="") if ticket else ""
             channels_out = {
                 "kind": str(raw_channels.get("kind") or "video"),
@@ -709,7 +684,7 @@ class FavoritesWebMixin:
             item_thumb_url = ""
             item_media_url = ""
             item_dl_url = ""
-            if v45_supported and eid and ticket and fid > 0 and did and _FAV_DATA_ID_RE.fullmatch(did) and dt in ("image", "video", "sight", "file"):
+            if eid and ticket and fid > 0 and did and _FAV_DATA_ID_RE.fullmatch(did) and dt in ("image", "video", "sight", "file"):
                 self._note_fav_allowed_item(eid, fid, did, {
                     "type": dt,
                     "title": raw_dtitle,
@@ -740,7 +715,7 @@ class FavoritesWebMixin:
         # v4.5.0: hydrate full WeNoteHtmlFile body for sanitized rich rendering + lossless text recovery
         note_html_tree: dict[str, Any] | None = None
         extra_links: list[str] = []
-        if v45_supported and ftype == "note" and note_info is not None and note_info["body_data_id"]:
+        if ftype == "note" and note_info is not None and note_info["body_data_id"]:
             parsed_html = await self._load_fav_note_html(
                 fid, upd_ts, note_info["body_data_id"], data_items_out,
             )
@@ -778,16 +753,9 @@ class FavoritesWebMixin:
             })
         out["chatHistory"] = ch_out
 
-        if v45_supported:
-            can_edit_note = bool(note_info is not None and note_info["is_rich_editable"])
-            can_edit_rich_note = can_edit_note
-        else:
-            can_edit_note = bool(note_supported and note_info is not None and note_info["is_plain_editable"])
-            can_edit_rich_note = False
+        can_edit_note = bool(note_info is not None and note_info["is_rich_editable"])
         out["canEditNote"] = can_edit_note
-        out["canEditRichNote"] = can_edit_rich_note
-        out["mediaSupported"] = v45_supported
-        out["richNoteSupported"] = v45_supported
+        out["canEditRichNote"] = can_edit_note
         out["noteAbstractTruncated"] = bool(abstract_truncated)
         out["editableNoteText"] = raw_note_text if can_edit_note else ""
         out["editableAttachments"] = [
@@ -803,7 +771,7 @@ class FavoritesWebMixin:
             }
             for d in data_items_out
             if d["type"] in ("image", "video", "file") and d["dataId"]
-        ] if can_edit_rich_note else []
+        ] if can_edit_note else []
         return out
 
     async def _favorites_data(self, request: web.Request) -> web.Response:
@@ -866,28 +834,18 @@ class FavoritesWebMixin:
                     return web.json_response({"error": "收藏 ID 无效"}, status=400, headers={"Cache-Control": "no-store"})
                 fav = await self.bridge.wx.favorite(fid)
                 tags = await _safe_tags()
-                note_supported = await self._favorites_note_supported()
-                v45_supported = await self._favorites_v45_supported()
                 enriched = await self._enrich_fav_item(
                     fav,
                     detail=True,
-                    note_supported=note_supported,
-                    v45_supported=v45_supported,
                     eid=eid,
                     ticket=ticket,
                 )
-                if enriched.get("link") and enriched["link"].get("url"):
-                    enriched["canShareToMoments"] = await self._moments_share_post_supported([])
-                else:
-                    enriched["canShareToMoments"] = False
+                enriched["canShareToMoments"] = bool(enriched.get("link") and enriched["link"].get("url"))
                 return web.json_response(
                     {
                         "ticket": ticket,
                         "item": enriched,
                         "tags": tags,
-                        "noteSupported": note_supported,
-                        "mediaSupported": v45_supported,
-                        "richNoteSupported": v45_supported,
                     },
                     headers={"Cache-Control": "no-store"},
                 )
@@ -930,15 +888,13 @@ class FavoritesWebMixin:
                 kw = str(payload.get("query") or "").strip().lower()
                 page = await self.bridge.wx.favorites(limit=200)
                 raw_items = page.get("items") or []
-                v45_supported = await self._favorites_v45_supported()
                 note_summaries = await self._hydrate_fav_note_summaries(raw_items)
-                previews = await self._hydrate_fav_list_previews(raw_items) if v45_supported else {}
+                previews = await self._hydrate_fav_list_previews(raw_items)
                 enriched_all = [
                     await self._enrich_fav_item(
                         it,
                         detail=False,
                         note_summary=note_summaries.get(int(it.get("id") or 0), ""),
-                        v45_supported=v45_supported,
                         eid=eid,
                         ticket=ticket,
                         preview_meta=previews.get(int(it.get("id") or 0)),
@@ -961,14 +917,11 @@ class FavoritesWebMixin:
                     {
                         "ticket": ticket,
                         "items": hits[:80],
-                        "mediaSupported": v45_supported,
-                        "richNoteSupported": v45_supported,
                     },
                     headers={"Cache-Control": "no-store"},
                 )
 
             if action == "add_note":
-                v45_supported = await self._favorites_v45_supported()
                 raw_blocks = payload.get("blocks")
                 used_uploads: list[str] = []
                 if raw_blocks is not None:
@@ -1020,7 +973,6 @@ class FavoritesWebMixin:
                         fav_raw,
                         detail=False,
                         note_summary=note_text,
-                        v45_supported=v45_supported,
                         eid=eid,
                         ticket=ticket,
                     )
@@ -1046,7 +998,6 @@ class FavoritesWebMixin:
                     return web.json_response({"error": "收藏 ID 无效"}, status=400, headers={"Cache-Control": "no-store"})
                 if fid <= 0:
                     return web.json_response({"error": "收藏 ID 无效"}, status=400, headers={"Cache-Control": "no-store"})
-                v45_supported = await self._favorites_v45_supported()
                 raw_blocks = payload.get("blocks")
                 used_uploads = []
                 if raw_blocks is not None:
@@ -1096,8 +1047,6 @@ class FavoritesWebMixin:
                         enriched = await self._enrich_fav_item(
                             fav,
                             detail=True,
-                            note_supported=True,
-                            v45_supported=v45_supported,
                             eid=eid,
                             ticket=ticket,
                         )
@@ -1129,8 +1078,6 @@ class FavoritesWebMixin:
                         enriched = await self._enrich_fav_item(
                             fav,
                             detail=True,
-                            note_supported=True,
-                            v45_supported=v45_supported,
                             eid=eid,
                             ticket=ticket,
                         )
@@ -1230,20 +1177,13 @@ class FavoritesWebMixin:
                 msg = "标签修改已提交，下次同步后更新" if unconfirmed else "已保存收藏标签"
                 fav = await self.bridge.wx.favorite(fid)
                 tags = await _safe_tags()
-                note_supported = await self._favorites_note_supported()
-                v45_supported = await self._favorites_v45_supported()
                 enriched = await self._enrich_fav_item(
                     fav,
                     detail=True,
-                    note_supported=note_supported,
-                    v45_supported=v45_supported,
                     eid=eid,
                     ticket=ticket,
                 )
-                if enriched.get("link") and enriched["link"].get("url"):
-                    enriched["canShareToMoments"] = await self._moments_share_post_supported([])
-                else:
-                    enriched["canShareToMoments"] = False
+                enriched["canShareToMoments"] = bool(enriched.get("link") and enriched["link"].get("url"))
                 return web.json_response(
                     {"ticket": ticket, "ok": True, "item": enriched, "tags": tags, "message": msg},
                     headers={"Cache-Control": "no-store"},
@@ -1446,16 +1386,13 @@ class FavoritesWebMixin:
                 )
                 raw_items = page.get("items") or []
 
-            note_supported = await self._favorites_note_supported()
-            v45_supported = await self._favorites_v45_supported()
             note_summaries = await self._hydrate_fav_note_summaries(raw_items)
-            previews = await self._hydrate_fav_list_previews(raw_items) if v45_supported else {}
+            previews = await self._hydrate_fav_list_previews(raw_items)
             items = [
                 await self._enrich_fav_item(
                     it,
                     detail=False,
                     note_summary=note_summaries.get(int(it.get("id") or 0), ""),
-                    v45_supported=v45_supported,
                     eid=eid,
                     ticket=ticket,
                     preview_meta=previews.get(int(it.get("id") or 0)),
@@ -1485,9 +1422,6 @@ class FavoritesWebMixin:
                 "items": items,
                 "nextCursor": page.get("nextCursor"),
                 "usage": usage,
-                "noteSupported": note_supported,
-                "mediaSupported": v45_supported,
-                "richNoteSupported": v45_supported,
             }
             if tags is not None:
                 resp_body["tags"] = tags
@@ -1875,9 +1809,9 @@ class FavoritesWebMixin:
                     headers["Content-Disposition"] = _content_disposition_attachment(name_c)
                 return web.Response(body=raw_c, content_type=mime_c, headers=headers)
 
-        # agent-wechat >= 4.6.0 streams uncached Favorites videos on demand via /media/{id}/content
-        # without waiting for a full transfer job (and serves cached videos straight from disk).
-        if is_video and await self._video_stream_v46_supported():
+        # Stream uncached Favorites videos on demand via /media/{id}/content
+        # without waiting for a full transfer job (and serve cached videos straight from disk).
+        if is_video:
             try:
                 items = await self.bridge.wx.favorite_item_media(fid, data_id)
             except WeChatError as e:

@@ -297,8 +297,8 @@ class GroupsMixin:
             th = await self.wx.thread(room)
         except WeChatError:
             th = {}
-        fold_supported = isinstance(th, dict) and "folded" in th and not is_wecom_group_id(room)
-        folded = bool(th.get("folded")) if fold_supported else False
+        can_fold = not is_wecom_group_id(room)
+        folded = bool(th.get("folded")) if (can_fold and isinstance(th, dict)) else False
         members_by_id = {
             str(uid): m for m in members if (uid := m.get("id") or m.get("username"))
         }
@@ -329,7 +329,7 @@ class GroupsMixin:
         if muted is None and isinstance(th, dict) and isinstance(th.get("muted"), bool):
             muted = th["muted"]
         lines.append("消息免打扰：" + ("🔕 已开启" if muted else "🔔 未开启" if muted is False else "❔ 未知"))
-        if fold_supported and (muted or folded):
+        if can_fold and (muted or folded):
             lines.append("折叠群聊：" + ("📂 已折叠到「折叠的群聊」" if folded else "未折叠"))
         saved = g.get("savedToContacts")
         if saved is not None:
@@ -353,7 +353,7 @@ class GroupsMixin:
             Button.inline("🔔 关闭免打扰" if muted else "🔕 开启免打扰", tok("gp_mute", muted=not muted)),
             Button.inline("🔄 从微信刷新", tok("gp_refresh")),
         ]]
-        if in_group is not False and fold_supported and (muted or folded):
+        if in_group is not False and can_fold and (muted or folded):
             buttons.append([
                 Button.inline("📂 取消折叠" if folded else "📂 折叠该群聊", tok("gp_fold", folded=not folded)),
             ])

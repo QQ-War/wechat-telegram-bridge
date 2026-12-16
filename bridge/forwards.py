@@ -7,7 +7,7 @@ Recognizes messages natively forwarded inside Telegram between bridged WeChat ch
   combine-forwarded (`mode="combine"`, `49/19` chat-history card), replacing the scattered Telegram bubbles in the
   destination chat with the rendered WeChat-style summary card + clickable Mini App viewer link owned by the user
   (`self.user` in MTProto mode, falling back to `self.bot` only in bot-only modes).
-- Unmatched (external Telegram) forwards, unforwardable WeChat types (e.g. voice notes), and pre-3.9.0 daemons
+- Unmatched (external Telegram) forwards and unforwardable WeChat types (e.g. voice notes)
   seamlessly fall back to regular Telegram -> WeChat sending.
 """
 from __future__ import annotations

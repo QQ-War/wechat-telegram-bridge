@@ -422,12 +422,6 @@ class MomentsMixin:
 
             share_url, share_caption = _split_leading_url(raw)
             if share_url:
-                if not await wa._moments_share_post_supported([]):
-                    await event.reply(
-                        "⚠️ 当前 agent-wechat 版本不支持分享链接到朋友圈（需要 >= 4.4.0）。",
-                        parse_mode="html",
-                    )
-                    return
                 did = wa.create_moments_share_draft(
                     url=share_url,
                     text=share_caption,
@@ -554,9 +548,6 @@ class MomentsMixin:
         raw_arg = (arg or "").strip()
         direct_url, direct_caption = _split_leading_url(raw_arg)
         if direct_url:
-            if not await wa._moments_share_post_supported([]):
-                await say("⚠️ 当前 agent-wechat 版本不支持分享链接到朋友圈（需要 >= 4.4.0）。")
-                return
             did = wa.create_moments_share_draft(url=direct_url, text=direct_caption, auto_resolve=True)
             await say_panel(
                 f"点击下方按钮在朋友圈发布页中预览并发表：\n<code>{_esc(_short(direct_url, 80))}</code>",
@@ -566,9 +557,6 @@ class MomentsMixin:
 
         reply_id = _reply_target(msg) if msg is not None else None
         if reply_id:
-            if not await wa._moments_share_post_supported([]):
-                await say("⚠️ 当前 agent-wechat 版本不支持转发链接到朋友圈（需要 >= 4.4.0）。")
-                return
             wx_msg_id = await self._resolve_replied_wx_msg_id(chat_id, reply_id, wx_id, tg_side)
             if not wx_msg_id:
                 await say("找不到这条消息对应的微信记录，无法转发到朋友圈。")

@@ -2163,9 +2163,6 @@
     selectMode: false,
     selectedFavIds: {},
     tagEd: null,
-    noteSupported: false,
-    mediaSupported: false,
-    richNoteSupported: false,
     noteEditId: null,
     noteEditInitial: '',
     noteEditTruncated: false,
@@ -2520,9 +2517,6 @@
     }
     if (data.ticket) ticket = data.ticket;
     if (Array.isArray(data.tags)) state.tags = data.tags;
-    if (typeof data.noteSupported === 'boolean') state.noteSupported = data.noteSupported;
-    if (typeof data.mediaSupported === 'boolean') state.mediaSupported = data.mediaSupported;
-    if (typeof data.richNoteSupported === 'boolean') state.richNoteSupported = data.richNoteSupported;
     return data;
   }
 
@@ -3638,21 +3632,9 @@
         aTitle.textContent = '附件与条目（' + remainingItems.length + ' 项）';
         card.appendChild(aTitle);
       }
-      var hasNonText = false;
-      var hasPlayableOrDownload = false;
       remainingItems.forEach(function (d) {
-        if (d.type !== 'text') hasNonText = true;
-        if (d.mediaUrl || d.downloadUrl) hasPlayableOrDownload = true;
         card.appendChild(buildMediaItemElement(d));
       });
-      if (hasNonText && !fav.mediaSupported && !hasPlayableOrDownload) {
-        var note = document.createElement('div');
-        note.style.marginTop = '8px';
-        note.style.fontSize = '12px';
-        note.style.color = 'var(--muted)';
-        note.textContent = '注：当前接口仅展示收藏附件元数据，暂不支持下载原图或原文件。';
-        card.appendChild(note);
-      }
     }
 
     if (fav.status === 'pending') {
@@ -3841,19 +3823,17 @@
     noteFileInput.value = '';
   });
 
-  function validateNoteDraft(raw, isNativeNote, attachCount) {
+  function validateNoteDraft(raw, attachCount) {
     var norm = String(raw || '').replace(/\r\n?/g, '\n');
     var ac = typeof attachCount === 'number' ? attachCount : (state.noteAttachments ? state.noteAttachments.length : 0);
     if (ac > NOTE_MEDIA_LIMIT) return '附件数量超出 ' + NOTE_MEDIA_LIMIT + ' 个上限';
     if (norm.indexOf('\0') >= 0) return '不能包含空字符';
     if (!norm.trim() && ac === 0) return 'empty';
-    if (isNativeNote) {
-      if (norm.length > NOTE_MAX_CHARS) return '超出 ' + NOTE_MAX_CHARS.toLocaleString() + ' 字上限';
-      var lines = norm.split('\n');
-      for (var i = 0; i < lines.length; i++) {
-        if (lines[i].length > NOTE_MAX_LINE_CHARS) {
-          return '单行超出 ' + NOTE_MAX_LINE_CHARS.toLocaleString() + ' 字';
-        }
+    if (norm.length > NOTE_MAX_CHARS) return '超出 ' + NOTE_MAX_CHARS.toLocaleString() + ' 字上限';
+    var lines = norm.split('\n');
+    for (var i = 0; i < lines.length; i++) {
+      if (lines[i].length > NOTE_MAX_LINE_CHARS) {
+        return '单行超出 ' + NOTE_MAX_LINE_CHARS.toLocaleString() + ' 字';
       }
     }
     return '';
@@ -3862,9 +3842,8 @@
   function updateNoteCountDisplay() {
     var cnt = document.getElementById('noteCharCount');
     if (!cnt) return;
-    var isNative = state.noteEditId != null || state.noteSupported;
     var ac = state.noteAttachments.length;
-    var err = validateNoteDraft(state.noteDraft, isNative, ac);
+    var err = validateNoteDraft(state.noteDraft, ac);
     var n = state.noteDraft.length;
     var suffix = ac > 0 ? (' · ' + ac + ' 个附件') : '';
     if (err && err !== 'empty') {
@@ -3877,8 +3856,7 @@
   }
 
   function updateNoteHeaderState() {
-    var isNative = state.noteEditId != null || state.noteSupported;
-    var vErr = validateNoteDraft(state.noteDraft, isNative, state.noteAttachments.length);
+    var vErr = validateNoteDraft(state.noteDraft, state.noteAttachments.length);
     noteUndoBtn.disabled = state.noteUndo.length === 0;
     noteRedoBtn.disabled = state.noteRedo.length === 0;
     noteSaveBtn.disabled = state.noteSaving || !!vErr;
@@ -3981,7 +3959,7 @@
     ttl.textContent = '附件（' + state.noteAttachments.length + ' / ' + NOTE_MEDIA_LIMIT + '）';
     head.appendChild(ttl);
 
-    if (!readOnly && state.richNoteSupported) {
+    if (!readOnly) {
       var btns = document.createElement('div');
       btns.className = 'note-attach-btns';
       var atMax = state.noteAttachments.length >= NOTE_MEDIA_LIMIT || state.noteSaving;
@@ -4125,24 +4103,16 @@
       var ta = document.createElement('textarea');
       ta.id = 'noteTextarea';
       ta.className = 'note-textarea';
-      if (state.richNoteSupported || state.noteAttachments.length) {
-        ta.style.minHeight = '36vh';
-      }
+      ta.style.minHeight = '36vh';
       ta.placeholder = state.noteEditId != null ? '编辑微信笔记正文…' : '记录文字或 Markdown 笔记…';
       ta.value = state.noteDraft;
 
       var metaBar = document.createElement('div');
       metaBar.className = 'note-meta-bar';
       var hint = document.createElement('span');
-      if (state.noteEditId != null) {
-        hint.textContent = state.richNoteSupported ? '编辑微信原生笔记 · 支持文字与附件' : '编辑微信原生笔记 · 保存将替换正文';
-      } else if (state.richNoteSupported) {
-        hint.textContent = '支持文字、图片、视频与文件 · 保存为微信笔记';
-      } else if (state.noteSupported) {
-        hint.textContent = '支持 Markdown 语法 · 保存为微信原生笔记';
-      } else {
-        hint.textContent = '支持 Markdown 语法 · 保存至微信收藏';
-      }
+      hint.textContent = state.noteEditId != null
+        ? '编辑微信原生笔记 · 支持文字与附件'
+        : '支持文字、图片、视频与文件 · 保存为微信笔记';
       var cnt = document.createElement('span');
       cnt.id = 'noteCharCount';
       metaBar.appendChild(hint);
@@ -4195,9 +4165,7 @@
       });
 
       wrap.appendChild(ta);
-      if (state.richNoteSupported || state.noteAttachments.length) {
-        wrap.appendChild(buildNoteAttachComposer(false));
-      }
+      wrap.appendChild(buildNoteAttachComposer(false));
       wrap.appendChild(metaBar);
       if (autoFocus) {
         setTimeout(function () { try { ta.focus(); } catch (e) {} }, 40);
@@ -4404,9 +4372,8 @@
   async function submitNoteSave(confirmedTruncated) {
     var rawVal = String(state.noteDraft || '').replace(/\r\n?/g, '\n');
     var isEdit = state.noteEditId != null;
-    var isNative = isEdit || state.noteSupported;
     var atts = state.noteAttachments || [];
-    var vErr = validateNoteDraft(rawVal, isNative, atts.length);
+    var vErr = validateNoteDraft(rawVal, atts.length);
     if (vErr || state.noteSaving) {
       if (vErr && vErr !== 'empty') showToast(vErr);
       return;
@@ -4473,10 +4440,9 @@
         return;
       }
 
-      var act = (useBlocks || state.noteSupported) ? 'add_note' : 'add_text';
       var addReq = useBlocks
         ? {action: 'add_note', blocks: blocks}
-        : {action: act, text: act === 'add_note' ? rawVal : rawVal.trim()};
+        : {action: 'add_note', text: rawVal};
       var res = await apiCall(addReq);
       revokeNoteAttachUrls(state.noteAttachments);
       state.noteSaving = false;

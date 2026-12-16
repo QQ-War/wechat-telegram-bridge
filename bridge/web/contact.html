@@ -1326,7 +1326,6 @@
         data: {
           contact: data.contact,
           allLabels: data.allLabels || [],
-          labelsSupported: !!data.labelsSupported,
           labelsRefreshPending: !!data.labelsRefreshPending,
           labelsError: data.labelsError || ''
         }
@@ -1378,7 +1377,6 @@
     busyRefresh: false,
     contact: null,
     allLabels: [],
-    labelsSupported: true,
     labelsRefreshPending: false,
     labelsError: '',
     labelQuery: '',
@@ -1564,7 +1562,6 @@
       writeCachedContact(data);
     }
     if (Array.isArray(data.allLabels)) state.allLabels = data.allLabels;
-    if (typeof data.labelsSupported === 'boolean') state.labelsSupported = data.labelsSupported;
     if (typeof data.labelsRefreshPending === 'boolean') state.labelsRefreshPending = data.labelsRefreshPending;
     state.labelsError = data.labelsError || '';
 
@@ -3044,7 +3041,7 @@
     remarkCell.appendChild(rRight);
     grpBasic.appendChild(remarkCell);
 
-    if (state.labelsSupported && c.relation !== 'non_contact' && !c.isWecom) {
+    if (c.relation !== 'non_contact' && !c.isWecom) {
       var lblCell = document.createElement(c.canEditLabels ? 'button' : 'div');
       lblCell.className = 'cell' + (c.canEditLabels ? ' tap' : '');
       if (c.canEditLabels) lblCell.type = 'button';

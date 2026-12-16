@@ -696,18 +696,13 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             c2 = await r.json()
         self.assertEqual(c2["contact"]["displayName"], "林主管")
 
-        # 3b) Nullable contactId clears all contact caches, and legacy contacts.updated replay still works
+        # 3b) Nullable contactId clears all contact caches
         await self.b.web_app.prewarm_directory()
         self.assertIsNotNone(self.b.web_app._directory_cache)
         self.assertIn(FRIEND_L, self.b.web_app._contact_cache)
         await self.b.handle_event({"kind": "contact.updated", "data": {"contactId": None}})
         self.assertIsNone(self.b.web_app._directory_cache)
         self.assertEqual(self.b.web_app._contact_cache, {})
-
-        await self.b.web_app.prewarm_directory()
-        await self.b.handle_event({"kind": "contacts.updated", "data": {"contactId": FRIEND_L}})
-        self.assertIsNone(self.b.web_app._directory_cache)
-        self.assertNotIn(FRIEND_L, self.b.web_app._contact_cache)
 
         # 4) SSE friend_request.updated invalidates directory cache
         await self.b.web_app.prewarm_directory()
@@ -837,16 +832,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 2) Legacy daemon without starred/blocked fields reports marksSupported=False and empty blocked
-        async with self.http.post(f"{self.base}/directory/main/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            legacy = await r.json()
-        self.assertFalse(legacy["marksSupported"])
-        self.assertEqual(legacy["blocked"], [])
-        self.assertEqual(legacy["counts"]["starred"], 0)
-        self.assertEqual(legacy["counts"]["blocked"], 0)
-
-        # 3) v4.3.0: starred friends & starred WeCom are flagged; blocked ordinary & WeCom move to blocked[]
+        # 2) Starred friends & starred WeCom are flagged; blocked ordinary & WeCom move to blocked[]
         blocked_wx = "wxid_blocked_friend"
         blocked_wc = "25984000099@openim"
         self.daemon.contacts[FRIEND_L]["starred"] = True
@@ -870,7 +856,6 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             data = await r.json()
 
-        self.assertTrue(data["marksSupported"])
         friend_ids = {f["id"] for f in data["friends"]}
         wecom_ids = {w["id"] for w in data["wecom"]}
         blocked_ids = {b["id"] for b in data["blocked"]}
@@ -892,9 +877,9 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             opened = await r.json()
         self.assertIn(f"c_u_{blocked_wx}", opened["pageUrl"])
 
-        # 4) directory.html includes starred top section, ☆ rail anchor, and blocked sub-view
+        # 3) directory.html includes starred top section, ☆ rail anchor, and blocked sub-view
         dir_html = load_text("directory.html")
-        for needle in ("星标朋友", "az-sec-star", "renderBlockedView", "fn-icon blocked", "marksSupported"):
+        for needle in ("星标朋友", "az-sec-star", "renderBlockedView", "fn-icon blocked"):
             self.assertIn(needle, dir_html)
         self.assertNotIn("backdrop-filter", dir_html)
 
@@ -903,14 +888,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) Legacy daemon without `folded` field on threads: foldSupported=False, foldedGroups=0
-        async with self.http.post(f"{self.base}/directory/main/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            legacy = await r.json()
-        self.assertFalse(legacy["foldSupported"])
-        self.assertEqual(legacy["counts"]["foldedGroups"], 0)
-
-        # 2) v4.3.0: folded group, folded direct thread, and @placeholder_foldgroup holder row
+        # 1) Folded group, folded direct thread, and @placeholder_foldgroup holder row
         self.daemon.add_thread(ROOM_SAVED, "读书会", kind="group")
         self.daemon.threads[ROOM_SAVED].update({"muted": True, "folded": True})
         self.daemon.add_thread(FRIEND_L, "林梅", kind="direct")
@@ -923,7 +901,6 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             data = await r.json()
 
-        self.assertTrue(data["foldSupported"])
         self.assertEqual(data["counts"]["foldedGroups"], 1)
         by_gid = {g["id"]: g for g in data["groups"]}
         self.assertTrue(by_gid[ROOM_SAVED]["folded"])
@@ -935,7 +912,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         }
         self.assertNotIn("@placeholder_foldgroup", all_ids)
 
-        # 3) Contact cache was pre-seeded with folded=True so opening profile needs zero daemon calls
+        # 2) Contact cache was pre-seeded with folded=True so opening profile needs zero daemon calls
         self.daemon.http_calls.clear()
         async with self.http.post(f"{self.base}/contact/u_{FRIEND_L}/data", json={"initData": owner_init}) as r:
             self.assertEqual(r.status, 200)
@@ -944,9 +921,9 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(c_data["contact"]["folded"])
         self.assertEqual(self.daemon.http_calls, [])
 
-        # 4) directory.html includes folded groups tab & badge
+        # 3) directory.html includes folded groups tab & badge
         dir_html = load_text("directory.html")
-        for needle in ("foldedGroups", "foldSupported", "已折叠", "当前没有已折叠的群聊"):
+        for needle in ("foldedGroups", "已折叠", "当前没有已折叠的群聊"):
             self.assertIn(needle, dir_html)
         self.assertNotIn("backdrop-filter", dir_html)
 

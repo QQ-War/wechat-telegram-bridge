@@ -86,6 +86,7 @@ class FakeDaemon:
         self.contacts: dict[str, dict] = {}
         self.sends: list[tuple[dict, str]] = []
         self.uploads: list[tuple[str, bytes]] = []
+        self.released_uploads: list[str] = []
         self.sticker_preparations: list[tuple[dict, str]] = []
         self.expired_sticker_preps: set[str] = set()
         self.sse_body = ""
@@ -102,7 +103,7 @@ class FakeDaemon:
         self.item_media: dict[tuple[str, str], list[dict]] = {}  # (message id, item id) -> media assets
         self.item_media_errors: dict[tuple[str, str], tuple[int, str]] = {}
         self.media_bytes: dict[str, tuple[bytes, str]] = {}  # asset id -> (bytes, content_type)
-        self.media_content_range: bool = False  # when True, /media/{id}/content serves native Range/If-Range/If-None-Match/HEAD
+        self.media_content_range: bool = True  # /media/{id}/content serves native Range/If-Range/If-None-Match/HEAD
         self.media_content_errors: dict[str, tuple[int, str]] = {}  # asset id -> (status, error_code)
         self.content_requests: list[tuple[str, str | None]] = []  # (asset id, representation)
         self.content_methods: list[tuple[str, str]] = []  # (HTTP method, asset id)
@@ -139,9 +140,8 @@ class FakeDaemon:
         self.forward_ops_by_key: dict[str, dict] = {}
         self.forward_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
         self.forward_op_override: dict | list[dict | None] | None = None
-        self.daemon_version: str = "3.6.0"
+        self.daemon_version: str = "4.9.0"
         self.thread_list_queries: list[dict[str, str]] = []
-        self.reject_folded_query: bool = False
         # red packets (agent-wechat >= 4.7.0)
         self.red_packet_views: dict[str, dict] = {}
         self.red_packet_details: dict[tuple[str, int, str], dict] = {}
@@ -150,13 +150,16 @@ class FakeDaemon:
         self.red_packet_open_errors: dict[str, tuple[int, str] | Exception] = {}
         self.red_packet_inspects: list[tuple[str, dict[str, str]]] = []
         self.red_packet_opens: list[str] = []
-        # media batch (agent-wechat >= 4.8.0)
+        # media batch (agent-wechat >= 4.8.0) & quoted media sends (agent-wechat >= 4.9.0)
         self.media_batch_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
         self.media_batch_override: dict | list[dict | None] | None = None
         self.media_batch_jobs: dict[str, dict] = {}
         self.media_batch_retries: list[tuple[str, dict]] = []
         self.media_batch_retry_override: dict[str, dict] = {}
         self.media_batch_retry_errors: dict[str, tuple[int, str]] = {}
+        self.media_quote_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
+        self.media_job_override: dict | list[dict | None] | None = None
+        self.media_job_results: dict[str, dict] = {}
         # outbound typing indicator (agent-wechat >= 4.8.0)
         self.typing_calls: list[tuple[str, dict]] = []
         self.typing_error: tuple[int, str] | None = None
@@ -373,8 +376,6 @@ class FakeDaemon:
             limit = int(request.url.params.get("limit", "20"))
             items = list(self.threads.values())
             if "folded" in request.url.params:
-                if self.reject_folded_query:
-                    return httpx.Response(400, json={"error": {"code": "invalid_query"}})
                 want = request.url.params["folded"].lower() == "true"
                 items = [t for t in items if bool(t.get("folded")) is want]
             return httpx.Response(200, json={"items": items[:limit]})
@@ -576,6 +577,9 @@ class FakeDaemon:
         if rest[0] == "uploads" and m == "POST":
             self.uploads.append((request.headers["content-type"], request.content))
             return httpx.Response(201, json={"id": f"src{len(self.uploads)}", "name": "x", "mediaType": "image/gif"})
+        if rest[0] == "uploads" and len(rest) == 2 and m == "DELETE":
+            self.released_uploads.append(rest[1])
+            return httpx.Response(204)
         if rest[0] == "sticker-preparations" and m == "POST":
             body = json.loads(request.content)
             self.sticker_preparations.append((body, request.headers["idempotency-key"]))
@@ -589,6 +593,20 @@ class FakeDaemon:
                 st, code = self.send_error
                 return httpx.Response(st, json={"error": {"code": code}})
             body = json.loads(request.content)
+            if body.get("quote") is not None:
+                if body.get("kind") in ("file", "share", "music", "contact_card", "group_note", "pat"):
+                    return httpx.Response(
+                        400, json={"error": {"code": "unsupported_quote_send_kind", "retryable": False}},
+                    )
+                if body.get("kind") in ("image", "video", "voice", "sticker", "media_batch"):
+                    mq_err = (
+                        self.media_quote_error.pop(0)
+                        if isinstance(self.media_quote_error, list) and self.media_quote_error
+                        else (None if isinstance(self.media_quote_error, list) else self.media_quote_error)
+                    )
+                    if mq_err:
+                        st, code = mq_err
+                        return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
             if body.get("kind") == "sticker":
                 pid = (body.get("source") or {}).get("preparationId")
                 if pid in self.expired_sticker_preps:
@@ -659,9 +677,25 @@ class FakeDaemon:
             self.sends.append((body, request.headers["idempotency-key"]))
             n = len(self.sends)
             if body.get("kind") == "sticker":
-                return httpx.Response(202, json={"id": f"stjob{n}", "state": "queued", "kind": "sticker_send"})
+                jid = f"stjob{n}"
+                ov = (
+                    self.media_job_override.pop(0)
+                    if isinstance(self.media_job_override, list) and self.media_job_override
+                    else (None if isinstance(self.media_job_override, list) else self.media_job_override)
+                )
+                if ov is not None:
+                    self.media_job_results[jid] = {"id": jid, "kind": "sticker_send", **ov}
+                return httpx.Response(202, json={"id": jid, "state": "queued", "kind": "sticker_send"})
             if "sourceId" in body:
-                return httpx.Response(202, json={"id": f"job{n}", "state": "queued", "kind": "send"})
+                jid = f"job{n}"
+                ov = (
+                    self.media_job_override.pop(0)
+                    if isinstance(self.media_job_override, list) and self.media_job_override
+                    else (None if isinstance(self.media_job_override, list) else self.media_job_override)
+                )
+                if ov is not None:
+                    self.media_job_results[jid] = {"id": jid, "kind": "send", **ov}
+                return httpx.Response(202, json={"id": jid, "state": "queued", "kind": "send"})
             send_id = f"send{n}"
             if body.get("kind") == "pat":
                 local_id = f"local-pat-{n}"
@@ -808,6 +842,8 @@ class FakeDaemon:
                 return httpx.Response(202, json={"id": jid, "kind": "send_batch", "state": "queued"})
             if jid in self.media_batch_jobs:
                 return httpx.Response(200, json=self.media_batch_jobs[jid])
+            if jid in self.media_job_results:
+                return httpx.Response(200, json=self.media_job_results[jid])
             if jid in self.transfer_jobs:
                 return httpx.Response(200, json=self.transfer_jobs[jid])
             if jid.startswith("stjob"):

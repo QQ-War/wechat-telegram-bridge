@@ -17,7 +17,6 @@ from aiohttp import WSMsgType, web
 
 from ..web import load_text
 from ..wechat import (
-    CALL_WATCH_MIN_VERSION,
     WXCM_KIND_H264,
     WXCM_KIND_H265,
     WXCM_KIND_JPEG,
@@ -249,7 +248,6 @@ class CallSession:
         self.video_receive: bool = bool(video_receive)
         self.watching: bool = True
         self.unwatched_tracks: set[int] = set()
-        self._local_watching: bool = True
         self._daemon_watching: bool = True
         self._daemon_unwatched_tracks: set[int] = set()
         self._watch_lock = asyncio.Lock()
@@ -980,17 +978,6 @@ class CallsWebMixin:
     def is_ws_visible(self, ws: web.WebSocketResponse | None) -> bool:
         return bool(ws is not None and not ws.closed and self._ws_visible.get(ws, True))
 
-    async def can_watch_video(self) -> bool:
-        """True when the connected agent-wechat daemon supports call.watch (>= 3.6.0)."""
-        sock = self.bridge._calls_sock
-        if sock is None or sock.closed:
-            return False
-        if self.bridge._calls_version_sock is not sock:
-            self.bridge._calls_daemon_version = await self.bridge.wx.daemon_version()
-            self.bridge._calls_version_sock = sock
-        ver = self.bridge._calls_daemon_version
-        return ver is not None and ver >= CALL_WATCH_MIN_VERSION
-
     def can_dial(self, conference: bool = False, *, video: bool = False) -> bool:
         caps = self.bridge._calls_caps
         if conference:
@@ -1436,13 +1423,11 @@ class CallsWebMixin:
         return None
 
     async def sync_watch(self, sess: CallSession) -> None:
-        """Sync desired incoming-video watching state with agent-wechat (>= 3.6.0), or nudge keyframes on older builds."""
+        """Sync desired incoming-video watching state with agent-wechat via `call.watch`."""
         async with sess._watch_lock:
             if sess.closed or sess.entry["terminal"] or sess.entry.get("stage") != "connected" or not sess.attached:
                 return
             want_global = sess.effective_watching()
-            prev_local = sess._local_watching
-            sess._local_watching = want_global
             if not want_global:
                 for tid in list(sess._initial_kf_tasks):
                     if kf_task := sess._initial_kf_tasks.pop(tid, None):
@@ -1458,13 +1443,8 @@ class CallsWebMixin:
 
             if not sess.video_receive:
                 return
-            if not await self.can_watch_video():
-                if want_global and not prev_local:
-                    now = time.monotonic()
-                    for tid, meta in list(sess.video_rx_tracks.items()):
-                        if meta.get("active", True) and meta.get("codec") in ("h264", "h265") and sess.watches_track(tid):
-                            sess._rx_last_kf_req[tid] = now
-                            await sess.request_keyframe(tid)
+            sock = self.bridge._calls_sock
+            if sock is None or sock.closed:
                 return
 
             if not want_global:
@@ -1490,7 +1470,6 @@ class CallsWebMixin:
                     sess._daemon_unwatched_tracks.add(tid)
 
     async def set_watching(self, sess: CallSession, enabled: bool, *, track_id: int | None = None) -> None:
-        was_unwatched = track_id in sess.unwatched_tracks if track_id is not None else False
         if track_id is not None:
             if enabled:
                 sess.unwatched_tracks.discard(track_id)
@@ -1500,11 +1479,6 @@ class CallsWebMixin:
             sess.watching = bool(enabled)
             sess.unwatched_tracks.clear()
         await self.sync_watch(sess)
-        if (track_id is not None and enabled and was_unwatched and sess.watches_track(track_id)
-                and sess.video_rx_tracks.get(track_id, {}).get("codec") in ("h264", "h265")
-                and not await self.can_watch_video()):
-            sess._rx_last_kf_req[track_id] = time.monotonic()
-            await sess.request_keyframe(track_id)
         await self.push_state(sess.entry)
 
     # ------------------------------------------------------------------ page state

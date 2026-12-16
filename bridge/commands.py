@@ -1014,7 +1014,7 @@ class CommandsMixin:
                         if pending_tx:
                             mode += f"\n待收转账：{len(pending_tx)} 笔待处理（发 /transfers 查看）"
                     except (WeChatError, ValueError, TypeError):
-                        pass  # older daemon or not readable right now
+                        pass  # not readable right now
                 await event.reply(f"运行 {up // 3600}h{up % 3600 // 60}m，已转发 {self.forwarded} 条，"
                                   f"已连接 {len(self._link_rows())} 个会话。\n"
                                   f"微信：{state}，账号 <code>{_esc(self.wx.account or '-')}</code>{mode}",

@@ -3240,8 +3240,6 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         for code in ("media_not_available", "unsupported_image_size", "unsupported_image_variant"):
             self.assertIn(code, MEDIA_REASONS)
 
-        self.daemon.daemon_version = "4.6.0"
-        self.daemon.media_content_range = True
         self.b.web_app.invalidate_all_caches()
 
         vid_bytes = b"\x00\x00\x00\x18ftypmp42" + (b"HISTORY_VIDEO_STREAM_" * 6)

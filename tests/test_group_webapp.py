@@ -537,19 +537,12 @@ class GroupMiniAppTests(unittest.IsolatedAsyncioTestCase):
             ic_blk = await r.json()
         self.assertEqual(ic_blk["candidates"], [])
 
-    async def test_v43_group_mini_app_fold_and_legacy_fallback(self):
+    async def test_v43_group_mini_app_fold(self):
         from bridge.web import load_text
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) Legacy daemon without `folded` field on thread: canFold=False, folded=None
-        async with self.http.post(f"{self.base}/group/r_42/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            legacy = await r.json()
-        self.assertFalse(legacy["group"]["canFold"])
-        self.assertIsNone(legacy["group"]["folded"])
-
-        # 2) v4.3.0 daemon exposes `folded` on ordinary groups; WeCom groups still cannot fold
+        # 1) Ordinary groups can fold; WeCom groups cannot fold
         self.daemon.threads[ROOM]["folded"] = False
         self.daemon.threads[WECOM_ROOM]["folded"] = False
         self.b.web_app.invalidate_group(ROOM)

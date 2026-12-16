@@ -35,7 +35,6 @@ from .formatting import (
     GROUP_HELP,
     HELP,  # noqa: F401
     MEDIA_REASONS,
-    OPENIM_MEDIA_NOTE,  # noqa: F401
     PRIVATE_BOT_COMMANDS,
     TG_CAPTION_LIMIT,
     TG_TEXT_LIMIT,  # noqa: F401
@@ -47,7 +46,6 @@ from .formatting import (
     WEBAPP_PRIVATE_BOT_COMMANDS,
     WEBAPP_TOPIC_GROUP_BOT_COMMANDS,
     WEBAPP_TOPIC_PRIVATE_BOT_COMMANDS,
-    UNSUPPORTED_TRANSPORT_CODES,  # noqa: F401
     WX_TYPE_NAMES,  # noqa: F401
     _avatar_photo,
     _call_time_line,  # noqa: F401
@@ -102,6 +100,7 @@ from .formatting import (
     forum_setup_text,
     history_items_from_sources,
     parse_chat_history,
+    quote_has_embedded_content,
     quote_inline_text,
     quote_msg_summary,
     wav_to_ogg,
@@ -138,6 +137,8 @@ from .wechat import (
     CONTACT_CARD_TYPES,
     IMAGE,
     LOCATION,
+    QUOTE_ERROR_CODES,
+    QUOTED_MEDIA_SEND_KINDS,
     SEND_OK,
     SYSTEM,
     VIDEO,
@@ -190,6 +191,18 @@ _PRIVATE_NAV_ITEMS: tuple[tuple[str, str], ...] = (
     ("朋友圈", "moments"),
     ("通讯录", "directory"),
 )
+
+
+def _is_quote_fallback_error(err: WeChatError) -> bool:
+    """True when a 4xx send error indicates the quote target was refused (e.g. recalled or unavailable)."""
+    return err.status < 500 and err.code in QUOTE_ERROR_CODES
+
+
+def _result_error_code(res: dict | None) -> str:
+    if not isinstance(res, dict):
+        return ""
+    err = res.get("error") if isinstance(res.get("error"), dict) else {}
+    return str(res.get("errorCode") or res.get("reason") or err.get("code") or "").strip()
 
 
 def _proxy(url: str):
@@ -338,8 +351,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._calls_client_id: str = ""
         self._calls_caps: dict = {}
         self._calls_video_caps: dict = {}
-        self._calls_daemon_version: tuple[int, int, int] | None = None
-        self._calls_version_sock: object = None
         self._orphan_call_states: dict[str, dict] = {}
         self._reject_ready_holds: int = 0
         b = cfg.bridge
@@ -940,9 +951,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 await self.on_moment_notice_read(data)
             elif kind == "moment_notice.removed":
                 await self.on_moment_notice_removed(data)
-            elif kind in ("contact.updated", "contacts.updated"):
-                # agent-wechat v4.4.0 (#1164) replaced `contacts.updated` with `contact.updated`;
-                # keep the old kind for replaying pre-upgrade event logs and older daemons.
+            elif kind == "contact.updated":
                 cid = data.get("contactId")
                 if self.web_app is not None:
                     if cid and is_group_id(cid):
@@ -2011,10 +2020,22 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.debug("Could not scan thread %s for message (%s/%s): %s", thread_id, wx_msg, wx_server, e)
         return None
 
-    def _quote_prefix(self, msg: dict, orig: dict | None = None) -> str:
+    def _quote_prefix(self, msg: dict, orig: dict | None = None, *, sender_name: str | None = None) -> str:
         q = msg.get("quote") or {}
-        text = self._quote_inline_text(q) or (self._quote_msg_summary(orig) if orig else "") or "…"
-        who = q.get("senderName") or ""
+        if q.get("state") == "recalled" or (orig and orig.get("recall")):
+            return "<blockquote>引用内容已撤回</blockquote>"
+        if quote_has_embedded_content(q):
+            text = self._quote_inline_text(q)
+        else:
+            text = (self._quote_msg_summary(orig) if orig else "") or self._quote_inline_text(q) or "…"
+        who = (sender_name if sender_name is not None else (q.get("senderName") or "")).strip()
+        if not who:
+            direction = q.get("direction") or (orig.get("direction") if orig else None)
+            sender_id = str(q.get("senderId") or (orig.get("senderId") if orig else "") or "").strip()
+            if direction == "outgoing" or (self._self_wxid and sender_id == self._self_wxid):
+                who = "我"
+            elif sender_id:
+                who = self._cached_display_name(msg.get("threadId") or "", sender_id) or sender_id
         return f"<blockquote>{_esc(who + '：' if who else '')}{_esc(_clip_text(_normalize_wx_text(text), 200))}</blockquote>"
 
     async def _msg_header(self, thread: dict, msg: dict) -> str:
@@ -2029,16 +2050,17 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         return ""
 
     async def _resolve_quote(self, chat: int, msg: dict) -> tuple[int | None, str]:
-        """Resolve a WeChat APP_QUOTE message to either a Telegram reply_to id or an HTML quote prefix."""
-        if not (msg.get("type") == APP and msg.get("appMessageType") == APP_QUOTE and msg.get("quote")):
+        """Resolve a WeChat quote (49/57 text quote or v4.9.0+ #1286 media/voice/sticker reply)
+        to either a Telegram reply_to id or an HTML quote prefix."""
+        q = msg.get("quote")
+        if msg.get("recall") or not isinstance(q, dict) or not q:
             return None, ""
-        q = msg["quote"]
         q_msg_id = Store._norm_id(q.get("messageId") or q.get("referencedMessageId") or q.get("targetMessageId"))
         q_server = Store._norm_id(q.get("serverId") or q.get("serverMessageId"))
         hit = self.store.tg_for_wx(msg["threadId"], q_msg_id, q_server, tg_chat=chat)
         orig = None
         if not (hit and hit[0] == chat) and (q_msg_id or q_server):
-            if not self._quote_inline_text(q):
+            if q.get("state") != "recalled" and not quote_has_embedded_content(q):
                 orig = await self._lookup_wx_message(msg["threadId"], q_msg_id, q_server)
                 if orig:
                     hit2 = self.store.tg_for_wx(msg["threadId"], orig.get("id"), orig.get("serverId"),
@@ -2047,7 +2069,19 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         hit = hit2
         if hit and hit[0] == chat:
             return hit[1], ""
-        return None, self._quote_prefix(msg, orig)
+        sender_name: str | None = None
+        if q.get("state") != "recalled" and not (orig and orig.get("recall")):
+            raw_name = str(q.get("senderName") or "").strip()
+            if raw_name:
+                sender_name = raw_name
+            else:
+                direction = q.get("direction") or (orig.get("direction") if orig else None)
+                sender_id = str(q.get("senderId") or (orig.get("senderId") if orig else "") or "").strip()
+                if direction == "outgoing" or (self._self_wxid and sender_id == self._self_wxid):
+                    sender_name = "我"
+                elif sender_id:
+                    sender_name = await self._sender_name({"threadId": msg["threadId"], "senderId": sender_id})
+        return None, self._quote_prefix(msg, orig, sender_name=sender_name)
 
     @staticmethod
     async def _convert_voice_media(media: Media) -> tuple[Media, tuple[int, bytes] | None]:
@@ -3879,17 +3913,106 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         await self._flush_pending_tg_albums(chat_id, thread_id)
         await self._send_tg_to_wx(chat_id, thread_id, msg, tg_side=tg_side)
 
+    async def _resolve_tg_reply_quote_ref(
+        self, chat_id: int, thread_id: str, msg, *, tg_side: str,
+    ) -> dict | None:
+        """Build an agent-wechat quote reference (`messageId`, `serverId`, or both) from a Telegram reply target."""
+        reply_id = _reply_target(msg)
+        if not reply_id:
+            return None
+        entry = self.store.wx_entry_for_tg(chat_id, reply_id, side=tg_side)
+        if not entry:
+            return None
+        r_thread, r_wx_msg, r_server = entry
+        if r_thread != thread_id:
+            return None
+        if r_server and not r_wx_msg:
+            r_wx_msg = await self._resolve_wx_msg_id(chat_id, reply_id, r_thread, r_wx_msg, r_server)
+        if r_wx_msg and r_server:
+            return {"messageId": r_wx_msg, "serverId": r_server}
+        if r_wx_msg:
+            return {"messageId": r_wx_msg}
+        if r_server:
+            return {"serverId": r_server}
+        return None
+
+    async def _send_wx_text_with_optional_quote(
+        self, thread_id: str, wx_text: str, key: str, quote_ref: dict | None, mentions: dict | None,
+    ) -> dict:
+        if not quote_ref:
+            return await self.wx.send_text(thread_id, wx_text, key, mentions=mentions)
+        result = None
+        try:
+            result = await self.wx.send_text(thread_id, wx_text, key, quote_ref, mentions)
+        except WeChatError as e:
+            if e.status >= 500:
+                raise
+            log.info("WeChat refused the quote (%s); sending without it", e.code)
+        if result is not None and result.get("state") == "failed":
+            log.info("Quote send failed (%s); sending without it", _result_error_code(result) or "failed")
+            result = None
+        if result is None:
+            result = await self.wx.send_text(thread_id, wx_text, key + "-plain", mentions=mentions)
+        return result
+
+    async def _send_wx_media_with_optional_quote(
+        self,
+        thread_id: str,
+        kind: str,
+        media: Media,
+        key: str,
+        quote_ref: dict | None,
+    ) -> tuple[dict, bool]:
+        """Send one media/sticker item, attaching `quote_ref` on supported kinds (`agent-wechat >= 4.9.0`).
+
+        Returns `(result, quote_handled)` where `quote_handled` is True when the media send attempted
+        the quote (so any accompanying caption should not re-quote the same target).
+        """
+        if not (quote_ref and kind in QUOTED_MEDIA_SEND_KINDS):
+            if kind == "sticker":
+                return await self.wx.send_sticker(thread_id, media, key), False
+            return await self.wx.send_media(thread_id, kind, media, key), False
+
+        if kind == "sticker":
+            try:
+                res = await self.wx.send_sticker(thread_id, media, key, quote_ref=quote_ref)
+            except WeChatError as e:
+                if not _is_quote_fallback_error(e):
+                    raise
+                log.info("WeChat refused sticker quote (%s); sending without it", e.code)
+                res = await self.wx.send_sticker(thread_id, media, key + "-plain")
+                return res, True
+            if res.get("state") == "failed" and _result_error_code(res) in QUOTE_ERROR_CODES:
+                log.info("Quoted sticker send failed (%s); sending without it", _result_error_code(res))
+                res = await self.wx.send_sticker(thread_id, media, key + "-plain")
+            return res, True
+
+        src_id = (await self.wx.upload_media(media))["id"]
+        consumed = False
+        try:
+            try:
+                res = await self.wx.send_media(
+                    thread_id, kind, media, key, quote_ref=quote_ref, source_id=src_id,
+                )
+                consumed = True
+            except WeChatError as e:
+                if not _is_quote_fallback_error(e):
+                    raise
+                log.info("WeChat refused %s quote (%s); sending without it", kind, e.code)
+                res = await self.wx.send_media(thread_id, kind, media, key + "-plain", source_id=src_id)
+                consumed = True
+                return res, True
+            if res.get("state") == "failed" and _result_error_code(res) in QUOTE_ERROR_CODES:
+                log.info("Quoted %s send failed (%s); sending without it", kind, _result_error_code(res))
+                res = await self.wx.send_media(thread_id, kind, media, key + "-plain")
+            return res, True
+        finally:
+            if not consumed:
+                await self.wx.release_upload(src_id)
+
     async def _send_tg_to_wx(self, chat_id: int, thread_id: str, msg, *, tg_side: str) -> None:
         text = msg.message or ""
-        quote_ref = None
-        if reply_id := _reply_target(msg):
-            if entry := self.store.wx_entry_for_tg(chat_id, reply_id, side=tg_side):
-                r_thread, r_wx_msg, r_server = entry
-                if r_thread == thread_id and r_server:
-                    if not r_wx_msg:
-                        r_wx_msg = await self._resolve_wx_msg_id(chat_id, reply_id, r_thread, r_wx_msg, r_server)
-                    if r_wx_msg:
-                        quote_ref = {"messageId": r_wx_msg, "serverId": r_server}
+        quote_ref = await self._resolve_tg_reply_quote_ref(chat_id, thread_id, msg, tg_side=tg_side)
 
         dice_text = _dice_text(msg.media)
         if dice_text and not text:
@@ -3921,11 +4044,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         media.path is not None or media_size >= TRIM_MEDIA_BYTES or kind == "sticker"
                     )
                     t_wx0 = time.monotonic()
+                    quote_handled = False
                     try:
-                        if kind == "sticker":
-                            result = await self.wx.send_sticker(thread_id, media, key)
-                        else:
-                            result = await self.wx.send_media(thread_id, kind, media, key)
+                        result, quote_handled = await self._send_wx_media_with_optional_quote(
+                            thread_id, kind, media, key, quote_ref,
+                        )
                     finally:
                         if isinstance(media, Media):
                             media.close()
@@ -3941,24 +4064,15 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         )
                     self._record_send(chat_id, msg.id, thread_id, result, media=True, tg_msg_obj=msg)
                     if wx_text:  # caption goes as a separate text message
-                        result = await self.wx.send_text(thread_id, wx_text, key + "-caption", mentions=mentions)
+                        cap_quote = None if quote_handled else quote_ref
+                        result = await self._send_wx_text_with_optional_quote(
+                            thread_id, wx_text, key + "-caption", cap_quote, mentions,
+                        )
                         self._record_send(chat_id, msg.id, thread_id, result, tg_msg_obj=msg)
             elif wx_text:
-                result = None
-                if quote_ref:
-                    try:
-                        result = await self.wx.send_text(thread_id, wx_text, key, quote_ref, mentions)
-                    except WeChatError as e:
-                        if e.status >= 500:
-                            raise
-                        log.info("WeChat refused the quote (%s); sending without it", e.code)
-                    if result is not None and result.get("state") == "failed":
-                        log.info("Quote send failed (%s); sending without it", result.get("errorCode"))
-                        result = None
-                    if result is None:
-                        result = await self.wx.send_text(thread_id, wx_text, key + "-plain", mentions=mentions)
-                else:
-                    result = await self.wx.send_text(thread_id, wx_text, key, mentions=mentions)
+                result = await self._send_wx_text_with_optional_quote(
+                    thread_id, wx_text, key, quote_ref, mentions,
+                )
                 self._record_send(chat_id, msg.id, thread_id, result, tg_msg_obj=msg)
             if result is not None:
                 state = result.get("state")

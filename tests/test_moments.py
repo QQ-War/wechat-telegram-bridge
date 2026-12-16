@@ -46,9 +46,8 @@ class MomentsDaemon(FakeDaemon):
         self.http_error: tuple[int, str] | None = None
         self.media_error: tuple[int, str] | None = None
         self.notices: list[dict] = []
-        self.notices_read_404: bool = False
         self.notices_read_override: dict | None = None
-        self.native_range: bool = False
+        self.native_range: bool = True
         self.media_etag: dict[tuple[str, int], str] = {}
         self.moment_ops: dict[str, dict] = {}
         self.comment_op_override: dict | None = None
@@ -285,8 +284,6 @@ class MomentsDaemon(FakeDaemon):
         if rest == ["moment-notices", "read"] and m == "POST":
             assert request.headers.get("idempotency-key") is None, "POST moment-notices/read must not send Idempotency-Key"
             self.calls.append((m, "moment-notices/read", {}))
-            if self.notices_read_404:
-                return httpx.Response(404, json={"error": {"code": "not_found"}})
             if self.http_error:
                 st, code = self.http_error
                 return httpx.Response(st, json={"error": {"code": code}})
@@ -861,7 +858,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             feed = await r.json()
         ticket = feed["ticket"]
-        self.assertTrue(feed["noticesSupported"])
         self.assertEqual(feed["unreadNotices"], 1)
         self.assertIn(BOB, feed["latestNoticeAvatarUrl"])
         music_post = next(p for p in feed["items"] if p["id"] == "10000000000009")
@@ -986,26 +982,15 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) Legacy daemon (3.6.0, no `deleted` key): canPost=False, own post canDelete=False
-        self.daemon.add_post("10000000000050", "wxid_me", text="旧版动态", kind="text")
-        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            legacy = await r.json()
-        self.assertFalse(legacy["canPost"])
-        own_legacy = next(p for p in legacy["items"] if p["id"] == "10000000000050")
-        self.assertTrue(own_legacy["isOwn"])
-        self.assertFalse(own_legacy["canDelete"])
-
-        # 2) v4.3.0 daemon enables canPost=True & canDelete=True on own posts only
-        self.daemon.daemon_version = "4.3.0"
-        self.b.web_app.invalidate_all_caches()
+        # 1) Own posts expose canDelete=True while other users' posts expose canDelete=False
+        self.daemon.add_post("10000000000050", "wxid_me", text="我的动态", kind="text")
         async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
             self.assertEqual(r.status, 200)
             v43 = await r.json()
         ticket = v43["ticket"]
-        self.assertTrue(v43["canPost"])
         own_v43 = next(p for p in v43["items"] if p["id"] == "10000000000050")
         bob_v43 = next(p for p in v43["items"] if p["id"] == "10000000000001")
+        self.assertTrue(own_v43["isOwn"])
         self.assertTrue(own_v43["canDelete"])
         self.assertFalse(bob_v43["canDelete"])
 
@@ -1309,7 +1294,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls_after_full), 2)  # served straight from RAM cache!
 
         # 5) Deleting own post evicts its cached media immediately
-        self.daemon.daemon_version = "4.3.0"
         self.daemon.add_post(
             "10000000000079", "wxid_me", text="待删除带图动态", kind="images",
             media=[{"index": 0, "kind": "image", "width": 600, "height": 600, "durationSeconds": None}],
@@ -1687,24 +1671,11 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) Capability gating: v4.3.0 reports canPostShare=False and refuses /pyq <url>
-        self.daemon.daemon_version = "4.3.0"
-        self.b.web_app.invalidate_all_caches()
-        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
-            self.assertEqual(r.status, 200)
-            v43 = await r.json()
-        self.assertFalse(v43["canPostShare"])
-
-        txt_old, _ = await self.private("/pyq https://example.com/news")
-        self.assertIn("4.4.0", txt_old)
-
-        # Upgrade daemon to v4.4.0 -> canPostShare=True
-        self.daemon.daemon_version = "4.4.0"
+        # 1) Feed loads with a valid ticket for share-draft tests
         self.b.web_app.invalidate_all_caches()
         async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
             self.assertEqual(r.status, 200)
             v44 = await r.json()
-        self.assertTrue(v44["canPostShare"])
         ticket = v44["ticket"]
 
         # 2) Entry 1A: private `/pyq https://... 配文` creates a share draft Mini App button
@@ -1894,42 +1865,19 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         ]
         owner_init = _make_init_data(self.bot_token, 999)
 
-        # 1) On v4.4.0 daemon: noticesReadSupported=False, mark_notices_read returns 404 gracefully
-        self.daemon.daemon_version = "4.4.0"
-        self.daemon.notices_read_404 = True
+        # 1) Feed & notices expose unread count and mark_notices_read clears unread
         self.b.web_app.invalidate_all_caches()
         async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
             self.assertEqual(r.status, 200)
-            f44 = await r.json()
-        self.assertTrue(f44["noticesSupported"])
-        self.assertFalse(f44["noticesReadSupported"])
-        self.assertEqual(f44["unreadNotices"], 2)
-        ticket = f44["ticket"]
-
-        async with self.http.post(
-            f"{self.base}/moments/feed/data", json={"ticket": ticket, "action": "mark_notices_read"},
-        ) as r:
-            self.assertEqual(r.status, 404)
-            res404 = await r.json()
-        self.assertFalse(res404["supported"])
-        self.assertIn("4.5.0", res404["error"])
-
-        # 2) On v4.5.0 daemon: feed & notices expose noticesReadSupported=True, mark_notices_read clears unread
-        self.daemon.daemon_version = "4.5.0"
-        self.daemon.notices_read_404 = False
-        self.b.web_app.invalidate_all_caches()
-        async with self.http.post(f"{self.base}/moments/feed/data", json={"ticket": ticket}) as r:
-            self.assertEqual(r.status, 200)
             f45 = await r.json()
-        self.assertTrue(f45["noticesReadSupported"])
         self.assertEqual(f45["unreadNotices"], 2)
+        ticket = f45["ticket"]
 
         async with self.http.post(
             f"{self.base}/moments/feed/data", json={"ticket": ticket, "action": "notices", "unread": True},
         ) as r:
             self.assertEqual(r.status, 200)
             n45 = await r.json()
-        self.assertTrue(n45["noticesReadSupported"])
         self.assertEqual(len(n45["items"]), 2)
 
         async with self.http.post(
@@ -1938,7 +1886,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             mres = await r.json()
         self.assertTrue(mres["ok"])
-        self.assertTrue(mres["supported"])
         self.assertEqual(mres["updated"], 2)
         self.assertEqual(mres["upTo"], now_ts - 10)
         self.assertEqual(mres["remoteSync"], "accepted")
@@ -1988,7 +1935,7 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         # 4) moments.html exposes read-sync hooks without violating template invariants
         html_src = load_text("moments.html")
-        for needle in ("mark_notices_read", "markNoticesRead", "notices-read-btn", "全部已读", "noticesReadSupported"):
+        for needle in ("mark_notices_read", "markNoticesRead", "notices-read-btn", "全部已读"):
             self.assertIn(needle, html_src)
         self.assertNotIn("backdrop-filter", html_src)
         self.assertNotIn(".src !== ", html_src)
@@ -2037,8 +1984,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
             },
         )
 
-        self.daemon.daemon_version = "4.5.0"
-        self.daemon.native_range = True
         self.b.web_app.invalidate_all_caches()
         owner_init = _make_init_data(self.bot_token, 999)
         async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
@@ -2203,8 +2148,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         )
         self.daemon.media_blobs[("10000000000201", 0)] = (video_bytes, "video/mp4")
         self.daemon.media_etag[("10000000000201", 0)] = '"mvid-etag-46"'
-        self.daemon.daemon_version = "4.6.0"
-        self.daemon.native_range = True
         self.b.web_app.invalidate_all_caches()
 
         owner_init = _make_init_data(self.bot_token, 999)

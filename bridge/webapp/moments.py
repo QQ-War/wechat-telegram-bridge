@@ -55,7 +55,6 @@ _MOMENT_POST_MAX_AUDIENCE = 5000
 _MOMENT_UPLOAD_IMG_MAX = 25 * 1024 * 1024
 _MOMENT_UPLOAD_VID_MAX = 80 * 1024 * 1024
 _MOMENT_UPLOAD_MEM_MAX = 4 * 1024 * 1024
-_MOMENT_POST_CAP_TTL = 60.0
 _MOMENTS_MEDIA_CACHE_MAX_ITEMS = 160
 _MOMENTS_MEDIA_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES = 10 * 1024 * 1024
@@ -687,49 +686,6 @@ class MomentsWebMixin:
         if len(ups) > 200:
             self._moments_allowed_uploads[eid] = set(list(ups)[-100:])
 
-    async def _moments_post_supported(self, posts: list[dict]) -> bool:
-        """Detect whether the daemon supports v4.3.0 Moments posting & own-post deletion."""
-        if any(isinstance(p, dict) and "deleted" in p for p in posts):
-            self._moments_post_supported_cache = (True, time.monotonic())
-            return True
-        now = time.monotonic()
-        cached = self._moments_post_supported_cache
-        if cached is not None and now - cached[1] < _MOMENT_POST_CAP_TTL:
-            return cached[0]
-        ver = await self.bridge.wx.daemon_version()
-        supported = bool(ver is not None and ver >= (4, 3, 0))
-        self._moments_post_supported_cache = (supported, now)
-        return supported
-
-    async def _moments_share_post_supported(self, posts: list[dict]) -> bool:
-        """Detect whether the daemon supports v4.4.0 rich share-card Moments posting (`link` / `article`)."""
-        if any(
-            isinstance(m, dict) and "full" in m
-            for p in posts if isinstance(p, dict)
-            for m in (p.get("media") or [])
-        ):
-            self._moments_share_post_supported_cache = (True, time.monotonic())
-            return True
-        now = time.monotonic()
-        cached = self._moments_share_post_supported_cache
-        if cached is not None and now - cached[1] < _MOMENT_POST_CAP_TTL:
-            return cached[0]
-        ver = await self.bridge.wx.daemon_version()
-        supported = bool(ver is not None and ver >= (4, 4, 0))
-        self._moments_share_post_supported_cache = (supported, now)
-        return supported
-
-    async def _moments_notices_read_supported(self) -> bool:
-        """Detect whether the daemon supports v4.5.0 `POST /moment-notices/read` cross-device read sync."""
-        now = time.monotonic()
-        cached = self._moments_notices_read_supported_cache
-        if cached is not None and now - cached[1] < _MOMENT_POST_CAP_TTL:
-            return cached[0]
-        ver = await self.bridge.wx.daemon_version()
-        supported = bool(ver is not None and ver >= (4, 5, 0))
-        self._moments_notices_read_supported_cache = (supported, now)
-        return supported
-
     def _note_moment_media_kind(self, pid: str, idx: int, kind: str) -> None:
         if not pid or not kind:
             return
@@ -949,7 +905,7 @@ class MomentsWebMixin:
 
     async def _enrich_moment_for_web(
         self, post: dict, eid: str, ticket: str, seen_uids: set[str], seen_pids: set[str],
-        *, post_supported: bool = False, name_cache: dict[str, str] | None = None,
+        *, name_cache: dict[str, str] | None = None,
     ) -> dict:
         pid = str(post.get("id") or "")
         deleted = bool(post.get("deleted"))
@@ -1068,7 +1024,7 @@ class MomentsWebMixin:
             bool(self_id) and any(lk["user"] == self_id for lk in likes_out)
         )
         is_own_post = bool(self_id and author_id == self_id)
-        can_delete_post = bool(is_own_post and not deleted and (post_supported or "deleted" in post))
+        can_delete_post = bool(is_own_post and not deleted)
 
         return {
             "id": pid,
@@ -1291,7 +1247,6 @@ class MomentsWebMixin:
                         "ticket": ticket,
                         "friends": friends_out,
                         "labels": labels_out,
-                        "labelsSupported": bool(snap.get("labelsSupported")),
                     },
                     headers={"Cache-Control": "no-store"},
                 )
@@ -1536,7 +1491,7 @@ class MomentsWebMixin:
                         raw_new = await self.bridge.wx.moment(new_mid)
                         if raw_new.get("id"):
                             new_post_out = await self._enrich_moment_for_web(
-                                raw_new, eid, ticket, seen_uids, seen_pids, post_supported=True,
+                                raw_new, eid, ticket, seen_uids, seen_pids,
                             )
                     except WeChatError:
                         new_post_out = None
@@ -1584,41 +1539,22 @@ class MomentsWebMixin:
                     await self._enrich_notice_for_web(n, eid, ticket, seen_uids, seen_pids)
                     for n in (n_page.get("items") or [])
                 ]
-                notices_read_sup = await self._moments_notices_read_supported()
                 self._note_moments_allowed(eid, seen_uids, seen_pids)
                 return web.json_response(
                     {
                         "ticket": ticket,
                         "items": n_items,
                         "next": n_page.get("next"),
-                        "noticesReadSupported": notices_read_sup,
                     },
                     headers={"Cache-Control": "no-store"},
                 )
 
             if action == "mark_notices_read":
-                try:
-                    res = await self.bridge.wx.mark_moment_notices_read()
-                except WeChatError as e:
-                    if e.status == 404:
-                        self._moments_notices_read_supported_cache = (False, time.monotonic())
-                        return web.json_response(
-                            {
-                                "ticket": ticket,
-                                "ok": False,
-                                "supported": False,
-                                "error": "当前 agent-wechat 版本不支持同步朋友圈通知已读状态（需要 >= 4.5.0）",
-                            },
-                            status=404,
-                            headers={"Cache-Control": "no-store"},
-                        )
-                    raise
-                self._moments_notices_read_supported_cache = (True, time.monotonic())
+                res = await self.bridge.wx.mark_moment_notices_read()
                 return web.json_response(
                     {
                         "ticket": ticket,
                         "ok": True,
-                        "supported": True,
                         "updated": int(res.get("updated") or 0),
                         "upTo": res.get("upTo"),
                         "remoteSync": str(res.get("remoteSync") or "not_needed"),
@@ -1631,11 +1567,9 @@ class MomentsWebMixin:
                 if not _MOMENT_ID_RE.fullmatch(moment_id):
                     return web.json_response({"error": "朋友圈动态 ID 无效"}, status=400, headers={"Cache-Control": "no-store"})
                 raw_post = await self.bridge.wx.moment(moment_id, refresh=refresh)
-                post_sup = await self._moments_post_supported([raw_post])
-                share_sup = await self._moments_share_post_supported([raw_post])
                 name_cache: dict[str, str] = {}
                 enriched = await self._enrich_moment_for_web(
-                    raw_post, eid, ticket, seen_uids, seen_pids, post_supported=post_sup, name_cache=name_cache,
+                    raw_post, eid, ticket, seen_uids, seen_pids, name_cache=name_cache,
                 )
                 profile = await _build_profile(str(raw_post.get("author") or self_id), "动态详情")
                 self._note_moments_allowed(eid, seen_uids, seen_pids)
@@ -1647,8 +1581,6 @@ class MomentsWebMixin:
                         "selfId": self_id,
                         "profile": profile,
                         "post": enriched,
-                        "canPost": post_sup,
-                        "canPostShare": share_sup,
                     },
                     headers={"Cache-Control": "no-store"},
                 )
@@ -1657,12 +1589,10 @@ class MomentsWebMixin:
                 author=author or None, before=before, limit=limit, refresh=refresh,
             )
             raw_items = page.get("items") or []
-            post_sup = await self._moments_post_supported(raw_items)
-            share_sup = await self._moments_share_post_supported(raw_items)
             name_cache = {}
             items = list(await asyncio.gather(*(
                 self._enrich_moment_for_web(
-                    p, eid, ticket, seen_uids, seen_pids, post_supported=post_sup, name_cache=name_cache,
+                    p, eid, ticket, seen_uids, seen_pids, name_cache=name_cache,
                 )
                 for p in raw_items
             )))
@@ -1670,13 +1600,9 @@ class MomentsWebMixin:
 
             unread_notices = 0
             latest_notice_avatar = ""
-            notices_supported = False
-            notices_read_supported = False
             if not author and not before:
                 try:
                     u_page = await self.bridge.wx.moment_notices(unread=True, limit=20)
-                    notices_supported = True
-                    notices_read_supported = await self._moments_notices_read_supported()
                     u_items = u_page.get("items") or []
                     unread_notices = len(u_items)
                     if u_items:
@@ -1688,8 +1614,7 @@ class MomentsWebMixin:
                                 f"?ticket={quote(ticket, safe='')}"
                             )
                 except WeChatError:
-                    notices_supported = False
-                    notices_read_supported = False
+                    pass
 
             share_draft_out = None
             if not before and eid.startswith("s_"):
@@ -1707,12 +1632,8 @@ class MomentsWebMixin:
                     "items": items,
                     "next": page.get("next"),
                     "notice": page.get("notice") or "",
-                    "noticesSupported": notices_supported,
-                    "noticesReadSupported": notices_read_supported,
                     "unreadNotices": unread_notices,
                     "latestNoticeAvatarUrl": latest_notice_avatar,
-                    "canPost": post_sup,
-                    "canPostShare": share_sup,
                     "shareDraft": share_draft_out,
                 },
                 headers={"Cache-Control": "no-store"},
@@ -1913,11 +1834,10 @@ class MomentsWebMixin:
     async def _proxy_moment_media_stream(
         self, request: web.Request, pid: str, idx: int, variant: str,
     ) -> web.StreamResponse:
-        """Stream Moments video / large media directly from daemon with HTTP Range & HEAD pass-through (v4.5.0+/v4.6.0+).
+        """Stream Moments video / large media directly from daemon with HTTP Range & HEAD pass-through.
 
-        When an older daemon (< 4.5.0) ignores `Range` and replies `200 OK` with a small video
-        (<= `_MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES`), slices and caches it for iOS Safari `206` compatibility;
-        larger responses, `HEAD` probes, and native `206` streams are forwarded with bounded constant RAM.
+        Videos, `HEAD` probes, native `206` streams, and large non-video responses are forwarded directly
+        with bounded constant RAM; small non-video images are buffered for WXGF decoding and LRU caching.
         """
         is_head = request.method == "HEAD"
         range_hdr = (request.headers.get("Range") or "").strip() or None
@@ -1998,23 +1918,17 @@ class MomentsWebMixin:
                 if is_head:
                     return await _stream_through(up_status)
 
-                # Native v4.5.0+/v4.6.0+ 206 Partial Content: stream directly with zero full-file buffering.
+                # Native 206 Partial Content: stream directly with zero full-file buffering.
                 if up_status == 206:
                     return await _stream_through(206)
 
-                # If-Range mismatch (200) or full video without Range or known > cache cap: stream 200 directly.
-                should_buffer_for_legacy_range = bool(
-                    range_hdr
-                    and not if_range_hdr
-                    and (up_cl is None or up_cl <= _MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES)
-                )
-                if not should_buffer_for_legacy_range:
-                    if mime.startswith("video/") or (
-                        up_cl is not None and up_cl > _MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES
-                    ):
-                        return await _stream_through(200)
+                # Videos or responses larger than cache cap stream 200 directly.
+                if mime.startswith("video/") or (
+                    up_cl is not None and up_cl > _MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES
+                ):
+                    return await _stream_through(200)
 
-                # Buffer up to cache limit (legacy Range slicing or small non-video item); spill to 200 stream if larger.
+                # Buffer small non-video item up to cache limit (for WXGF decoding & caching); spill to 200 stream if larger.
                 buf = bytearray()
                 async for chunk in upstream.aiter_bytes(_MOMENTS_STREAM_CHUNK_BYTES):
                     if not chunk:

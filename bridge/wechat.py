@@ -30,19 +30,8 @@ _MAX_WS_FRAME = 4 * 1024 * 1024
 _WS_IDLE_PING_SECONDS = 45.0
 _WS_PONG_TIMEOUT_SECONDS = 15.0
 
-# Calls Protocol v3 (agent-wechat >= 3.0) and v4 (agent-wechat >= 3.8.0, adds call.clear_video);
-# call.watch requires agent-wechat >= 3.6.0.
+# Calls Protocol v3 and v4 (adds call.clear_video).
 CALL_PROTOCOL_VERSIONS = (3, 4)
-CALL_WATCH_MIN_VERSION = (3, 6, 0)
-_SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)")
-
-
-def parse_daemon_version(raw: Any) -> tuple[int, int, int] | None:
-    """Parse an agent-wechat semver string (e.g. '3.6.0' or '3.6.0-rc.1') into (major, minor, patch)."""
-    if not isinstance(raw, str):
-        return None
-    m = _SEMVER_RE.match(raw.strip())
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
 
 
 _CHINA_TZ = timezone(timedelta(hours=8))
@@ -139,7 +128,7 @@ def decode_wxcm_frame(data: bytes) -> dict | None:
     }
 
 # WeChat numeric message types (NativeMessage.type)
-TEXT, IMAGE, VOICE, VIDEO, STICKER, LOCATION, APP, CALL_RECORD, SYSTEM = 1, 3, 34, 43, 47, 48, 49, 50, 10000
+TEXT, IMAGE, VOICE, VIDEO, STICKER, LOCATION, APP, CALL_RECORD, SHORT_VIDEO, SYSTEM = 1, 3, 34, 43, 47, 48, 49, 50, 62, 10000
 CONTACT_CARD, WECOM_CARD, KEFU_CARD = 42, 66, 67
 CONTACT_CARD_TYPES = (CONTACT_CARD, WECOM_CARD, KEFU_CARD)
 APP_FILE, APP_SHARED_STICKER, APP_FORWARDED, APP_BIG_XML = 6, 8, 19, 40
@@ -303,6 +292,20 @@ JOB_DONE = {"accepted", "completed", "succeeded", "available", "failed", "partia
 MEDIA_BATCH_MIN_ITEMS = 2
 MEDIA_BATCH_SET_MIN_ITEMS = 3
 MEDIA_BATCH_MAX_ITEMS = 99
+# Send kinds that support `quote` on `POST /sends` (agent-wechat >= 4.9.0; plain files are refused).
+QUOTED_MEDIA_SEND_KINDS = frozenset({"image", "video", "voice", "sticker", "media_batch"})
+QUOTE_ERROR_CODES = frozenset({
+    "invalid_quote_reference",
+    "invalid_quote_request",
+    "unsupported_quote_send_kind",
+    "unsupported_quote_type",
+    "quote_content_unavailable",
+    "quote_sender_unavailable",
+    "quote_target_ambiguous",
+    "quote_target_mismatch",
+    "quote_target_unavailable",
+    "message_recalled",
+})
 OP_DONE = {"succeeded", "completed", "failed", "expired", "rejected", "cancelled", "needs_review"}
 OP_OK = {"succeeded", "completed"}
 STICKER_PREP_TTL_SECONDS = 20 * 3600
@@ -591,16 +594,6 @@ class WeChatClient:
             raise
 
     # --- account ------------------------------------------------------------
-    async def daemon_version(self) -> tuple[int, int, int] | None:
-        """Read the daemon's semver from GET /v1/status, or None if unavailable."""
-        try:
-            st = await self._req("GET", "status")
-        except (WeChatError, httpx.HTTPError, OSError):
-            return None
-        ver = st.get("version") if isinstance(st, dict) else None
-        raw = ver.get("version") if isinstance(ver, dict) else ver
-        return parse_daemon_version(raw)
-
     async def resolve_account(self) -> str:
         data = await self._req("GET", "accounts")
         items = data.get("items", []) if isinstance(data, dict) else data
@@ -2095,7 +2088,9 @@ class WeChatClient:
         while len(self._sticker_preps) > STICKER_PREP_MAX_ENTRIES:
             self._sticker_preps.popitem(last=False)
 
-    async def send_sticker(self, thread_id: str, media: Media, key: str) -> dict:
+    async def send_sticker(
+        self, thread_id: str, media: Media, key: str, quote_ref: dict | None = None,
+    ) -> dict:
         cache_key = (self.account or "", media.sha256())
         prep_id = self._get_cached_prep(cache_key)
         used_cached = prep_id is not None
@@ -2109,8 +2104,10 @@ class WeChatClient:
 
         send_key = key
         for attempt in range(2):
-            body = {"kind": "sticker", "threadId": thread_id,
-                    "source": {"kind": "prepared", "preparationId": prep_id}}
+            body: dict[str, Any] = {"kind": "sticker", "threadId": thread_id,
+                                    "source": {"kind": "prepared", "preparationId": prep_id}}
+            if quote_ref:
+                body["quote"] = quote_ref
             stale = False
             res: dict = {}
             try:
@@ -2142,17 +2139,36 @@ class WeChatClient:
             send_key = f"{key}-retry"
         return {}
 
-    async def send_media(self, thread_id: str, kind: str, media: Media, key: str) -> dict:
+    async def send_media(
+        self,
+        thread_id: str,
+        kind: str,
+        media: Media,
+        key: str,
+        quote_ref: dict | None = None,
+        *,
+        source_id: str | None = None,
+    ) -> dict:
         media_size = media.size
         t0 = time.monotonic()
-        source = await self._upload_media(media)
-        t_upload = time.monotonic() - t0
-        body = {"threadId": thread_id, "kind": kind, "sourceId": source["id"], "standardSourceId": None,
-                "thumbnailSourceId": None, "playSeconds": None, "durationMs": None}
+        if source_id is None:
+            source = await self._upload_media(media)
+            effective_source_id = source["id"]
+            t_upload = time.monotonic() - t0
+        else:
+            effective_source_id = source_id
+            t_upload = 0.0
+        body: dict[str, Any] = {
+            "threadId": thread_id, "kind": kind, "sourceId": effective_source_id,
+            "standardSourceId": None, "thumbnailSourceId": None,
+            "playSeconds": None, "durationMs": None,
+        }
         if kind == "image":
             body["imageQuality"] = "original"
         if kind == "video":
             body["videoQuality"] = "original"  # 720p playback copy plus the untouched original
+        if quote_ref:
+            body["quote"] = quote_ref
         t1 = time.monotonic()
         job = await self._req("POST", self._a("sends"), json=body, headers={"Idempotency-Key": key},
                               timeout=_SEND_TIMEOUT)
@@ -2174,12 +2190,15 @@ class WeChatClient:
         key: str,
         *,
         as_set: bool | None = None,
+        quote_ref: dict | None = None,
+        source_ids: list[str] | None = None,
         timeout: float = 3600,
     ) -> dict:
         """Send 2..99 images/videos sequentially via `POST /sends` (`kind="media_batch"`, agent-wechat >= 4.8.0).
 
         When `as_set` is True (or omitted for >= 3 items), WeChat displays the items merged as one set.
         `asSet` requires at least 3 items on the daemon; 2-item batches are always sent with `asSet=False`.
+        An optional `quote_ref` attaches the reply reference to the first item (agent-wechat >= 4.9.0).
         """
         if not (MEDIA_BATCH_MIN_ITEMS <= len(items) <= MEDIA_BATCH_MAX_ITEMS):
             raise ValueError(
@@ -2188,27 +2207,31 @@ class WeChatClient:
         for kind, _ in items:
             if kind not in ("image", "video"):
                 raise ValueError(f"media_batch only supports 'image' and 'video', got {kind!r}")
+        if source_ids is not None and len(source_ids) != len(items):
+            raise ValueError(f"source_ids length ({len(source_ids)}) must match items length ({len(items)})")
         want_set = (len(items) >= MEDIA_BATCH_SET_MIN_ITEMS) if as_set is None else (
             bool(as_set) and len(items) >= MEDIA_BATCH_SET_MIN_ITEMS
         )
         t0 = time.monotonic()
         total_bytes = sum(m.size for _, m in items)
         req_items: list[dict[str, Any]] = []
-        for kind, media in items:
-            source = await self._upload_media(media)
-            entry: dict[str, Any] = {"kind": kind, "sourceId": source["id"]}
+        for idx, (kind, media) in enumerate(items):
+            sid = source_ids[idx] if source_ids is not None else (await self._upload_media(media))["id"]
+            entry: dict[str, Any] = {"kind": kind, "sourceId": sid}
             if kind == "image":
                 entry["imageQuality"] = "original"
             else:
                 entry["videoQuality"] = "original"
             req_items.append(entry)
-        t_upload = time.monotonic() - t0
+        t_upload = 0.0 if source_ids is not None else (time.monotonic() - t0)
         body: dict[str, Any] = {
             "kind": "media_batch",
             "threadId": thread_id,
             "asSet": want_set,
             "items": req_items,
         }
+        if quote_ref:
+            body["quote"] = quote_ref
         t1 = time.monotonic()
         job = await self._req(
             "POST", self._a("sends"), json=body, headers={"Idempotency-Key": key}, timeout=_SEND_TIMEOUT,

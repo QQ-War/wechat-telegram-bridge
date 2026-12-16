@@ -222,7 +222,7 @@ class ContactsWebMixin:
         rec = dict(contact)
         if prev_entry is not None:
             prev_data = prev_entry[0]
-            for k in ("_threadMuted", "_threadPinned", "_threadFolded", "_threadFoldSupported"):
+            for k in ("_threadMuted", "_threadPinned", "_threadFolded"):
                 if k not in rec and k in prev_data:
                     rec[k] = prev_data[k]
         self._contact_cache[uid] = (rec, time.monotonic())
@@ -272,7 +272,6 @@ class ContactsWebMixin:
                         rec["_threadPinned"] = th["pinned"]
                     if "folded" in th:
                         rec["_threadFolded"] = bool(th.get("folded"))
-                        rec["_threadFoldSupported"] = True
                 self._seed_contact_cache(wx_id, rec)
                 return rec
 
@@ -294,30 +293,26 @@ class ContactsWebMixin:
         except Exception:
             log.debug("Background labels refresh failed", exc_info=True)
 
-    async def _fetch_all_contact_labels(self, *, force: bool = False) -> tuple[list[dict], bool, bool, str]:
-        """Return `(sorted_labels, refresh_pending, supported, error_text)` with TTL caching & singleflight."""
+    async def _fetch_all_contact_labels(self, *, force: bool = False) -> tuple[list[dict], bool, str]:
+        """Return `(sorted_labels, refresh_pending, error_text)` with TTL caching & singleflight."""
         now = time.monotonic()
         if not force and self._labels_cache is not None:
             val, ts = self._labels_cache
-            items_c, pending_c, supported_c, err_c = val
+            items_c, pending_c, err_c = val
             ttl = _LABELS_PENDING_TTL if pending_c else _LABELS_CACHE_TTL
             age = now - ts
             if age < ttl:
                 if not pending_c and age >= _LABELS_CACHE_SOFT_TTL and self._labels_inflight is None:
                     self._spawn(self._refresh_labels_bg())
-                return [dict(lb) for lb in items_c], pending_c, supported_c, err_c
+                return [dict(lb) for lb in items_c], pending_c, err_c
 
         task = None if force else self._labels_inflight
         if task is None:
-            async def _fetch() -> tuple[list[dict], bool, bool, str]:
+            async def _fetch() -> tuple[list[dict], bool, str]:
                 try:
                     data = await self.bridge.wx.contact_labels()
                 except WeChatError as e:
-                    if e.status == 404:
-                        res: tuple[list[dict], bool, bool, str] = ([], False, False, "")
-                        self._labels_cache = (res, time.monotonic())
-                        return res
-                    return [], False, True, friendly(e.code)
+                    return [], False, friendly(e.code)
                 raw_items = _sort_labels(data.get("items") or [])
                 items = [
                     {
@@ -327,7 +322,7 @@ class ContactsWebMixin:
                     }
                     for lb in raw_items
                 ]
-                res = (items, bool(data.get("refreshPending")), True, "")
+                res = (items, bool(data.get("refreshPending")), "")
                 self._labels_cache = (res, time.monotonic())
                 return res
 
@@ -341,8 +336,8 @@ class ContactsWebMixin:
                     t.exception()
 
             task.add_done_callback(_cleanup)
-        items_r, pending_r, supported_r, err_r = await asyncio.shield(task)
-        return [dict(lb) for lb in items_r], pending_r, supported_r, err_r
+        items_r, pending_r, err_r = await asyncio.shield(task)
+        return [dict(lb) for lb in items_r], pending_r, err_r
 
     async def prewarm_contact(self, wx_id: str, *, with_avatar: bool = False) -> None:
         """Warm contact profile, labels, and optionally avatar into RAM without blocking callers."""
@@ -383,7 +378,7 @@ class ContactsWebMixin:
             )
         else:
             labels_tuple = await self._fetch_all_contact_labels(force=force_labels)
-        all_labels, labels_refresh_pending, labels_supported, labels_error = labels_tuple
+        all_labels, labels_refresh_pending, labels_error = labels_tuple
 
         nickname = str(contact.get("nickname") or "")
         raw_remark = str(contact.get("remark") or "")
@@ -478,28 +473,15 @@ class ContactsWebMixin:
         pinned_val = bool(raw_pinned)
         if pinned_override[0] and pinned_val != pinned_override[1]:
             pinned_val = pinned_override[1]
-        fold_supported = bool(
-            contact.get("_threadFoldSupported")
-            or isinstance(contact.get("_threadFolded"), bool)
-            or folded_override[0]
-        )
         raw_folded = contact.get("_threadFolded")
         folded_val = bool(raw_folded) if isinstance(raw_folded, bool) else False
         fold_syncing = False
         if folded_override[0] and folded_val != folded_override[1]:
             folded_val = folded_override[1]
             fold_syncing = True
-        can_fold = bool(can_chat_settings and fold_supported)
-        raw_starred = contact.get("starred")
-        raw_blocked = contact.get("blocked")
-        marks_supported = (
-            isinstance(raw_starred, bool)
-            or isinstance(raw_blocked, bool)
-            or starred_override[0]
-            or blocked_override[0]
-        )
-        starred = bool(raw_starred) if isinstance(raw_starred, bool) else False
-        blocked = bool(raw_blocked) if isinstance(raw_blocked, bool) else False
+        can_fold = bool(can_chat_settings)
+        starred = bool(contact.get("starred"))
+        blocked = bool(contact.get("blocked"))
         marks_syncing = False
         if starred_override[0] and starred != starred_override[1]:
             starred = starred_override[1]
@@ -507,7 +489,7 @@ class ContactsWebMixin:
         if blocked_override[0] and blocked != blocked_override[1]:
             blocked = blocked_override[1]
             marks_syncing = True
-        can_mark = bool(relation == "friend" and version and not is_self and marks_supported)
+        can_mark = bool(relation == "friend" and version and not is_self)
         avatar_url = (
             f"{self.prefix}/contact/{quote(eid)}/avatar/{quote(wx_id, safe='')}?ticket={quote(ticket, safe='')}"
         )
@@ -537,8 +519,8 @@ class ContactsWebMixin:
                 "folded": folded_val if can_fold else None,
                 "foldSyncing": fold_syncing,
                 "canFold": can_fold,
-                "starred": starred if marks_supported else None,
-                "blocked": blocked if marks_supported else None,
+                "starred": starred,
+                "blocked": blocked,
                 "marksSyncing": marks_syncing,
                 "canStar": can_mark,
                 "canBlock": can_mark,
@@ -551,7 +533,7 @@ class ContactsWebMixin:
                 "privacyVersion": version,
                 "privacyUnavailable": privacy_why,
                 "canEditRemark": bool(version),
-                "canEditLabels": bool(relation != "non_contact" and version and labels_supported and not is_wecom),
+                "canEditLabels": bool(relation != "non_contact" and version and not is_wecom),
                 "canRemove": bool(relation == "friend"),
                 "labels": shown_labels,
                 "labelsSyncing": labels_syncing,
@@ -560,7 +542,6 @@ class ContactsWebMixin:
                 "autoRename": bool(self.bridge.cfg.bridge.auto_rename),
             },
             "allLabels": all_labels,
-            "labelsSupported": labels_supported,
             "labelsRefreshPending": labels_refresh_pending,
             "labelsError": labels_error,
         }
@@ -992,7 +973,7 @@ class ContactsWebMixin:
                     )
 
                 self.invalidate_contact(wx_id)
-                all_labels, _, _, _ = await self._fetch_all_contact_labels()
+                all_labels, _, _ = await self._fetch_all_contact_labels()
                 by_id = {lb["id"]: lb["name"] for lb in all_labels}
                 saved_labels = [{"id": lid, "name": by_id.get(lid, f"#{lid}")} for lid in label_ids]
                 state = await _contact_state(

@@ -106,13 +106,7 @@ class WebApp(
         self._moments_media_cache_bytes: int = 0
         self._moments_media_inflight: dict[tuple[str, int, str], asyncio.Task] = {}
         self._moments_prewarm_sem: asyncio.Semaphore = asyncio.Semaphore(4)
-        self._moments_post_supported_cache: tuple[bool, float] | None = None
-        self._moments_share_post_supported_cache: tuple[bool, float] | None = None
-        self._moments_notices_read_supported_cache: tuple[bool, float] | None = None
         self._moments_share_drafts: OrderedDict[str, dict] = OrderedDict()
-        self._favorites_note_supported_cache: tuple[bool, float] | None = None
-        self._favorites_v45_supported_cache: tuple[bool, float] | None = None
-        self._video_stream_v46_supported_cache: tuple[bool, float] | None = None
         self._fav_note_summary_cache: OrderedDict[tuple[int, int], str] = OrderedDict()
         self._fav_note_full_text: OrderedDict[int, tuple[int, str]] = OrderedDict()
         self._fav_allowed_items: OrderedDict[str, dict[tuple[int, str], dict]] = OrderedDict()
@@ -134,7 +128,7 @@ class WebApp(
         self._bg_cache_task: asyncio.Task | None = None
         self._contact_cache: OrderedDict[str, tuple[dict, float]] = OrderedDict()
         self._contact_inflight: dict[str, asyncio.Task] = {}
-        self._labels_cache: tuple[tuple[list[dict], bool, bool, str], float] | None = None
+        self._labels_cache: tuple[tuple[list[dict], bool, str], float] | None = None
         self._labels_inflight: asyncio.Task | None = None
         self._directory_cache: tuple[dict, float] | None = None
         self._directory_preview: dict | None = None
@@ -319,12 +313,6 @@ class WebApp(
         self._moments_media_cache.clear()
         self._moments_media_cache_bytes = 0
         self._moments_media_kinds.clear()
-        self._moments_post_supported_cache = None
-        self._moments_share_post_supported_cache = None
-        self._moments_notices_read_supported_cache = None
-        self._favorites_note_supported_cache = None
-        self._favorites_v45_supported_cache = None
-        self._video_stream_v46_supported_cache = None
         self._fav_note_summary_cache.clear()
         self._fav_note_full_text.clear()
         self._fav_preview_cache.clear()

@@ -1386,13 +1386,12 @@ class HistoryWebMixin:
                 headers={"Cache-Control": "no-store"},
             )
 
-        # agent-wechat >= 4.6.0 streams uncached chat/chat-history/Channels videos on demand via
+        # Stream uncached chat/chat-history/Channels videos on demand via
         # /media/{id}/content with Range/If-Range/If-None-Match/HEAD support and zero local disk spill.
         if (
             not want_thumb
             and item_kind in ("video", "channels")
             and hasattr(self.bridge.wx, "open_media_content_stream")
-            and await self._video_stream_v46_supported()
         ):
             picked: dict | str | None = None
             if item_kind == "channels":

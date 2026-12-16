@@ -773,9 +773,9 @@ class FavoritesTests(unittest.IsolatedAsyncioTestCase):
         err_not_note, _ = await self.private("/fav edit 101 改成笔记")
         self.assertIn("不是微信笔记", err_not_note)
         err_media, _ = await self.private("/fav edit 104 改成纯文本")
-        self.assertIn("仅支持编辑无标题的纯文本收藏笔记", err_media)
+        self.assertIn("暂不支持编辑该收藏笔记", err_media)
         err_conflict_copy, _ = await self.private("/fav edit 888 改冲突副本")
-        self.assertIn("仅支持编辑无标题的纯文本收藏笔记", err_conflict_copy)
+        self.assertIn("暂不支持编辑该收藏笔记", err_conflict_copy)
 
         # 6) Bridged chat `/fav note <text>` also creates native note
         self.b.store.link(BOB, -611, "小王")
@@ -1137,7 +1137,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(added["outcome"], "applied")
         self.assertEqual(added["item"]["title"], "Mini App 记事本条目")
         self.assertIn("addFavBtn", load_text("favorites.html"))
-        self.assertIn("add_text", load_text("favorites.html"))
+        self.assertIn("add_note", load_text("favorites.html"))
 
     async def test_favorites_filehelper_markdown_note_and_template_invariants(self):
         from bridge.web import load_text
@@ -1175,7 +1175,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("backdrop-filter", html)
         self.assertNotIn("🧩", html)
         self.assertIn("addFavBtn", html)
-        self.assertIn("add_text", html)
+        self.assertIn("add_note", html)
         self.assertEqual(html.count("addFavBtn.addEventListener"), 1)
         self.assertIn("note_editor", html)
         self.assertIn("noteToolbar", html)
@@ -1352,7 +1352,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("暂时不可读", _fav_api_error(WeChatError(409, "profile_unavailable", False)))
         self.assertIn("刷新收藏详情失败", _fav_api_error(WeChatError(502, "favorite_details_failed", False)))
         self.assertIn("尚未同步完整", _fav_api_error(WeChatError(409, "favorite_details_incomplete", False)))
-        self.assertIn("纯文本收藏笔记", _fav_api_error(WeChatError(400, "unsupported_favorite_note", False)))
+        self.assertIn("暂不支持编辑该收藏笔记", _fav_api_error(WeChatError(400, "unsupported_favorite_note", False)))
         self.assertIn("不是微信笔记", _fav_api_error(WeChatError(400, "favorite_not_a_note", False)))
         self.assertIn("冲突副本未能保存", _fav_api_error(WeChatError(409, "favorite_note_conflict_unsaved", False)))
         self.assertIn("安全验证", _fav_api_error(WeChatError(409, "favorites_security_check_required", False)))
@@ -1367,19 +1367,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.add_fav(131, "text", title="纯文本收藏", description="没有链接")
         good_init = _make_init_data(self.bot_token, 999)
 
-        # On v4.3.0 daemon, canShareToMoments is False
-        self.daemon.daemon_version = "4.3.0"
-        self.b.web_app.invalidate_all_caches()
-        async with self.http.post(
-            f"{self.base}/favorites/list/data",
-            json={"action": "detail", "favId": 130, "initData": good_init},
-        ) as r:
-            self.assertEqual(r.status, 200)
-            d43 = await r.json()
-        self.assertFalse(d43["item"]["canShareToMoments"])
-
-        # On v4.4.0 daemon, link detail enables canShareToMoments and share_to_moments returns a draft pageUrl
-        self.daemon.daemon_version = "4.4.0"
+        # Link detail enables canShareToMoments and share_to_moments returns a draft pageUrl
         self.b.web_app.invalidate_all_caches()
         async with self.http.post(
             f"{self.base}/favorites/list/data",
@@ -1433,20 +1421,17 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         long_phone_note = "\n".join(f"第{i:03d}行：这是一段比较长的手机端笔记正文内容" for i in range(60))
         self.daemon.add_native_note(213, long_phone_note)
 
-        # 1) On v4.3.0 daemon: noteSupported is False and canEditNote is False
-        self.daemon.daemon_version = "4.3.0"
+        # 1) Untitled phone note summary is hydrated in list & searchable by body text; editability gated by note structure
         self.b.web_app.invalidate_all_caches()
         async with self.http.post(
             f"{self.base}/favorites/list/data",
             json={"action": "list", "initData": good_init},
         ) as r:
             self.assertEqual(r.status, 200)
-            l43 = await r.json()
-        self.assertFalse(l43["noteSupported"])
-        ticket = l43["ticket"]
+            l44 = await r.json()
+        ticket = l44["ticket"]
 
-        # Untitled phone note summary is hydrated in list & searchable by body text
-        it210 = next(x for x in l43["items"] if x["id"] == 210)
+        it210 = next(x for x in l44["items"] if x["id"] == 210)
         self.assertEqual(it210["previewTitle"], "手机端记事")
         self.assertEqual(it210["previewSub"], "第二行内容")
         self.assertEqual(it210["noteText"], "手机端记事\n第二行内容")
@@ -1458,25 +1443,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             sres = await r.json()
         self.assertEqual([x["id"] for x in sres["items"]], [210])
-
-        async with self.http.post(
-            f"{self.base}/favorites/list/data",
-            json={"action": "detail", "favId": 210, "ticket": ticket},
-        ) as r:
-            self.assertEqual(r.status, 200)
-            d43 = await r.json()
-        self.assertFalse(d43["item"]["canEditNote"])
-
-        # 2) On v4.4.0 daemon: capability enabled; editability accurately gated by note type/structure
-        self.daemon.daemon_version = "4.4.0"
-        self.b.web_app.invalidate_all_caches()
-        async with self.http.post(
-            f"{self.base}/favorites/list/data",
-            json={"action": "list", "ticket": ticket},
-        ) as r:
-            self.assertEqual(r.status, 200)
-            l44 = await r.json()
-        self.assertTrue(l44["noteSupported"])
 
         async with self.http.post(
             f"{self.base}/favorites/list/data",
@@ -1641,7 +1607,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
             "invalid_favorite_note": "格式无效",
             "image_size_limit": "25 MB",
             "media_expired": "已过期",
-            "unsupported_favorite_note": "纯文本收藏笔记",
+            "unsupported_favorite_note": "暂不支持编辑该收藏笔记",
         }
         for code, needle in expected.items():
             self.assertIn(needle, _fav_api_error(WeChatError(400, code, False)), code)
@@ -1770,8 +1736,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(validate_fav_note_blocks([{"kind": "text", "text": "  \n "}], allow_existing=False)[2])
 
     async def test_v45_favorites_media_proxy_channels_and_full_note_html(self):
-        self.daemon.daemon_version = "4.5.0"
-        self.b.wx._daemon_version = None
         self.b.web_app.invalidate_all_caches()
 
         # CSP includes media-src for inline video playback
@@ -1853,7 +1817,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         ]
         self.daemon.fav_media_blobs["a_406_html"] = (note_html.encode("utf-8"), "text/html", None, None)
 
-        # 1) List exposes mediaSupported/richNoteSupported and hydrated thumbnails
+        # 1) List exposes hydrated thumbnails and Channels live status
         good_init = _make_init_data(self.bot_token, 999)
         async with self.http.post(
             f"{self.base}/favorites/list/data",
@@ -1862,8 +1826,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             ldata = await r.json()
         ticket = ldata["ticket"]
-        self.assertTrue(ldata["mediaSupported"])
-        self.assertTrue(ldata["richNoteSupported"])
         by_id = {x["id"]: x for x in ldata["items"]}
         self.assertIn("/favorites/list/item/401/img_401/media?variant=thumb", by_id[401]["thumbUrl"])
         self.assertIn("/favorites/list/channels/404/content?variant=thumb", by_id[404]["thumbUrl"])
@@ -1956,8 +1918,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
     async def test_v45_favorites_upload_and_rich_note_blocks_create_and_edit(self):
         from bridge.web import load_text
 
-        self.daemon.daemon_version = "4.5.0"
-        self.b.wx._daemon_version = None
         self.b.web_app.invalidate_all_caches()
 
         # WeChatClient validation rejects specifying both text and blocks
@@ -2089,14 +2049,12 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("lightboxMask", html_src)
         self.assertIn("uploadNoteFile", html_src)
         self.assertIn("noteAttachments", html_src)
-        self.assertIn("richNoteSupported", html_src)
         self.assertNotIn("backdrop-filter", html_src)
         self.assertNotIn("🧩", html_src)
         self.assertEqual(html_src.count("addFavBtn.addEventListener"), 1)
 
     async def test_signed_keyboard_favorites_and_share_to_moments_with_app_name_set(self):
         self.assertEqual(self.b.web_app.app_name, "app")
-        self.daemon.daemon_version = "4.4.0"
         self.b.web_app.invalidate_all_caches()
         self.daemon.add_fav(
             501, "link", title="深度好文",
@@ -2136,8 +2094,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.web_app._authorize_moments(draft_eid, sig=draft_sig), "")
 
     async def test_v46_favorites_video_on_demand_streaming_head_and_fallback(self):
-        self.daemon.daemon_version = "4.6.0"
-        self.b.wx._daemon_version = None
         self.b.web_app.invalidate_all_caches()
 
         jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32

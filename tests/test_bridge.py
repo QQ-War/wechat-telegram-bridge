@@ -1122,7 +1122,7 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(len(self.b.bot.sent), sent_before)
 
-    async def test_wecom_attachment_failure_explains_upstream_limit(self):
+    async def test_attachment_failure_renders_friendly_reason(self):
         self.daemon.add_thread("room@chatroom", "Team", kind="group")
         self.daemon.add_message("oi1", "room@chatroom", None, type_=3, sender="10000000000000001@openim")
         self.daemon.add_message("of1", "room@chatroom", "报价单.xlsx", type_=49, appMessageType=6,
@@ -1132,9 +1132,9 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         for mid in ("oi1", "of1", "wf1"):
             await self.event(mid, "room@chatroom")
         img, f, plain = (m.text for m in self.b.bot.sent[-3:])
-        self.assertTrue(img.endswith("[图片，无法获取：企业微信发来的图片/文件需 agent-wechat 3.0 及以上版本才能下载，请升级或先在手机微信查看]"), img)
-        self.assertTrue(f.endswith("[文件「报价单.xlsx」，无法获取：企业微信发来的图片/文件需 agent-wechat 3.0 及以上版本才能下载，请升级或先在手机微信查看]"), f)
-        # an ordinary sender keeps the generic reason, and the file name is HTML-escaped
+        self.assertTrue(img.endswith("[图片，无法获取：不支持]"), img)
+        self.assertTrue(f.endswith("[文件「报价单.xlsx」，无法获取：不支持]"), f)
+        # file name is HTML-escaped
         self.assertTrue(plain.endswith("[文件「a&lt;b&gt;.pdf」，无法获取：不支持]"), plain)
 
     async def test_unsupported_message_shows_human_type_name(self):

@@ -57,7 +57,7 @@ TRANSFER_ERRORS = {
     "session_superseded": "微信登录会话已更新，请稍后再试",
     "push_session_superseded": "微信连接状态已更新，请稍后再试",
     "authorization_generation_changed": "微信登录状态已变更，请重试",
-    "not_found": "找不到该转账记录（可能尚未同步，或当前 agent-wechat 版本不支持转账接口）",
+    "not_found": "找不到该转账记录（可能尚未同步）",
 }
 
 _DIR_RECEIVED = frozenset({"received", "in", "recv", "收", "收款", "待收", "待收款"})

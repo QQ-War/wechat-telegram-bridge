@@ -1183,7 +1183,6 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
         from bridge.webapp import calls as web_calls
         from bridge.webapp import decode_wxv1_frame
 
-        self.daemon.daemon_version = "3.6.0"
         self.daemon.add_thread("wxid_alice", "Alice")
         self.ready_payload["receiveTracks"][1]["format"]["codec"] = "h264"
 
@@ -1290,61 +1289,9 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
                 await ws1.close()
                 await ws2.close()
 
-    async def test_call_watch_omitted_on_pre_360_daemon_and_voice_only_calls(self):
-        from bridge.wechat import parse_daemon_version
-
-        self.assertEqual(parse_daemon_version("3.6.0"), (3, 6, 0))
-        self.assertEqual(parse_daemon_version("v3.6.1-rc.1"), (3, 6, 1))
-        self.assertEqual(parse_daemon_version("3.5.9"), (3, 5, 9))
-        self.assertIsNone(parse_daemon_version("invalid"))
-        self.assertIsNone(parse_daemon_version(None))
-
-        # 1) On agent-wechat < 3.6.0, call.watch must NEVER be sent (older daemons close /calls/socket on unknown cmd),
-        #    while returning to foreground still nudges a local video.request_keyframe for H.264 recovery.
-        self.daemon.daemon_version = "3.5.0"
-        self.b._calls_version_sock = None
+    async def test_call_watch_omitted_on_voice_only_calls(self):
+        # A pure voice call without video receive tracks never sends call.watch
         self.daemon.add_thread("wxid_alice", "Alice")
-        self.ready_payload["receiveTracks"][1]["format"]["codec"] = "h264"
-
-        async def on_cmd(cmd):
-            if cmd["type"] == "call.watch":
-                raise AssertionError("call.watch must never be sent to agent-wechat < 3.6.0")
-            if cmd["type"] == "call.answer":
-                async def connected():
-                    await asyncio.sleep(0.01)
-                    await self.b.handle_call_event({"type": "call.state", "call": {
-                        "callId": "vid-350", "revision": 3, "kind": "direct", "callType": "video",
-                        "direction": "incoming", "state": "connected", "ownedByThisClient": True}})
-                asyncio.create_task(connected())
-                return {"type": "command.result", "status": "accepted", "callId": "vid-350", "ownerToken": "own-350"}
-            return None
-
-        self.sock.on_command = on_cmd
-        await self.b.handle_call_event({"type": "call.offered", "offer": {
-            "callId": "vid-350", "revision": 2, "kind": "direct", "callType": "video", "callerId": "wxid_alice"}})
-        token = _button_urls(self.b.bot.sent[-1])[0].rsplit("/", 1)[1]
-        ws = await self._page(token)
-        try:
-            await self._next_json(ws)
-            await ws.send_json({"type": "answer", "cameraEnabled": True,
-                                "videoCaps": {"sendCodecs": ["h264", "jpeg"], "receiveCodecs": ["h264", "jpeg"]}})
-            await self._next_json(ws, pred=lambda m: m.get("phase") == "active")
-            await ws.send_json({"type": "watch", "enabled": False, "visibility": True})
-            await self._next_json(ws, pred=lambda m: m.get("watching") is False)
-            self.media.sent_json.clear()
-            await ws.send_json({"type": "watch", "enabled": True, "visibility": True})
-            await self._next_json(ws, pred=lambda m: m.get("watching") is True)
-            self.assertIn({"type": "video.request_keyframe", "trackId": 65538}, self.media.sent_json)
-            self.assertEqual([c for c in self.sock.commands if c["type"] == "call.watch"], [])
-        finally:
-            await ws.close()
-        await self.b.handle_call_event({"type": "call.state", "call": {
-            "callId": "vid-350", "revision": 4, "kind": "direct", "callType": "video",
-            "direction": "incoming", "state": "ended", "ownedByThisClient": True}})
-
-        # 2) On agent-wechat 3.6.0, a pure voice call without video receive tracks never sends call.watch
-        self.daemon.daemon_version = "3.6.0"
-        self.b._calls_version_sock = None
         self.ready_payload = {
             "type": "media.ready",
             "protocolVersion": 3,

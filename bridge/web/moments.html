@@ -2563,11 +2563,7 @@
     next: null,
     notice: '',
     hasLoaded: false,
-    noticesSupported: false,
-    noticesReadSupported: false,
     markingNoticesRead: false,
-    canPost: false,
-    canPostShare: false,
     shareDraftConsumed: false,
     unreadNotices: 0,
     latestNoticeAvatarUrl: '',
@@ -4588,7 +4584,7 @@
 
   function openCameraSheet() {
     closePop();
-    camSheetLink.hidden = !state.canPostShare;
+    camSheetLink.hidden = false;
     cameraSheetMask.hidden = false;
     syncOverlayBackButton();
   }
@@ -5500,7 +5496,6 @@
     state.audienceCache = {
       friends: friends,
       labels: labels,
-      labelsSupported: !!data.labelsSupported,
       friendsById: friendsById
     };
     return state.audienceCache;
@@ -5588,7 +5583,7 @@
 
       if (!needsPick) return;
 
-      if (cache.labelsSupported && cache.labels.length) {
+      if (cache.labels.length) {
         var lhd = document.createElement('div');
         lhd.className = 'aud-sec-hd';
         lhd.textContent = '选择标签';
@@ -6310,9 +6305,9 @@
     var canBack = canNavigateBack();
     backBtn.hidden = inTg || !canBack;
     if (inTg) postTg('web_app_setup_back_button', {is_visible: canBack});
-    var showPostBtn = !!(state.canPost && (state.mode === 'feed' || (state.mode === 'album' && state.selfId && state.author === state.selfId)));
+    var showPostBtn = !!(state.mode === 'feed' || (state.mode === 'album' && state.selfId && state.author === state.selfId));
     postBtn.hidden = !showPostBtn;
-    noticesBtn.hidden = !(state.mode === 'feed' && state.noticesSupported);
+    noticesBtn.hidden = state.mode !== 'feed';
     noticesBtn.classList.toggle('right-2', showPostBtn);
     noticesDot.hidden = !(state.unreadNotices > 0);
 
@@ -6364,7 +6359,7 @@
     tabs.appendChild(tAll);
     tabs.appendChild(tUnread);
     var hasUnreadNotices = state.unreadNotices > 0 || state.notices.some(function (n) { return !!(n && n.unread); });
-    if (state.noticesReadSupported && hasUnreadNotices) {
+    if (hasUnreadNotices) {
       var readAllBtn = document.createElement('button');
       readAllBtn.type = 'button';
       readAllBtn.className = 'notices-read-btn';
@@ -6541,7 +6536,7 @@
   async function markNoticesRead(opts) {
     var silent = !!(opts && opts.silent);
     var clearItemDots = !!(opts && opts.clearItemDots);
-    if (!state.noticesReadSupported || state.markingNoticesRead) return;
+    if (state.markingNoticesRead) return;
     state.markingNoticesRead = true;
     if (!silent && state.mode === 'notices') renderAll();
     try {
@@ -6590,9 +6585,6 @@
         before: opts.reset ? '' : (state.noticesNext || ''),
         limit: 20
       });
-      if (typeof data.noticesReadSupported === 'boolean') {
-        state.noticesReadSupported = data.noticesReadSupported;
-      }
       var incoming = Array.isArray(data.items) ? data.items : [];
       if (opts.reset) {
         state.notices = incoming;
@@ -6606,7 +6598,6 @@
       renderAll();
       if (
         opts.reset
-        && state.noticesReadSupported
         && (state.unreadNotices > 0 || incoming.some(function (n) { return !!(n && n.unread); }))
       ) {
         markNoticesRead({silent: true, clearItemDots: false});
@@ -6638,8 +6629,6 @@
       if (state.mode === 'single' && state.momentId) {
         data = await apiFetch({momentId: state.momentId, refresh: !!opts.refresh});
         if (data.selfId) state.selfId = data.selfId;
-        if (typeof data.canPost === 'boolean') state.canPost = data.canPost;
-        if (typeof data.canPostShare === 'boolean') state.canPostShare = data.canPostShare;
         if (data.profile) state.profile = data.profile;
         state.posts = data.post ? [data.post] : [];
         state.next = null;
@@ -6654,12 +6643,8 @@
           limit: 12
         });
         if (data.selfId) state.selfId = data.selfId;
-        if (typeof data.canPost === 'boolean') state.canPost = data.canPost;
-        if (typeof data.canPostShare === 'boolean') state.canPostShare = data.canPostShare;
         if (data.profile) state.profile = data.profile;
         if (state.mode === 'feed' && opts.reset) {
-          state.noticesSupported = !!data.noticesSupported;
-          state.noticesReadSupported = !!data.noticesReadSupported;
           state.unreadNotices = Number(data.unreadNotices || 0);
           state.latestNoticeAvatarUrl = data.latestNoticeAvatarUrl || '';
         }

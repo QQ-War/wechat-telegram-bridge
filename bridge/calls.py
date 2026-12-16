@@ -76,8 +76,6 @@ class CallsMixin:
             try:
                 sock, hello = await self.wx.calls_socket()
                 self._calls_sock = sock
-                self._calls_daemon_version = await self.wx.daemon_version()
-                self._calls_version_sock = sock
                 backoff = 1.0
                 warned_disabled = False
                 await self.handle_call_event(hello)

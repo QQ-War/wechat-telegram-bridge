@@ -72,7 +72,7 @@ RED_PACKET_ERRORS = {
     "push_session_superseded": "微信连接状态已更新，请稍后再试",
     "authorization_generation_changed": "微信登录状态已变更，请重试",
     "invalid_request": "请求参数无效，请重新打开后再试",
-    "not_found": "找不到该红包记录（可能尚未同步，或当前 agent-wechat 版本低于 4.7.0 不支持红包接口）",
+    "not_found": "找不到该红包记录（可能尚未同步）",
 }
 
 _KIND_BADGES = {

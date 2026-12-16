@@ -245,7 +245,7 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("朋友圈不看 TA", card.text)
         self.assertEqual(self.labels(card.kwargs["buttons"]),
                          [["🔘 聊天、朋友圈等", "⚪ 仅聊天"], ["⬜ 不让 TA 看我", "✅ 不看 TA"],
-                          ["🏷 编辑标签"], ["🔄 刷新", "🗑 删除好友"]])
+                          ["🏷 编辑标签"], ["⭐ 设为星标", "🚫 加入黑名单"], ["🔄 刷新", "🗑 删除好友"]])
 
         # Pressing the option already chosen changes nothing
         calls = len(self.daemon.request_calls)
@@ -291,7 +291,8 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("备注", card.text)
         # Chats-only: WeChat has no moments settings then, so neither does the card
         self.assertEqual(self.labels(card.kwargs["buttons"]),
-                         [["⚪ 聊天、朋友圈等", "🔘 仅聊天"], ["🏷 编辑标签"], ["🔄 刷新", "🗑 删除好友"]])
+                         [["⚪ 聊天、朋友圈等", "🔘 仅聊天"], ["🏷 编辑标签"],
+                          ["⭐ 设为星标", "🚫 加入黑名单"], ["🔄 刷新", "🗑 删除好友"]])
         self.assertIn("仅聊天（互相看不到朋友圈）", card.text)
         self.assertNotIn("权限暂时读不到", card.text)
 
@@ -470,11 +471,6 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(len(self.b.user.titles), 1)
 
-        # Legacy contacts.updated replay (pre-v4.4.0 cursors / older daemons) stays supported
-        self.daemon.threads["wxid_bob"]["displayName"] = "Bob Legacy"
-        await self.b.handle_event({"cursor": "3b", "kind": "contacts.updated", "data": {"contactId": "wxid_bob"}})
-        self.assertEqual(self.b.user.titles[-1], (600, "Bob Legacy"))
-
         # Nullable contactId on contact.updated is ignored safely
         await self.b.handle_event({"cursor": "3c", "kind": "contact.updated", "data": {"contactId": None}})
 
@@ -484,7 +480,7 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         await self.b.handle_event({"cursor": "4", "kind": "group.updated", "data": {"groupId": "9@chatroom"}})
         self.assertEqual(self.b.user.titles[-1], (601, "👥 Team 2"))
         await self.b.handle_event({"cursor": "5", "kind": "contact.updated", "data": {"contactId": "wxid_unbound"}})
-        self.assertEqual(len(self.b.user.titles), 3)
+        self.assertEqual(len(self.b.user.titles), 2)
 
     async def test_auto_rename_can_be_turned_off(self):
         await self.b.close()
@@ -786,14 +782,14 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 self.b.cfg.bridge.link_card_images = True
 
-        # 6) Unsupported targets & < 3.9.0 daemon fallback hint (must NOT delete /card on failure) & private guidance
+        # 6) Unsupported targets & send errors (must NOT delete /card on failure) & private guidance
         await self.b.on_tg_message(tg_event(-710, 5004, "/card u1@openim"))
         self.assertIn("不支持群聊或企业微信联系人", self.b.bot.sent[-1].text)
         self.assertNotIn(5004, self.b.user.deleted)
 
         self.daemon.send_error = (400, "invalid_request")
         await self.b.on_tg_message(tg_event(-710, 5005, "/card me"))
-        self.assertIn("v3.9.0", self.b.bot.sent[-1].text)
+        self.assertIn("invalid_request", self.b.bot.sent[-1].text)
         self.assertNotIn(5005, self.b.user.deleted)
         self.daemon.send_error = None
 
@@ -1235,7 +1231,6 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
             format_contact_region({"region": {"country": None, "province": None, "city": None}}, fallback="上海"),
             "上海",
         )
-        self.assertEqual(format_contact_region({"region": "上海"}), "上海")
 
         self.b._card_commit_wait = 0.0
         self.daemon.add_thread("9@chatroom", "Team", kind="group")
@@ -1500,12 +1495,6 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         cb4 = await self.click(cb3.edits[-1][1]["buttons"], "移出黑名单", chat_id=-730)
         self.assertFalse(self.daemon.contacts["wxid_star"]["blocked"])
         self.assertIn("🔓 已移出黑名单", cb4.edits[-1][0])
-
-        # Legacy daemon contact without starred/blocked fields omits star/block buttons
-        self.daemon.add_contact("wxid_old", "旧版好友", relation="friend", privacyVersion="v1")
-        _, old_btns = await self.b.contact_card("wxid_old")
-        old_flat = [lbl for row in self.labels(old_btns) for lbl in row]
-        self.assertFalse(any("星标" in lbl or "黑名单" in lbl for lbl in old_flat))
 
         # 3) Group invite/newgroup friend candidates exclude blocked friends
         items, _ = await self.b._friend_candidates("同学", set())

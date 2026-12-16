@@ -647,12 +647,10 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已置顶该微信会话", self.b.bot.sent[-1].text)
 
     async def test_v43_fold_unfold_commands_card_and_thread_list_filter(self):
-        # 1) Legacy list_threads() without folded arg omits ?folded= (safe on <= 4.2.0)
-        self.daemon.reject_folded_query = True
+        # 1) list_threads() without folded arg omits ?folded=
         all_rows = await self.b.wx.list_threads(limit=20)
         self.assertTrue(any(r["id"] == ROOM for r in all_rows))
         self.assertNotIn("folded", self.daemon.thread_list_queries[-1])
-        self.daemon.reject_folded_query = False
 
         # 2) Folding unmuted group returns friendly fold_requires_mute error
         self.daemon.threads[ROOM]["folded"] = False

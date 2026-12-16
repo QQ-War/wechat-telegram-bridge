@@ -246,7 +246,6 @@ class GroupsWebMixin:
                         g_copy["muted"] = th["muted"]
                     if "folded" in th:
                         g_copy["folded"] = bool(th.get("folded"))
-                        g_copy["_foldSupported"] = True
                 entry = (g_copy, list(m_raw), unavail)
                 now_g = time.monotonic()
                 self._group_cache[room] = (entry, now_g)
@@ -359,8 +358,7 @@ class GroupsWebMixin:
         muted = g.get("muted")
         pinned = g.get("pinned")
         saved = g.get("savedToContacts")
-        fold_supported = bool(g.get("_foldSupported")) or isinstance(g.get("folded"), bool)
-        can_fold = bool(is_in_group and not is_wecom and fold_supported)
+        can_fold = bool(is_in_group and not is_wecom)
 
         return {
             "group": {

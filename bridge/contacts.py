@@ -161,7 +161,7 @@ def one_line(text, limit: int = 200) -> str:
 
 
 def format_contact_region(contact: dict | None, fallback: str = "") -> str:
-    """Format a contact's region from v4.2.0 `ContactRegion` dict or legacy string fields."""
+    """Format a contact's structured `ContactRegion` dict (`country`/`province`/`city`)."""
     if isinstance(contact, dict):
         raw_reg = contact.get("region")
         if isinstance(raw_reg, dict):
@@ -177,20 +177,6 @@ def format_contact_region(contact: dict | None, fallback: str = "") -> str:
                     parts.append(p)
             if parts:
                 return " ".join(parts)
-        elif isinstance(raw_reg, str):
-            reg = " ".join(raw_reg.split())
-            if reg:
-                return reg
-        parts = []
-        for k in ("province", "city"):
-            p = " ".join(str(contact.get(k) or "").split())
-            if p and all(p.casefold() != x.casefold() for x in parts):
-                parts.append(p)
-        if parts:
-            return " ".join(parts)
-        country = " ".join(str(contact.get("country") or "").split())
-        if country:
-            return country
     return " ".join(str(fallback or "").split())
 
 
@@ -430,7 +416,7 @@ class ContactsMixin:
         done = f"已把备注改为 <b>{_esc(remark)}</b>" if remark else "已清除备注"
         follow = f"，{noun}标题会跟着更新" if self.cfg.bridge.auto_rename else ""
         await say_done(f"✅ {done}。几秒后同步到手机微信{follow}。")
-        # The daemon also reports the change as contact.updated (v4.4.0+; contacts.updated on older daemons);
+        # The daemon also reports the change as contact.updated;
         # following it here as well covers a missed event
         await self._await_remark(wx_id, remark)
         await self.on_wx_profile_changed(wx_id, asked=True)
@@ -812,11 +798,8 @@ class ContactsMixin:
         contact = await self.wx.contact(wx_id)
         name = contact.get("displayName") or contact.get("remark") or contact.get("nickname") or wx_id
         relation = contact.get("relation")
-        raw_starred = contact.get("starred")
-        raw_blocked = contact.get("blocked")
-        marks_supported = isinstance(raw_starred, bool) or isinstance(raw_blocked, bool)
-        starred = bool(raw_starred) if isinstance(raw_starred, bool) else False
-        blocked = bool(raw_blocked) if isinstance(raw_blocked, bool) else False
+        starred = bool(contact.get("starred"))
+        blocked = bool(contact.get("blocked"))
         header_tags: list[str] = []
         if starred:
             header_tags.append("⭐ 星标朋友")
@@ -916,7 +899,7 @@ class ContactsMixin:
         if extra_row:
             buttons.append(extra_row)
         self_id = str(getattr(self, "_self_wxid", "") or "").strip()
-        if relation == "friend" and version and marks_supported and (not self_id or wx_id != self_id):
+        if relation == "friend" and version and (not self_id or wx_id != self_id):
             star_btn = Button.inline(
                 "☆ 取消星标" if starred else "⭐ 设为星标",
                 self._make_ui_token({"action": "ct_star", "wx_id": wx_id, "starred": not starred}),
@@ -1644,8 +1627,6 @@ class ContactsMixin:
             try:
                 res = await self.wx.send_contact_card(thread_id, contact_id, key)
             except WeChatError as e:
-                if e.status == 400 and e.code == "invalid_request":
-                    return False, "daemon 暂不支持发送名片（请将 agent-wechat 升级至 v3.9.0 及以上）", None
                 reason = MEDIA_REASONS.get(e.code) or CONTACT_ERRORS.get(e.code) or e.code
                 display = f"{reason}（{e.code}）" if reason != e.code else e.code
                 return False, _esc(display), None
