@@ -303,8 +303,35 @@
 
   /* Search bar (native WeChat borderless compact style) */
   .main-search-wrap {
+    display: flex;
+    align-items: center;
     padding: 2px 10px 10px;
     background: var(--bg);
+  }
+  .main-search-wrap .wx-search {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .search-cancel-btn {
+    flex: 0 0 auto;
+    border: 0;
+    background: transparent;
+    color: var(--wx-blue);
+    font: inherit;
+    font-size: 15px;
+    font-weight: 500;
+    padding: 0 4px 0 10px;
+    height: 36px;
+    line-height: 36px;
+    white-space: nowrap;
+    cursor: pointer;
+    display: none;
+    align-items: center;
+  }
+  .search-cancel-btn:active { opacity: 0.65; }
+  .main-search-wrap:focus-within .search-cancel-btn,
+  .main-search-wrap.has-value .search-cancel-btn {
+    display: inline-flex;
   }
   .wx-search {
     position: relative;
@@ -681,8 +708,10 @@
     border: 0;
     user-select: none;
     touch-action: none;
+    transition: opacity 0.12s ease;
   }
   .az-rail[hidden] { display: none; }
+  body.search-focused .az-rail { opacity: 0; pointer-events: none; }
   .az-item {
     width: 16px;
     height: 16px;
@@ -2927,14 +2956,19 @@
     clr.textContent = '×';
     clr.hidden = !inp.value;
     var timer = null;
-    clr.addEventListener('click', function () {
+    function resetInput(keepFocus) {
       if (timer) { clearTimeout(timer); timer = null; }
       inp.value = '';
       clr.hidden = true;
       box.classList.remove('has-value');
       onChange('');
-      inp.focus();
-    });
+      if (keepFocus) {
+        inp.focus();
+      } else {
+        try { inp.blur(); } catch (e) {}
+      }
+    }
+    clr.addEventListener('click', function () { resetInput(true); });
     inp.addEventListener('input', function () {
       var hasVal = !!inp.value;
       clr.hidden = !hasVal;
@@ -2947,15 +2981,17 @@
         onChange(inp.value);
       }
     });
-    if (onEnter) {
-      inp.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter') {
-          ev.preventDefault();
-          if (timer) { clearTimeout(timer); timer = null; }
-          onEnter(inp.value);
-        }
-      });
-    }
+    inp.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (onEnter) onEnter(inp.value);
+        else { try { inp.blur(); } catch (e) {} }
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        resetInput(false);
+      }
+    });
     box.appendChild(inp);
     box.appendChild(clr);
     if (isCompact) {
@@ -2971,7 +3007,7 @@
         if (ev.target !== clr) inp.focus();
       });
     }
-    return {box: box, input: inp};
+    return {box: box, input: inp, reset: resetInput};
   }
 
   function syncDoneBtn(id, count, verb, busy) {
@@ -3076,6 +3112,19 @@
     azRail.addEventListener('mousedown', function (ev) { dragging = true; pickFromY(ev.clientY); });
     window.addEventListener('mousemove', function (ev) { if (dragging) pickFromY(ev.clientY); });
     window.addEventListener('mouseup', function () { dragging = false; });
+  })();
+
+  // Dismiss iOS WKWebView soft keyboard & search focus on any tap outside the search bar
+  (function setupSearchDismissOnOutsideTap() {
+    function maybeBlurSearch(ev) {
+      var active = document.activeElement;
+      if (!active || !active.classList || !active.classList.contains('search-input')) return;
+      var target = ev.target;
+      if (target && target.closest && target.closest('.main-search-wrap, .wx-search')) return;
+      try { active.blur(); } catch (e) {}
+    }
+    document.addEventListener('touchstart', maybeBlurSearch, {passive: true});
+    document.addEventListener('mousedown', maybeBlurSearch, {passive: true});
   })();
 
   window.addEventListener('scroll', function () {
@@ -3585,13 +3634,31 @@
     frag.appendChild(mainBar);
 
     var sw = document.createElement('div');
-    sw.className = 'main-search-wrap';
+    sw.className = 'main-search-wrap' + (state.mainQuery ? ' has-value' : '');
     var sb = makeSearchBox(state.mainQuery, '搜索好友、拼音首字母、群聊或标签', false, function (val) {
+      var prev = state.mainQuery;
       state.mainQuery = val;
+      sw.classList.toggle('has-value', !!val);
       if (!val.trim()) state.searchFilter = 'all';
-      refreshMainContentHost();
+      if (val !== prev) refreshMainContentHost();
     }, null, 90, '搜索');
+    sb.input.addEventListener('focus', function () {
+      document.body.classList.add('search-focused');
+    });
+    sb.input.addEventListener('blur', function () {
+      document.body.classList.remove('search-focused');
+    });
+    var cancelBtn = document.createElement('button');
+    cancelBtn.className = 'search-cancel-btn';
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = '取消';
+    cancelBtn.addEventListener('mousedown', function (ev) { ev.preventDefault(); });
+    cancelBtn.addEventListener('click', function () {
+      document.body.classList.remove('search-focused');
+      sb.reset(false);
+    });
     sw.appendChild(sb.box);
+    sw.appendChild(cancelBtn);
     frag.appendChild(sw);
 
     var host = document.createElement('div');
@@ -4632,6 +4699,7 @@
   // Root render
   function render() {
     resetLazyState();
+    document.body.classList.remove('search-focused');
     var isSheet = false;
     var showNativeBack = !state.loading && !state.error && state.view !== 'main';
     document.body.classList.toggle('view-sheet', isSheet);
