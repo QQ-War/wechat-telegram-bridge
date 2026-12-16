@@ -1636,13 +1636,16 @@ class FavoritesWebMixin:
                             resp = web.StreamResponse(status=200, headers=headers)
                             if up_cl is not None:
                                 resp.content_length = up_cl
-                            await resp.prepare(request)
-                            await resp.write(bytes(buf))
-                            await resp.write(chunk)
-                            async for rest_chunk in upstream.aiter_bytes(65536):
-                                if rest_chunk:
-                                    await resp.write(rest_chunk)
-                            await resp.write_eof()
+                            try:
+                                await resp.prepare(request)
+                                await resp.write(bytes(buf))
+                                await resp.write(chunk)
+                                async for rest_chunk in upstream.aiter_bytes(65536):
+                                    if rest_chunk:
+                                        await resp.write(rest_chunk)
+                                await resp.write_eof()
+                            except ConnectionError:
+                                pass
                             return resp
                         buf.extend(chunk)
                     if not too_big:
@@ -1708,16 +1711,16 @@ class FavoritesWebMixin:
                 resp = web.StreamResponse(status=up_status, headers=headers)
                 if up_cl is not None:
                     resp.content_length = up_cl
-                await resp.prepare(request)
-                if is_head:
-                    await resp.write_eof()
-                    return resp
                 try:
+                    await resp.prepare(request)
+                    if is_head:
+                        await resp.write_eof()
+                        return resp
                     async for chunk in upstream.aiter_bytes(65536):
                         if chunk:
                             await resp.write(chunk)
                     await resp.write_eof()
-                except (ConnectionResetError, BrokenPipeError):
+                except ConnectionError:
                     pass
                 return resp
         except WeChatError as e:

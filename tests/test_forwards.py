@@ -31,7 +31,7 @@ from bridge.formatting import (
     quote_msg_summary,
 )
 from bridge.wechat import can_combine_message, can_forward_message
-from tests.fakes import AVATAR, FakeBot, FakeDaemon, FakeUser, _png, tg_event
+from tests.fakes import AVATAR, FakeBot, FakeDaemon, FakeUser, _AiohttpDrainResetProbe, _png, tg_event
 
 
 def _make_init_data(bot_token: str, user_id: int, *, auth_date: int | None = None) -> str:
@@ -3366,6 +3366,75 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.daemon.media_content_errors.pop("a_hv_v46", None)
         self.assertEqual(len(self.daemon.item_media_transfers), 1)
+
+    async def test_history_media_stream_client_disconnect_connection_error_no_server_error_log(self):
+        self.daemon.add_thread("wxid_alice", "Alice", kind="direct")
+        self.b.store.link("wxid_alice", -980002, "Alice")
+
+        vid_bytes = b"0123456789ABCDEF" * 12288  # 192 KiB > 64 KiB StreamWriter drain threshold
+        file_bytes = b"FEDCBA9876543210" * 12288
+
+        self.daemon.add_message(
+            "m_v46_disconnect", "wxid_alice", "[Chat History] 流式断连测试",
+            type_=49, appMessageType=19, sender="wxid_alice", server="88199",
+            chatHistory={
+                "title": "流式断连测试",
+                "truncated": False,
+                "items": [
+                    {"id": "0", "kind": "video", "senderName": "Alice", "title": "stream.mp4",
+                     "sentAt": "2026-12-11T10:00:00+08:00"},
+                    {"id": "1", "kind": "file", "senderName": "Alice", "title": "archive.bin",
+                     "fileExtension": "bin", "advertisedByteLength": len(file_bytes),
+                     "sentAt": "2026-12-11T10:01:00+08:00"},
+                ],
+            },
+        )
+        self.daemon.item_media[("m_v46_disconnect", "0")] = [
+            {"id": "a_hv_disc", "itemId": "0", "kind": "video", "state": "available", "retryable": True,
+             "variant": "normal", "actualVariant": "normal", "contentType": "video/mp4",
+             "advertisedByteLength": len(vid_bytes), "byteLength": len(vid_bytes), "filename": "stream.mp4"},
+        ]
+        self.daemon.media_bytes["a_hv_disc"] = (vid_bytes, "video/mp4")
+
+        self.daemon.item_media[("m_v46_disconnect", "1")] = [
+            {"id": "a_hf_disc", "itemId": "1", "kind": "file", "state": "available", "retryable": False,
+             "variant": "original", "actualVariant": "original", "contentType": "application/octet-stream",
+             "advertisedByteLength": len(file_bytes), "byteLength": len(file_bytes), "filename": "archive.bin"},
+        ]
+        self.daemon.media_bytes["a_hf_disc"] = (file_bytes, "application/octet-stream")
+
+        hid = self.b.store.history_id("m_v46_disconnect", "wxid_alice", "88199")
+        good_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/history/{hid}/data", json={"initData": good_init}) as resp:
+            self.assertEqual(resp.status, 200)
+            payload = await resp.json()
+
+        host = f"http://127.0.0.1:{self.b.web_app.bound_port}"
+        vid_url = host + payload["items"][0]["mediaUrl"]
+        file_url = host + payload["items"][1]["fileUrl"]
+
+        # 1) Direct daemon 206 pass-through (_proxy_passthrough_stream in bridge/webapp/media.py)
+        with _AiohttpDrainResetProbe() as probe:
+            try:
+                async with self.http.get(vid_url, headers={"Range": f"bytes=0-{len(vid_bytes) - 1}"}) as r:
+                    await r.read()
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(0.03)
+        self.assertGreater(probe.triggered, 0)
+        self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR on passthrough: {probe.server_errors}")
+
+        # 2) File-backed StreamResponse in bridge/webapp/history.py (spilled temp file)
+        with mock.patch("bridge.wechat.MEDIA_SPILL_BYTES", 1024):
+            with _AiohttpDrainResetProbe() as probe:
+                try:
+                    async with self.http.get(file_url) as r:
+                        await r.read()
+                except aiohttp.ClientError:
+                    pass
+                await asyncio.sleep(0.03)
+        self.assertGreater(probe.triggered, 0)
+        self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR on file stream: {probe.server_errors}")
 
 
 if __name__ == "__main__":

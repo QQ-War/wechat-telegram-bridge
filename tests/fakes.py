@@ -1695,6 +1695,84 @@ def _button_texts(sent) -> list[str]:
     return [b.text for row in (sent.kwargs.get("buttons") or []) for b in row]
 
 
+class _AiohttpDrainResetProbe:
+    """Trigger aiohttp's real `BaseProtocol.connection_lost(ConnectionResetError)` during server `StreamWriter.drain()`
+    (or before `StreamResponse.prepare()` when `on_prepare=True`), producing aiohttp's real `ConnectionError` /
+    `ClientConnectionResetError`, and collect any `aiohttp.server` ERROR log records."""
+
+    def __init__(self, *, on_prepare: bool = False) -> None:
+        self.on_prepare = on_prepare
+        self.triggered = 0
+        self.server_errors: list[object] = []
+        self._handler = None
+        self._patcher = None
+
+    def __enter__(self) -> _AiohttpDrainResetProbe:
+        import logging
+        from unittest.mock import patch
+
+        from aiohttp import http_writer, web, web_protocol
+
+        probe = self
+
+        class _ErrCollector(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                if record.levelno >= logging.ERROR:
+                    probe.server_errors.append(record)
+
+        self._handler = _ErrCollector()
+        logging.getLogger("aiohttp.server").addHandler(self._handler)
+
+        if self.on_prepare:
+            orig_prepare = web.StreamResponse.prepare
+
+            async def _sim_prepare(resp, request):
+                proto = request._protocol
+                if isinstance(proto, web_protocol.RequestHandler) and proto.transport is not None:
+                    probe.triggered += 1
+                    tr = proto.transport
+                    proto.connection_lost(ConnectionResetError(104, "Connection reset by peer"))
+                    tr.close()
+                return await orig_prepare(resp, request)
+
+            self._patcher = patch.object(web.StreamResponse, "prepare", _sim_prepare)
+        else:
+            orig_drain = http_writer.StreamWriter.drain
+
+            async def _sim_drain(writer):
+                proto = writer._protocol
+                if isinstance(proto, web_protocol.RequestHandler) and proto.transport is not None:
+                    probe.triggered += 1
+                    tr = proto.transport
+                    if not proto._paused:
+                        proto.pause_writing()
+                    loop = asyncio.get_running_loop()
+
+                    def _reset() -> None:
+                        proto.connection_lost(ConnectionResetError(104, "Connection reset by peer"))
+                        tr.close()
+
+                    loop.call_soon(_reset)
+                    await proto._drain_helper()
+                    return
+                await orig_drain(writer)
+
+            self._patcher = patch.object(http_writer.StreamWriter, "drain", _sim_drain)
+
+        self._patcher.start()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        import logging
+
+        if self._patcher is not None:
+            self._patcher.stop()
+            self._patcher = None
+        if self._handler is not None:
+            logging.getLogger("aiohttp.server").removeHandler(self._handler)
+            self._handler = None
+
+
 class BridgeTestMixin:
     """Shared Bridge + FakeDaemon + FakeUser + FakeBot fixture for bridge tests."""
 

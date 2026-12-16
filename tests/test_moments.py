@@ -1,6 +1,7 @@
 """WeChat Moments Mini App entry commands, hiding without WEB_APP_URL, and Mini App server (agent-wechat >= 4.1.0)."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -20,7 +21,7 @@ from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
 from bridge.core import Bridge
 from bridge.moments import _format_location
 from bridge.webapp import WebApp
-from tests.fakes import AVATAR, FakeBot, FakeDaemon, FakeUser, forum_event, tg_event
+from tests.fakes import AVATAR, FakeBot, FakeDaemon, FakeUser, _AiohttpDrainResetProbe, forum_event, tg_event
 
 BOB = "wxid_bob"
 ALICE = "wxid_alice"
@@ -2455,6 +2456,54 @@ process.exit(0);
             encoding="utf-8",
         )
         self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    async def test_moments_media_stream_client_disconnect_connection_error_no_server_error_log(self):
+        # 192 KiB > aiohttp StreamWriter LIMIT (64 KiB), ensuring resp.write() invokes drain().
+        video_bytes = b"0123456789ABCDEF" * 12288
+        self.daemon.add_post(
+            "10000000000299", BOB,
+            text="流式断连回归测试",
+            kind="channels",
+            media=[{"index": 0, "kind": "video", "full": True, "width": 720, "height": 1280, "durationSeconds": 15.0}],
+            share={"kind": "channels", "title": "断连测试", "source": "测试号", "url": None},
+        )
+        self.daemon.media_blobs[("10000000000299", 0)] = (video_bytes, "video/mp4")
+        self.daemon.media_etag[("10000000000299", 0)] = '"ch-etag-reset"'
+
+        self.b.web_app.invalidate_all_caches()
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            feed = await r.json()
+        p_ch = next(p for p in feed["items"] if p["id"] == "10000000000299")
+        ch_full_url = f"http://127.0.0.1:{self.b.web_app.bound_port}{p_ch['media'][0]['fullUrl']}"
+
+        # 1) 206 Range streaming client disconnect raising aiohttp ConnectionError("Connection lost")
+        with _AiohttpDrainResetProbe() as probe:
+            try:
+                async with self.http.get(ch_full_url, headers={"Range": f"bytes=0-{len(video_bytes) - 1}"}) as r:
+                    await r.read()
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(0.03)
+        self.assertGreater(probe.triggered, 0)
+        self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR: {probe.server_errors}")
+
+        # 2) HEAD request client disconnect before prepare() sends response headers
+        with _AiohttpDrainResetProbe(on_prepare=True) as probe:
+            try:
+                async with self.http.head(ch_full_url) as r:
+                    await r.read()
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(0.03)
+        self.assertGreater(probe.triggered, 0)
+        self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR on HEAD: {probe.server_errors}")
+
+        # 3) Server remains healthy for subsequent Range requests
+        async with self.http.get(ch_full_url, headers={"Range": "bytes=0-31"}) as r:
+            self.assertEqual(r.status, 206)
+            self.assertEqual(await r.read(), video_bytes[:32])
 
 
 if __name__ == "__main__":

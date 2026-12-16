@@ -1789,19 +1789,22 @@ class HistoryWebMixin:
 
             resp = web.StreamResponse(status=status, headers={**headers, "Content-Type": content_type})
             resp.content_length = length
-            await resp.prepare(request)
-            if not is_head:
-                remaining = length
-                with open(media.path, "rb") as fp:
-                    if start > 0:
-                        fp.seek(start)
-                    while remaining > 0:
-                        chunk = fp.read(min(65536, remaining))
-                        if not chunk:
-                            break
-                        await resp.write(chunk)
-                        remaining -= len(chunk)
-            await resp.write_eof()
+            try:
+                await resp.prepare(request)
+                if not is_head:
+                    remaining = length
+                    with open(media.path, "rb") as fp:
+                        if start > 0:
+                            fp.seek(start)
+                        while remaining > 0:
+                            chunk = fp.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            await resp.write(chunk)
+                            remaining -= len(chunk)
+                await resp.write_eof()
+            except ConnectionError:
+                pass
             return resp
         finally:
             media.close()

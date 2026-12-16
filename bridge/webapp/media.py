@@ -126,16 +126,16 @@ async def _proxy_passthrough_stream(
     resp = web.StreamResponse(status=up_status, headers=headers)
     if up_cl is not None:
         resp.content_length = up_cl
-    await resp.prepare(request)
-    if request.method == "HEAD":
-        await resp.write_eof()
-        return resp
     try:
+        await resp.prepare(request)
+        if request.method == "HEAD":
+            await resp.write_eof()
+            return resp
         async for chunk in upstream.aiter_bytes(chunk_size):
             if chunk:
                 await resp.write(chunk)
         await resp.write_eof()
-    except (ConnectionResetError, BrokenPipeError):
+    except ConnectionError:
         pass
     return resp
 

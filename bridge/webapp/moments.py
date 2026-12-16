@@ -1899,18 +1899,18 @@ class MomentsWebMixin:
                     resp.content_type = mime
                     if include_cl and up_cl is not None:
                         resp.content_length = up_cl
-                    await resp.prepare(request)
-                    if is_head:
-                        await resp.write_eof()
-                        return resp
                     try:
+                        await resp.prepare(request)
+                        if is_head:
+                            await resp.write_eof()
+                            return resp
                         if prefix_bytes:
                             await resp.write(prefix_bytes)
                         async for chunk in upstream.aiter_bytes(_MOMENTS_STREAM_CHUNK_BYTES):
                             if chunk:
                                 await resp.write(chunk)
                         await resp.write_eof()
-                    except (ConnectionResetError, BrokenPipeError):
+                    except ConnectionError:
                         pass
                     return resp
 

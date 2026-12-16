@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 import aiohttp
@@ -27,7 +28,7 @@ from bridge.favorites import (
     validate_fav_note_text,
     validate_fav_tag_name,
 )
-from tests.fakes import FakeBot, FakeDaemon, FakeUser, _CallbackEvent
+from tests.fakes import FakeBot, FakeDaemon, FakeUser, _AiohttpDrainResetProbe, _CallbackEvent
 
 BOB = "wxid_bob"
 ROOM = "room@chatroom"
@@ -2211,6 +2212,93 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.daemon.fav_media_content_errors.pop("a_601_o", None)
         self.assertTrue(any(p == "favorites/601/items/vid_601/media-transfers" for _, p, _, _ in self.daemon.calls))
+
+    async def test_favorites_media_stream_client_disconnect_connection_error_no_server_error_log(self):
+        self.b.web_app.invalidate_all_caches()
+        video_bytes = b"0123456789ABCDEF" * 12288  # 192 KiB > 64 KiB StreamWriter drain threshold
+        big_img = b"\xff\xd8\xff\xe0" + (b"\x11" * (192 * 1024 - 4))
+
+        self.daemon.add_fav(
+            690, "video", title="断连视频.mp4",
+            data_items=[{"type": "video", "dataId": "vid_690", "title": "断连视频.mp4", "format": "mp4", "size": len(video_bytes)}],
+        )
+        self.daemon.fav_item_assets[(690, "vid_690")] = [
+            {"id": "a_690_o", "kind": "video", "variant": "original", "actualVariant": None,
+             "state": "available", "retryable": True, "contentType": "video/mp4",
+             "advertisedByteLength": len(video_bytes), "filename": "断连视频.mp4"},
+        ]
+        self.daemon.fav_media_blobs["a_690_o"] = (video_bytes, "video/mp4", None, None)
+
+        self.daemon.add_fav(
+            691, "image", title="超大图片.jpg",
+            data_items=[{"type": "image", "dataId": "img_691", "title": "超大图片.jpg", "format": "jpg", "size": len(big_img)}],
+        )
+        self.daemon.fav_item_assets[(691, "img_691")] = [
+            {"id": "a_691_o", "kind": "image", "variant": "original", "actualVariant": "original",
+             "state": "available", "retryable": False, "contentType": "image/jpeg",
+             "byteLength": len(big_img), "filename": "超大图片.jpg"},
+        ]
+        self.daemon.fav_media_blobs["a_691_o"] = (big_img, "image/jpeg", None, None)
+
+        good_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(
+            f"{self.base}/favorites/list/data",
+            json={"action": "list", "limit": 50, "initData": good_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            ticket = (await r.json())["ticket"]
+
+        host = f"http://127.0.0.1:{self.b.web_app.bound_port}"
+        async with self.http.post(
+            f"{self.base}/favorites/list/data",
+            json={"action": "detail", "favId": 690, "ticket": ticket},
+        ) as r:
+            vid_url = host + (await r.json())["item"]["dataItems"][0]["mediaUrl"]
+        async with self.http.post(
+            f"{self.base}/favorites/list/data",
+            json={"action": "detail", "favId": 691, "ticket": ticket},
+        ) as r:
+            img_url = host + (await r.json())["item"]["dataItems"][0]["mediaUrl"]
+
+        # 1) Zero-buffer 206 video pass-through client disconnect during write/drain
+        with _AiohttpDrainResetProbe() as probe:
+            try:
+                async with self.http.get(vid_url, headers={"Range": f"bytes=0-{len(video_bytes) - 1}"}) as r:
+                    await r.read()
+            except aiohttp.ClientError:
+                pass
+            await asyncio.sleep(0.03)
+        self.assertGreater(probe.triggered, 0)
+        self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR: {probe.server_errors}")
+
+        # 2) Image spill-to-stream path (no upstream Content-Length, payload > cache limit) client disconnect
+        class _ChunkedImageStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for off in range(0, len(big_img), 65536):
+                    yield big_img[off:off + 65536]
+
+        orig_handler = self.daemon.handler
+
+        def _chunked_handler(req: httpx.Request) -> httpx.Response:
+            if req.url.path.endswith("/media/a_691_o/content"):
+                return httpx.Response(200, stream=_ChunkedImageStream(), headers={"Content-Type": "image/jpeg"})
+            return orig_handler(req)
+
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(_chunked_handler),
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        with patch("bridge.webapp.favorites._FAV_MEDIA_CACHE_ITEM_MAX_BYTES", 65536):
+            with _AiohttpDrainResetProbe() as probe:
+                try:
+                    async with self.http.get(img_url) as r:
+                        await r.read()
+                except aiohttp.ClientError:
+                    pass
+                await asyncio.sleep(0.03)
+        self.assertGreater(probe.triggered, 0)
+        self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR on spill: {probe.server_errors}")
 
 
 if __name__ == "__main__":
