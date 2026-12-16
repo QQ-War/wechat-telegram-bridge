@@ -1642,6 +1642,93 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             self.b.wx.cached_avatar = orig_cached_avatar
 
+    async def test_directory_stable_ticket_avatar_etag_304_and_return_cache_markers(self):
+        import time as _time
+        from unittest.mock import patch
+        from bridge.web import load_text
+        from bridge.webapp.auth import make_handoff_ticket
+
+        app = self.b.web_app
+        owner_init = _make_init_data(self.bot_token, 999)
+        url = f"{self.base}/directory/main/data"
+        base_t = float((int(_time.time()) // 600) * 600)
+        t1 = base_t + 20.0
+        t2 = base_t + 55.0
+        t3 = base_t + 650.0
+
+        # 1) Repeated loads within the same 10-minute bucket (even with empty incoming ticket)
+        #    reuse the exact same ticket and avatar URLs so browser HTTP cache hits on Back navigation
+        with patch("bridge.webapp.directory.time.time", return_value=t1):
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True}) as r:
+                self.assertEqual(r.status, 200)
+                d1 = await r.json()
+        with patch("bridge.webapp.directory.time.time", return_value=t2):
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True}) as r:
+                self.assertEqual(r.status, 200)
+                d2 = await r.json()
+        self.assertEqual(d1["ticket"], d2["ticket"])
+        self.assertEqual(d1["friends"][0]["avatarUrl"], d2["friends"][0]["avatarUrl"])
+
+        # 2) Passing the saved ticket keeps it stable even across a 10-minute bucket boundary (>=600s left)
+        with patch("bridge.webapp.directory.time.time", return_value=t3):
+            async with self.http.post(
+                url, json={"initData": owner_init, "ticket": d1["ticket"], "progressive": True},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                d3 = await r.json()
+        self.assertEqual(d3["ticket"], d1["ticket"])
+
+        # 3) Near-expiry ticket (<600s remaining) rotates cleanly to a new bucketed ticket
+        near_exp = make_handoff_ticket("d:main", self.bot_token, ttl=300.0, now=t3)
+        with patch("bridge.webapp.directory.time.time", return_value=t3):
+            rotated = app._stable_directory_ticket("main", near_exp)
+        self.assertNotEqual(rotated, near_exp)
+
+        # 4) Manual sync_contacts mints a fresh ticket so updated avatars bypass stale browser cache
+        with patch("bridge.webapp.directory.time.time", return_value=t2):
+            async with self.http.post(
+                url, json={"initData": owner_init, "ticket": d1["ticket"], "action": "sync_contacts"},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                synced = await r.json()
+        self.assertNotEqual(synced["ticket"], d1["ticket"])
+
+        # 5) Directory avatar endpoint returns Cache-Control max-age=1800, ETag, and handles 304
+        async with self.http.post(url, json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            live_ticket = (await r.json())["ticket"]
+        av_url = f"{self.base}/directory/main/avatar/{FRIEND_L}?ticket={live_ticket}"
+        async with self.http.get(av_url) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Cache-Control"), "private, max-age=1800")
+            etag = r.headers.get("ETag")
+            self.assertTrue(etag and etag.startswith('"') and etag.endswith('"'))
+            self.assertEqual(await r.read(), AVATAR)
+
+        async with self.http.get(av_url, headers={"If-None-Match": etag}) as r:
+            self.assertEqual(r.status, 304)
+            self.assertEqual(r.headers.get("ETag"), etag)
+            self.assertEqual(r.headers.get("Cache-Control"), "private, max-age=1800")
+            self.assertEqual(await r.read(), b"")
+
+        async with self.http.get(av_url, headers={"If-None-Match": '"mismatch"'}) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), AVATAR)
+
+        # 6) Frontend HTML wires ticket/avatar persistence, warm direct mount, and unchanged-state skip
+        dir_html = load_text("directory.html")
+        for needle in (
+            "wxDirTicket:",
+            "wxDirAvatars:",
+            "isWarmAvatar",
+            "mountDirectAvatar",
+            "dirStateSignature",
+            "flushWarmAvatars",
+            "flushCachedDir",
+        ):
+            self.assertIn(needle, dir_html)
+        self.assertNotIn("backdrop-filter", dir_html)
+
 
 if __name__ == "__main__":
     unittest.main()

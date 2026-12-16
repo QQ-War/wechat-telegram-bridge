@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from functools import lru_cache
 import gzip
+import hashlib
 import json
 import logging
 import re
@@ -39,6 +40,8 @@ _ALPHA_RE = re.compile(r"[A-Za-z]")
 _LABEL_BATCH_MAX = 50
 _DIRECTORY_CACHE_TTL = 300.0
 _DIRECTORY_CACHE_SOFT_TTL = 60.0
+_DIRECTORY_TICKET_BUCKET_SECS = 600
+_DIRECTORY_TICKET_MIN_REMAIN = 600.0
 _DIRECTORY_DISK_KEY = "directory:v1"
 _DIRECTORY_DISK_FRESH_TTL = 120.0
 _DIRECTORY_DISK_STALE_TTL = 3600.0
@@ -709,6 +712,18 @@ class DirectoryWebMixin:
 
     def _directory_avatar_url(self, eid: str, uid: str, ticket: str) -> str:
         return f"{self.prefix}/directory/{quote(eid)}/avatar/{quote(uid, safe='')}?ticket={quote(ticket, safe='')}"
+
+    def _stable_directory_ticket(self, eid: str, incoming: str = "") -> str:
+        """Keep directory avatar URLs cache-stable across navigations/actions within a 10-minute bucket."""
+        bot_token = self.bridge.cfg.telegram.bot_token
+        token = f"d:{eid}"
+        now = time.time()
+        if incoming and verify_handoff_ticket(incoming, token, bot_token, now=now):
+            exp_s, _, _ = incoming.partition(".")
+            if exp_s.isdigit() and int(exp_s) - now >= _DIRECTORY_TICKET_MIN_REMAIN:
+                return incoming
+        bucket_now = float((int(now) // _DIRECTORY_TICKET_BUCKET_SECS) * _DIRECTORY_TICKET_BUCKET_SECS)
+        return make_handoff_ticket(token, bot_token, ttl=1800.0, now=bucket_now)
 
     def _build_group_inapp_url(self, room: str, *, signed: bool = False) -> str:
         url = self.group_link(room, signed=signed)
@@ -1416,13 +1431,19 @@ class DirectoryWebMixin:
         if got is None:
             return web.Response(status=204, headers={"Cache-Control": "no-store"})
         raw, content_type = got
+        etag = f'"{hashlib.sha256(raw).hexdigest()[:20]}"'
+        headers = {
+            "Cache-Control": "private, max-age=1800",
+            "ETag": etag,
+            "X-Content-Type-Options": "nosniff",
+        }
+        inm = (request.headers.get("If-None-Match") or "").strip()
+        if inm and (inm == etag or inm == "*"):
+            return web.Response(status=304, headers=headers)
         return web.Response(
             body=raw,
             content_type=content_type,
-            headers={
-                "Cache-Control": "private, max-age=300",
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers=headers,
         )
 
     async def _directory_data(self, request: web.Request) -> web.Response:
@@ -1448,9 +1469,12 @@ class DirectoryWebMixin:
             return web.json_response({"error": "微信尚未登录，请先在机器人私聊完成登录"}, status=503)
 
         self._mark_directory_used()
-        ticket = make_handoff_ticket(f"d:{eid}", self.bridge.cfg.telegram.bot_token)
-        use_signed = should_sign_inapp_nav(init_data, sig_in, self.bridge.cfg.telegram.bot_token)
         action = str(body.get("action") or "get").strip()
+        if action == "sync_contacts":
+            ticket = make_handoff_ticket(f"d:{eid}", self.bridge.cfg.telegram.bot_token, now=time.time())
+        else:
+            ticket = self._stable_directory_ticket(eid, ticket_in)
+        use_signed = should_sign_inapp_nav(init_data, sig_in, self.bridge.cfg.telegram.bot_token)
 
         try:
             if action == "get":

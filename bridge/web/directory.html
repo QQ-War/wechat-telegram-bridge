@@ -1138,13 +1138,17 @@
   }
 
   var DIR_CACHE_KEY = 'wxDirCache:' + eid;
+  var DIR_TICKET_KEY = 'wxDirTicket:' + eid;
+  var DIR_AVATAR_KEY = 'wxDirAvatars:' + eid;
   var DIR_CACHE_TTL_MS = 600000;
   var DIR_CACHE_MAX_ITEMS = 2500;
+  var DIR_AVATAR_MAX = 600;
   var LIST_BATCH_SIZE = 80;
   var MAIN_LAZY_THRESHOLD = 150;
   var MAIN_EAGER_ROWS = 100;
   var MAIN_ROW_EST_PX = 56;
   var cacheWriteTimer = null;
+  var pendingCacheSnap = null;
 
   function readCachedDir() {
     try {
@@ -1156,6 +1160,13 @@
       return obj.data;
     } catch (e) { return null; }
   }
+  function flushCachedDir() {
+    if (cacheWriteTimer) { clearTimeout(cacheWriteTimer); cacheWriteTimer = null; }
+    if (!pendingCacheSnap) return;
+    var snap = pendingCacheSnap;
+    pendingCacheSnap = null;
+    try { sessionStorage.setItem(DIR_CACHE_KEY, JSON.stringify(snap)); } catch (e) {}
+  }
   function writeCachedDir(data) {
     if (!data || !Array.isArray(data.friends)) return;
     if (cacheWriteTimer) { clearTimeout(cacheWriteTimer); cacheWriteTimer = null; }
@@ -1165,10 +1176,11 @@
       + (Array.isArray(data.wecom) ? data.wecom.length : 0)
       + (Array.isArray(data.blocked) ? data.blocked.length : 0);
     if (total > DIR_CACHE_MAX_ITEMS) {
+      pendingCacheSnap = null;
       try { sessionStorage.removeItem(DIR_CACHE_KEY); } catch (e) {}
       return;
     }
-    var snap = {
+    pendingCacheSnap = {
       ts: Date.now(),
       data: {
         friends: data.friends,
@@ -1185,14 +1197,10 @@
         counts: data.counts || {}
       }
     };
-    function commit() {
-      cacheWriteTimer = null;
-      try { sessionStorage.setItem(DIR_CACHE_KEY, JSON.stringify(snap)); } catch (e) {}
-    }
     if (typeof window.requestIdleCallback === 'function') {
-      window.requestIdleCallback(commit, {timeout: 1500});
+      window.requestIdleCallback(flushCachedDir, {timeout: 1500});
     } else {
-      cacheWriteTimer = setTimeout(commit, 0);
+      cacheWriteTimer = setTimeout(flushCachedDir, 0);
     }
   }
 
@@ -1210,6 +1218,79 @@
   var RETURN_KEY = 'wxDirReturnState:' + eid;
 
   var ticket = '';
+  try { ticket = sessionStorage.getItem(DIR_TICKET_KEY) || ''; } catch (e) {}
+  var warmAvatarTicket = '';
+  var warmAvatarUids = typeof Set === 'function' ? new Set() : null;
+  var warmAvatarSaveTimer = null;
+  (function loadWarmAvatars() {
+    if (!warmAvatarUids) return;
+    try {
+      var raw = sessionStorage.getItem(DIR_AVATAR_KEY);
+      if (!raw) return;
+      var obj = JSON.parse(raw);
+      if (!obj || typeof obj.t !== 'string' || !Array.isArray(obj.u)) return;
+      if (ticket && obj.t !== ticket) return;
+      warmAvatarTicket = obj.t;
+      for (var i = 0; i < obj.u.length; i++) {
+        if (typeof obj.u[i] === 'string' && obj.u[i]) warmAvatarUids.add(obj.u[i]);
+      }
+    } catch (e) {}
+  })();
+
+  function avatarUrlTicket(url) {
+    if (!url) return '';
+    var idx = url.indexOf('ticket=');
+    if (idx === -1) return '';
+    var val = url.slice(idx + 7);
+    var amp = val.indexOf('&');
+    if (amp !== -1) val = val.slice(0, amp);
+    try { return decodeURIComponent(val); } catch (e) { return val; }
+  }
+  function flushWarmAvatars() {
+    if (warmAvatarSaveTimer) { clearTimeout(warmAvatarSaveTimer); warmAvatarSaveTimer = null; }
+    if (!warmAvatarUids || !warmAvatarTicket) return;
+    try {
+      var arr = Array.from(warmAvatarUids);
+      if (arr.length > DIR_AVATAR_MAX) arr = arr.slice(-DIR_AVATAR_MAX);
+      sessionStorage.setItem(DIR_AVATAR_KEY, JSON.stringify({t: warmAvatarTicket, u: arr}));
+    } catch (e) {}
+  }
+  function scheduleSaveWarmAvatars() {
+    if (!warmAvatarUids || warmAvatarSaveTimer) return;
+    warmAvatarSaveTimer = setTimeout(flushWarmAvatars, 250);
+  }
+  function rememberWarmAvatar(url, uid) {
+    if (!warmAvatarUids || !url || !uid) return;
+    var t = avatarUrlTicket(url);
+    if (!t) return;
+    if (warmAvatarTicket && warmAvatarTicket !== t) warmAvatarUids.clear();
+    warmAvatarTicket = t;
+    if (warmAvatarUids.has(uid)) warmAvatarUids.delete(uid);
+    warmAvatarUids.add(uid);
+    if (warmAvatarUids.size > DIR_AVATAR_MAX) {
+      var oldest = warmAvatarUids.values().next().value;
+      if (oldest !== undefined) warmAvatarUids.delete(oldest);
+    }
+    scheduleSaveWarmAvatars();
+  }
+  function forgetWarmAvatar(url, uid) {
+    if (!warmAvatarUids || !uid) return;
+    var t = avatarUrlTicket(url);
+    if (t && warmAvatarTicket === t && warmAvatarUids.delete(uid)) {
+      scheduleSaveWarmAvatars();
+    }
+  }
+  function isWarmAvatar(url, uid) {
+    if (!warmAvatarUids || !url || !uid || !warmAvatarTicket) return false;
+    return warmAvatarUids.has(uid) && avatarUrlTicket(url) === warmAvatarTicket;
+  }
+  window.addEventListener('pagehide', function () {
+    flushCachedDir();
+    flushWarmAvatars();
+  });
+
+  var renderedStateSig = '';
+  var renderedPartial = false;
   var toastTimer = null;
   var azHudTimer = null;
   var activeAzLetter = '';
@@ -1250,15 +1331,20 @@
   function loadQueuedAvatar(box) {
     var src = box.dataset.avatar;
     var name = box.dataset.name || '';
+    var uid = box.dataset.uid || '';
     delete box.dataset.avatar;
+    delete box.dataset.uid;
     avatarActive++;
     var img = new Image();
     img.alt = name;
     img.decoding = 'async';
     img.onload = img.onerror = function (ev) {
-      if (ev && ev.type === 'load' && box.isConnected) {
-        box.textContent = '';
-        box.appendChild(img);
+      if (ev && ev.type === 'load') {
+        rememberWarmAvatar(src, uid);
+        if (box.isConnected) {
+          box.textContent = '';
+          box.appendChild(img);
+        }
       }
       avatarActive = Math.max(0, avatarActive - 1);
       pumpAvatars();
@@ -1500,6 +1586,24 @@
     return box;
   }
 
+  function mountDirectAvatar(box, url, name, uid, initial) {
+    var img = document.createElement('img');
+    img.alt = name || '';
+    img.loading = 'lazy';
+    img.decoding = 'async';
+    img.onload = function () {
+      rememberWarmAvatar(url, uid);
+    };
+    img.onerror = function () {
+      forgetWarmAvatar(url, uid);
+      if (img.parentNode) img.parentNode.removeChild(img);
+      if (!box.textContent) box.textContent = initial;
+    };
+    img.src = url;
+    box.textContent = '';
+    box.appendChild(img);
+  }
+
   function makeAvatar(url, name, uid) {
     var box = document.createElement('div');
     box.className = 'av-box';
@@ -1507,22 +1611,13 @@
     var initial = String(name || uid || '?').trim().slice(0, 1).toUpperCase();
     box.textContent = initial;
     if (url) {
-      if (avatarObserver) {
+      if (isWarmAvatar(url, uid) || !avatarObserver) {
+        mountDirectAvatar(box, url, name, uid, initial);
+      } else {
         box.dataset.avatar = url;
         box.dataset.name = name || '';
+        box.dataset.uid = uid || '';
         avatarObserver.observe(box);
-      } else {
-        var img = document.createElement('img');
-        img.alt = name || '';
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.onerror = function () {
-          if (img.parentNode) img.parentNode.removeChild(img);
-          if (!box.textContent) box.textContent = initial;
-        };
-        img.src = url;
-        box.textContent = '';
-        box.appendChild(img);
       }
     }
     return box;
@@ -1539,11 +1634,91 @@
     var data = null;
     try { data = await res.json(); } catch (e) {}
     if (!res.ok) throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
-    if (data && data.ticket) ticket = data.ticket;
+    if (data && data.ticket) {
+      ticket = data.ticket;
+      try { sessionStorage.setItem(DIR_TICKET_KEY, ticket); } catch (e) {}
+    }
     return data || {};
   }
 
-  function applyDirState(data) {
+  function hashMix(h, s) {
+    var str = String(s == null ? '' : s);
+    for (var i = 0; i < str.length; i++) {
+      h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+    }
+    return (h ^ 0x1f) >>> 0;
+  }
+
+  function dirStateSignature() {
+    var h1 = 2166136261;
+    var h2 = 33554467;
+    var i;
+    function mix(v) {
+      h1 = hashMix(h1, v);
+      h2 = Math.imul(h2 ^ h1, 2246822519) >>> 0;
+    }
+    mix(state.summaryGroups ? 1 : 0);
+    mix(state.labelsSupported ? 1 : 0);
+    mix(state.labelsRefreshPending ? 1 : 0);
+    mix(state.marksSupported ? 1 : 0);
+    mix(state.foldSupported ? 1 : 0);
+    var c = state.counts || {};
+    mix(c.friends || 0); mix(c.starred || 0); mix(c.blocked || 0);
+    mix(c.pendingRequests || 0); mix(c.chatsOnly || 0); mix(c.groups || 0);
+    mix(c.savedGroups || 0); mix(c.foldedGroups || 0); mix(c.labels || 0);
+    mix(c.oa || 0); mix(c.wecom || 0);
+    mix(state.labels.length);
+    for (i = 0; i < state.labels.length; i++) {
+      var lb = state.labels[i];
+      mix(lb.id); mix(lb.name); mix(lb.sortOrder); mix(lb.count);
+    }
+    mix(state.friends.length);
+    for (i = 0; i < state.friends.length; i++) {
+      var f = state.friends[i];
+      mix(f.id); mix(f.name); mix(f.remark); mix(f.nickname); mix(f.alias);
+      mix(f.letter); mix(f.chatsOnly ? 1 : 0); mix(f.starred ? 1 : 0);
+      mix(f.hasChat ? 1 : 0); mix(f.avatarUrl);
+      if (f.labelIds && f.labelIds.length) mix(f.labelIds.join(','));
+    }
+    mix(state.groups.length);
+    for (i = 0; i < state.groups.length; i++) {
+      var g = state.groups[i];
+      mix(g.id); mix(g.name); mix(g.remark); mix(g.memberCount);
+      mix(g.savedToContacts ? 1 : 0); mix(g.isWecom ? 1 : 0);
+      mix(g.muted ? 1 : 0); mix(g.folded ? 1 : 0);
+      mix(g.hasChat ? 1 : 0); mix(g.avatarUrl);
+    }
+    mix(state.officialAccounts.length);
+    for (i = 0; i < state.officialAccounts.length; i++) {
+      var o = state.officialAccounts[i];
+      mix(o.id); mix(o.name); mix(o.hasChat ? 1 : 0); mix(o.avatarUrl);
+    }
+    mix(state.wecom.length);
+    for (i = 0; i < state.wecom.length; i++) {
+      var w = state.wecom[i];
+      mix(w.id); mix(w.name); mix(w.remark); mix(w.company);
+      mix(w.starred ? 1 : 0); mix(w.hasChat ? 1 : 0); mix(w.avatarUrl);
+    }
+    mix(state.blocked.length);
+    for (i = 0; i < state.blocked.length; i++) {
+      var b = state.blocked[i];
+      mix(b.id); mix(b.name); mix(b.remark); mix(b.alias); mix(b.company);
+      mix(b.isWecom ? 1 : 0); mix(b.starred ? 1 : 0);
+      mix(b.hasChat ? 1 : 0); mix(b.avatarUrl);
+    }
+    return [
+      state.friends.length,
+      state.groups.length,
+      state.labels.length,
+      state.officialAccounts.length,
+      state.wecom.length,
+      state.blocked.length,
+      h1.toString(16),
+      h2.toString(16)
+    ].join(':');
+  }
+
+  function applyDirState(data, skipCacheWrite) {
     if (Array.isArray(data.friends)) state.friends = data.friends;
     if (Array.isArray(data.groups)) state.groups = data.groups;
     if (typeof data.summaryGroups === 'boolean') state.summaryGroups = data.summaryGroups;
@@ -1566,10 +1741,12 @@
     if (typeof data.pendingRequests === 'number') {
       state.counts.pendingRequests = data.pendingRequests;
     }
-    if (Array.isArray(data.friends) && !data.pending) writeCachedDir(data);
+    if (!skipCacheWrite && Array.isArray(data.friends) && !data.pending) writeCachedDir(data);
   }
 
   function saveReturnState() {
+    flushCachedDir();
+    flushWarmAvatars();
     try {
       sessionStorage.setItem(RETURN_KEY, JSON.stringify({
         view: state.view,
@@ -1930,14 +2107,17 @@
     if (directoryLoading) return;
     directoryLoading = true;
     var hadCache = false;
+    var wasRendered = !state.loading && !state.error && !!renderedStateSig;
     if (!silent) {
       var cached = readCachedDir();
       if (cached) {
         hadCache = true;
-        applyDirState(cached);
+        applyDirState(cached, true);
         state.loading = false;
         state.error = '';
+        state.partial = false;
         render();
+        wasRendered = true;
         if (pendingScrollY !== null) {
           var sy0 = pendingScrollY;
           pendingScrollY = null;
@@ -1963,6 +2143,7 @@
             state.partial = true;
             hadCache = true;
             render();
+            wasRendered = true;
           } else {
             state.partial = true;
             var pb = document.getElementById('partialNotice');
@@ -1971,18 +2152,28 @@
         }
         await new Promise(function (resolve) { setTimeout(resolve, 500); });
       }
+      var prevRenderedPartial = renderedPartial;
+      var prevRenderedSig = renderedStateSig;
       state.partial = false;
       var keepY = (silent || hadCache) ? (window.scrollY || 0) : null;
       applyDirState(data);
       state.loading = false;
       state.error = '';
-      if (!hadCache || modalMask.hidden) render();
-      if (pendingScrollY !== null) {
-        var sy = pendingScrollY;
+      var nextSig = dirStateSignature();
+      var unchanged = wasRendered && !prevRenderedPartial && prevRenderedSig && nextSig === prevRenderedSig;
+      if (!unchanged && (!hadCache || modalMask.hidden)) {
+        render();
+        if (pendingScrollY !== null) {
+          var sy = pendingScrollY;
+          pendingScrollY = null;
+          setTimeout(function () { window.scrollTo(0, sy); }, 20);
+        } else if (keepY !== null && keepY > 0) {
+          window.scrollTo(0, keepY);
+        }
+      } else if (pendingScrollY !== null) {
+        var sy2 = pendingScrollY;
         pendingScrollY = null;
-        setTimeout(function () { window.scrollTo(0, sy); }, 20);
-      } else if (keepY !== null && keepY > 0) {
-        window.scrollTo(0, keepY);
+        setTimeout(function () { window.scrollTo(0, sy2); }, 20);
       }
     } catch (e) {
       if (!silent && !hadCache) {
@@ -3902,6 +4093,8 @@
         mainEl.insertBefore(notice, mainEl.firstChild);
       }
     }
+    renderedStateSig = dirStateSignature();
+    renderedPartial = !!state.partial;
   }
 
   // Initial state restoration (supports returning from Contact Profile or Group Info)
