@@ -431,7 +431,7 @@ class StickerAndMemTests(unittest.TestCase):
         fake_mod = SimpleNamespace(LottieAnimation=SimpleNamespace(from_data=lambda _s: FakeAnim()))
         with mock.patch.dict(sys.modules, {"rlottie_python": fake_mod}):
             out = stickers.tgs_to_wechat_gif(tgs, None)
-        self.assertTrue(out.startswith((b"GIF87a", b"GIF89a")))
+        self.assertTrue(out.startswith(stickers.PNG_MAGIC))
         self.assertEqual(events, [("cache", 0), ("destroy",)])
 
     def test_mem_trim_rate_limiting(self):

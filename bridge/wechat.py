@@ -2817,14 +2817,6 @@ def _log_media_download_failure(mid: str, job: dict) -> None:
         log.info("WeChat media download failure diagnostics for %s: %s", mid, ", ".join(parts))
 
 
-def _log_voice_download_failure(mid: str, job: dict) -> None:
-    """Log non-secret voiceDownloadFailure diagnostics attached by agent-wechat >= 3.1.0."""
-    res = job.get("result")
-    diag = res.get("voiceDownloadFailure") if isinstance(res, dict) else None
-    if isinstance(diag, dict) and diag:
-        log.info("WeChat voice download failure diagnostics for %s: %s", mid, diag)
-
-
 def _range_start(content_range: str | None) -> int | None:
     m = re.match(r"^\s*bytes\s+(\d+)-\d+/(?:\d+|\*)\s*$", content_range or "")
     return int(m.group(1)) if m else None

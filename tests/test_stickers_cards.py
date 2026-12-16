@@ -235,17 +235,24 @@ class StickerForwardingTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         import re
         from PIL import Image
 
-        def extract_gif(content_type: str, body: bytes) -> Image.Image:
+        def extract_upload(content_type: str, body: bytes) -> tuple[str, str, Image.Image]:
             m = re.search(r"boundary=([^\s;]+)", content_type)
             assert m, content_type
             boundary = m.group(1).encode()
             for part in body.split(b"--" + boundary):
                 if b"\r\n\r\n" in part:
-                    _, payload = part.split(b"\r\n\r\n", 1)
+                    hdr_raw, payload = part.split(b"\r\n\r\n", 1)
                     payload = payload.rstrip(b"\r\n")
-                    if payload.startswith(b"GIF8"):
-                        return Image.open(io.BytesIO(payload))
-            raise AssertionError("GIF payload not found in multipart upload")
+                    if payload.startswith((b"GIF8", b"\x89PNG\r\n\x1a\n")):
+                        hdr = hdr_raw.decode("utf-8", errors="replace")
+                        fn_m = re.search(r'filename="([^"]+)"', hdr)
+                        ct_m = re.search(r"Content-Type:\s*([^\r\n]+)", hdr, re.I)
+                        return (
+                            ct_m.group(1).strip() if ct_m else "",
+                            fn_m.group(1) if fn_m else "",
+                            Image.open(io.BytesIO(payload)),
+                        )
+            raise AssertionError("Sticker payload not found in multipart upload")
 
         self.daemon.add_thread("wxid_bob", "Bob")
         self.b.store.link("wxid_bob", -1003, "Bob")
@@ -263,11 +270,13 @@ class StickerForwardingTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
                 file=SimpleNamespace(size=len(payload), mime_type=mime, name=f"s{ext}", ext=ext),
                 media=types.MessageMediaDocument(), download_media=dl))
 
-        # 512px static WebP, 384px animated TGS
+        # 512px static WebP -> PNG, 384px animated TGS -> GIF
         await self.b.on_tg_message(make_ev(8201, webp, "image/webp", ".webp"))
-        self.assertEqual(extract_gif(*self.daemon.uploads[-1]).size, (512, 512))
+        mime1, fn1, im1 = extract_upload(*self.daemon.uploads[-1])
+        self.assertEqual((mime1, fn1, im1.format, im1.size), ("image/png", "sticker.png", "PNG", (512, 512)))
         await self.b.on_tg_message(make_ev(8202, tgs, "application/x-tgsticker", ".tgs"))
-        self.assertEqual(extract_gif(*self.daemon.uploads[-1]).size, (384, 384))
+        mime2, fn2, im2 = extract_upload(*self.daemon.uploads[-1])
+        self.assertEqual((mime2, fn2, im2.format, im2.size), ("image/gif", "sticker.gif", "GIF", (384, 384)))
 
     async def test_sticker_that_cannot_be_downloaded_says_why(self):
         self.daemon.add_thread("wxid_bob", "Bob")
@@ -713,33 +722,66 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
     def assertColor(self, got, want):
         self.assertTrue(all(abs(a - b) <= 12 for a, b in zip(got, want)), f"{got} != {want}")
 
-    async def test_bridge_sends_sticker_as_native_gif(self):
+    async def test_bridge_sends_static_sticker_as_png_and_animated_as_gif(self):
         b = Bridge.__new__(Bridge)
         b.max_media = 50 * 1048576
+
+        # Static WebP -> image/png (sticker.png)
         data = self.webp()
 
-        async def download_media(file=None):
+        async def download_webp(file=None):
             return data
         msg = SimpleNamespace(file=SimpleNamespace(size=len(data), mime_type="image/webp", name=None, ext=".webp"),
-                              sticker=True, photo=None, download_media=download_media)
+                              sticker=True, photo=None, download_media=download_webp)
         kind, media = await b._tg_media(msg)
-        self.assertEqual((kind, media.mime, media.filename), ("sticker", "image/gif", "sticker.gif"))
-        self.assertTrue(media.data.startswith(b"GIF8"))
+        self.assertEqual((kind, media.mime, media.filename), ("sticker", "image/png", "sticker.png"))
+        self.assertTrue(media.data.startswith(self.stickers.PNG_MAGIC))
+
+        # Animated TGS -> image/gif (sticker.gif)
+        tgs = self.tgs()
+
+        async def download_tgs(file=None):
+            return tgs
+        msg_anim = SimpleNamespace(
+            file=SimpleNamespace(size=len(tgs), mime_type="application/x-tgsticker", name=None, ext=".tgs"),
+            sticker=True, photo=None, download_media=download_tgs,
+        )
+        kind_a, media_a = await b._tg_media(msg_anim)
+        self.assertEqual((kind_a, media_a.mime, media_a.filename), ("sticker", "image/gif", "sticker.gif"))
+        self.assertTrue(media_a.data.startswith(b"GIF8"))
 
     async def test_to_wechat_sticker_preserves_alpha_and_limits(self):
         import io
         from unittest import mock
         from PIL import Image
 
-        # Static WebP -> <=512px transparent GIF (keeps native 512x512 Telegram resolution)
-        kind, gif = await self.stickers.to_wechat_sticker(self.webp(), "image/webp")
+        # Static WebP -> <=512px RGBA PNG preserving native 512x512 resolution and full 8-bit soft alpha
+        kind, png = await self.stickers.to_wechat_sticker(self.webp(), "image/webp")
         self.assertEqual(kind, "sticker")
-        self.assertLessEqual(len(gif), self.stickers.WX_STICKER_MAX_BYTES)
-        im = Image.open(io.BytesIO(gif))
-        self.assertEqual((im.format, im.size), ("GIF", (512, 512)))
+        self.assertLessEqual(len(png), self.stickers.WX_STICKER_MAX_BYTES)
+        im = Image.open(io.BytesIO(png))
+        self.assertEqual((im.format, im.size), ("PNG", (512, 512)))
         rgba = im.convert("RGBA")
         self.assertEqual(rgba.getpixel((5, 5))[3], 0)
         self.assertColor(rgba.getpixel((256, 256))[:3], (255, 0, 0))
+
+        # Soft semi-transparent edges (1..254 alpha) survive verbatim in lossless static PNG,
+        # while alpha==0 pixels have hidden RGB cleared to (0, 0, 0, 0).
+        grad = Image.new("RGBA", (64, 64), (99, 88, 77, 0))
+        samples = [(10, 20, 30, 1), (40, 50, 60, 64), (70, 80, 90, 127),
+                   (100, 110, 120, 128), (130, 140, 150, 200), (200, 210, 220, 255)]
+        for idx, px in enumerate(samples):
+            grad.putpixel((idx + 1, 10), px)
+        gbuf = io.BytesIO()
+        grad.save(gbuf, "WEBP", lossless=True)
+        kind_g, png_g = await self.stickers.to_wechat_sticker(gbuf.getvalue(), "image/webp")
+        self.assertEqual(kind_g, "sticker")
+        gim_soft = Image.open(io.BytesIO(png_g))
+        self.assertEqual(gim_soft.format, "PNG")
+        soft_rgba = gim_soft.convert("RGBA")
+        self.assertEqual(soft_rgba.getpixel((0, 0)), (0, 0, 0, 0))
+        for idx, want in enumerate(samples):
+            self.assertEqual(soft_rgba.getpixel((idx + 1, 10)), want)
 
         # Animated .tgs -> <=384px multi-frame transparent GIF (both with and without ffmpeg)
         for use_ffmpeg in (True, False):
@@ -781,7 +823,7 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         from PIL import Image
 
         still = lambda v: {"a": 0, "k": v}
-        # 512x256 non-square white shape at 55% opacity (alpha >= 128 -> opaque in GIF, must stay white not grey)
+        # 512x256 non-square white shape at 55% opacity -> collapsed static PNG keeps white RGB AND ~55% alpha
         lottie = {"v": "5.5.2", "fr": 30, "ip": 0, "op": 20, "w": 512, "h": 256, "layers": [{
             "ty": 4, "ip": 0, "op": 20, "st": 0,
             "ks": {"o": still(55), "p": still([256, 128, 0]), "a": still([0, 0, 0]), "s": still([100, 100, 100]),
@@ -794,14 +836,17 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
             ]}],
         }]}
         tgs_bytes = gzip.compress(json.dumps(lottie).encode())
-        kind, gif = await self.stickers.to_wechat_sticker(tgs_bytes, "application/x-tgsticker")
+        kind, png = await self.stickers.to_wechat_sticker(tgs_bytes, "application/x-tgsticker")
         self.assertEqual(kind, "sticker")
-        gim = Image.open(io.BytesIO(gif))
-        # All frames are identical -> collapses to 1 static frame at 512px preserving 2:1 aspect ratio.
-        self.assertEqual(gim.size, (512, 256))
-        rgba = gim.convert("RGBA")
+        pim = Image.open(io.BytesIO(png))
+        # All frames are identical -> collapses to 1 static PNG at 512px preserving 2:1 aspect ratio & soft alpha.
+        self.assertEqual((pim.format, pim.size), ("PNG", (512, 256)))
+        rgba = pim.convert("RGBA")
         self.assertEqual(rgba.getpixel((5, 5))[3], 0)
-        self.assertColor(rgba.getpixel((256, 128))[:3], (255, 255, 255))
+        center = rgba.getpixel((256, 128))
+        self.assertColor(center[:3], (255, 255, 255))
+        self.assertGreaterEqual(center[3], 115)
+        self.assertLessEqual(center[3], 165)
 
     async def test_animated_webp_resamples_fps_and_preserves_384px_quality(self):
         import io
@@ -1339,7 +1384,7 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(wdurs[0], 450)
         self.assertEqual(wim.convert("RGBA").getpixel((5, 5))[3], 0)
 
-        # 1) Static 1-frame .tgs -> 512px transparent GIF
+        # 1) Static 1-frame .tgs -> 512px RGBA PNG
         still = lambda v: {"a": 0, "k": v}
         one_frame_tgs = gzip.compress(json.dumps({
             "v": "5.5.2", "fr": 30, "ip": 0, "op": 1, "w": 512, "h": 512, "layers": [{
@@ -1354,9 +1399,10 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
                 ]}],
             }],
         }).encode())
-        kind_s, static_tgs_gif = await self.stickers.to_wechat_sticker(one_frame_tgs, "application/x-tgsticker")
+        kind_s, static_tgs_png = await self.stickers.to_wechat_sticker(one_frame_tgs, "application/x-tgsticker")
         self.assertEqual(kind_s, "sticker")
-        self.assertEqual(Image.open(io.BytesIO(static_tgs_gif)).size, (512, 512))
+        static_im = Image.open(io.BytesIO(static_tgs_png))
+        self.assertEqual((static_im.format, static_im.size), ("PNG", (512, 512)))
 
         # 2) Animated .tgs with static first half (0..14) + moving second half (15..23) at 24fps (1000ms)
         still = lambda v: {"a": 0, "k": v}
@@ -1460,7 +1506,9 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         cache = self.stickers.StickerDiskCache(cache_dir, max_bytes=10 * 1024 * 1024)
         webp = self.webp()
         k1, out1 = await self.stickers.to_wechat_sticker(webp, "image/webp", cache=cache)
+        self.assertTrue(out1.startswith(self.stickers.PNG_MAGIC))
         self.assertEqual(Image.open(io.BytesIO(out1)).size, (512, 512))
+        self.assertTrue(any(p.suffix == ".bin" for p in cache_dir.iterdir()))
         with mock.patch.object(self.stickers, "webp_to_wechat_gif", side_effect=AssertionError("cache miss")):
             k2, out2 = await self.stickers.to_wechat_sticker(webp, "image/webp", cache=cache)
         self.assertEqual((k1, out1), (k2, out2))
@@ -1471,18 +1519,71 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(k_legacy, "sticker")
         self.assertEqual(Image.open(io.BytesIO(out_legacy)).size, (240, 240))
 
-        # 2) LRU eviction keeps newest entries within max_bytes budget
-        small_cache = self.stickers.StickerDiskCache(Path(self.tmp.name, "slru"), max_bytes=220)
+        # 2) LRU eviction keeps newest entries within max_bytes budget and prunes legacy .gif files
+        slru_dir = Path(self.tmp.name, "slru")
+        slru_dir.mkdir(parents=True, exist_ok=True)
+        legacy_gif = slru_dir / "v4_legacy.gif"
+        legacy_gif.write_bytes(b"L" * 80)
+        os.utime(legacy_gif, (time.time() - 60, time.time() - 60))
+        small_cache = self.stickers.StickerDiskCache(slru_dir, max_bytes=220)
         small_cache.put("old", b"G" * 100)
         os.utime(small_cache._path_for("old"), (time.time() - 30, time.time() - 30))
         small_cache.put("mid", b"M" * 100)
         os.utime(small_cache._path_for("mid"), (time.time() - 20, time.time() - 20))
+        self.assertFalse(legacy_gif.exists())
         # Touching "old" makes "mid" the least recently used entry
         self.assertEqual(small_cache.get("old"), b"G" * 100)
         small_cache.put("new", b"N" * 100)
         self.assertEqual(small_cache.get("old"), b"G" * 100)
         self.assertIsNone(small_cache.get("mid"))
         self.assertEqual(small_cache.get("new"), b"N" * 100)
+
+    async def test_static_png_size_fallback_and_conversion_logs(self):
+        import io
+        import os
+        from unittest import mock
+        from PIL import Image
+
+        # 1) High-entropy 512x512 RGBA (>1 MiB lossless PNG) steps down to 256-color RGBA PNG with tRNS
+        noisy = Image.frombytes("RGBA", (512, 512), os.urandom(512 * 512 * 4))
+        self.assertGreater(len(self.stickers._save_png_bytes(noisy)), self.stickers.WX_STICKER_MAX_BYTES)
+        out_pal = self.stickers._encode_static_rgba_to_png(noisy, 512, self.stickers.WX_STICKER_FAST_BYTES, None)
+        self.assertLessEqual(len(out_pal), self.stickers.WX_STICKER_MAX_BYTES)
+        self.assertEqual(self.stickers.wechat_sticker_media_info(out_pal), ("image/png", "sticker.png"))
+        pim = Image.open(io.BytesIO(out_pal))
+        self.assertEqual((pim.format, pim.size, pim.mode), ("PNG", (512, 512), "P"))
+        self.assertIn("transparency", pim.info)
+
+        # 2) If even downscaled PNGs exceed 1 MiB, falls back cleanly to transparent GIF
+        with mock.patch.object(
+            self.stickers, "_save_png_bytes", return_value=b"\x89PNG\r\n\x1a\n" + b"x" * (self.stickers.WX_STICKER_MAX_BYTES + 1),
+        ):
+            out_gif = self.stickers._encode_static_rgba_to_png(
+                Image.new("RGBA", (128, 128), (255, 0, 0, 255)), 512, self.stickers.WX_STICKER_FAST_BYTES, None,
+            )
+        self.assertTrue(out_gif.startswith(b"GIF8"))
+        self.assertEqual(self.stickers.wechat_sticker_media_info(out_gif), ("image/gif", "sticker.gif"))
+
+        # 3) 1-frame static GIF via gif_to_wechat_sticker also outputs PNG
+        gbuf = io.BytesIO()
+        Image.new("RGBA", (128, 128), (20, 120, 255, 255)).save(gbuf, "GIF")
+        kind_g1, out_g1 = await self.stickers.gif_to_wechat_sticker(gbuf.getvalue(), "image/gif")
+        self.assertEqual(kind_g1, "sticker")
+        self.assertEqual(self.stickers.wechat_sticker_media_info(out_g1), ("image/png", "sticker.png"))
+
+        # 4) Conversion log reports actual format: PNG (no frame count) vs GIF (with frame count)
+        with self.assertLogs("stickers", "INFO") as logs_png:
+            await self.stickers.to_wechat_sticker(self.webp(), "image/webp")
+        joined_png = "\n".join(logs_png.output)
+        self.assertIn("-> 512x512 PNG (", joined_png)
+        self.assertNotIn("GIF", joined_png)
+        self.assertNotIn("frames", joined_png)
+
+        with self.assertLogs("stickers", "INFO") as logs_gif:
+            await self.stickers.to_wechat_sticker(self.tgs(), "application/x-tgsticker")
+        joined_gif = "\n".join(logs_gif.output)
+        self.assertIn("-> 384x384 GIF (", joined_gif)
+        self.assertIn("frames", joined_gif)
 
     async def test_transparent_animation_with_full_bleed_flash_frame_preserves_transparency(self):
         import io

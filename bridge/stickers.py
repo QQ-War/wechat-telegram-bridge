@@ -1,8 +1,8 @@
 """Bidirectional sticker conversion between Telegram and WeChat.
 
 Telegram -> WeChat (native sticker, type=47):
-  - static stickers (.webp, 1-frame .tgs) -> <= 512px <= 1 MB transparent GIF
-  - animated stickers (.tgs/.webm/.webp) & GIFs -> <= 384px <= 1 MB transparent GIF
+  - static stickers (.webp, 1-frame .tgs, 1-frame .gif) -> <= 512px <= 1 MB RGBA PNG (full alpha kept)
+  - animated stickers (.tgs/.webm/.webp) & GIFs         -> <= 384px <= 1 MB transparent GIF
 
 WeChat -> Telegram (native Telegram sticker):
   - static images / 1-frame WXGF     -> 512 px RGBA .webp
@@ -82,8 +82,9 @@ async def run_in_media_executor(fn: Callable, *args):
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(get_media_executor(), fn, *args)
 
-STICKER_CACHE_VERSION = 4
+STICKER_CACHE_VERSION = 5
 STICKER_CACHE_MAX_BYTES = 100 * 1024 * 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 WX_STICKER_SIZE = 384
 WX_STICKER_STATIC_SIZE = 512
@@ -93,10 +94,22 @@ WX_STICKER_MAX_FRAMES = 200
 WX_STICKER_MAX_SECONDS = 9.5
 
 
+def wechat_sticker_media_info(data: bytes) -> tuple[str, str]:
+    """Return `(mime, filename)` for converted WeChat sticker bytes (`image/png` for static, `image/gif` for animated)."""
+    if data.startswith(PNG_MAGIC):
+        return "image/png", "sticker.png"
+    return "image/gif", "sticker.gif"
+
+
 def default_fast_bytes(max_edge: int = WX_STICKER_SIZE) -> int:
     """Return the early-stop byte budget for WeChat sticker GIF encoding."""
     del max_edge
     return WX_STICKER_FAST_BYTES
+
+
+def _static_png_edges(max_edge: int) -> tuple[int, ...]:
+    fallbacks = (384, 288, 192)
+    return (max_edge, *(edge for edge in fallbacks if edge < max_edge))
 
 
 def _static_attempts(max_edge: int) -> tuple[tuple[int, int], ...]:
@@ -745,8 +758,34 @@ def _rgba_to_transparent_gif_pillow(frames: list[tuple[Image.Image, int]], max_e
 
 
 _ALPHA_KEEP_LUT = [0 if a < 128 else 255 for a in range(256)]
+_ZERO_ALPHA_KEEP_LUT = [0 if a == 0 else 255 for a in range(256)]
 _OPAQUE_ALPHA_TABLE = bytes(range(128, 256))
 _GIFSICLE_MAX_INPUT_BYTES = int(WX_STICKER_MAX_BYTES * 1.32)
+
+
+def _clean_png_rgba(im: Image.Image) -> Image.Image:
+    """Prepare a still sticker for PNG: RGB when opaque, or RGBA with only alpha==0 RGB zeroed.
+
+    Preserves every semi-transparent pixel (`1 <= alpha <= 254`) untouched so soft edges,
+    anti-aliasing, and drop shadows survive intact on WeChat (`agent-wechat >= 4.9.0`, #1284).
+    """
+    _ensure_pil()
+    rgba = im if im.mode == "RGBA" else im.convert("RGBA")
+    alpha = rgba.getchannel("A")
+    lo, _ = alpha.getextrema()
+    if lo == 255:
+        return rgba.convert("RGB")
+    if lo > 0:
+        return rgba
+    clean = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+    clean.paste(rgba, mask=alpha.point(_ZERO_ALPHA_KEEP_LUT))
+    return clean
+
+
+def _save_png_bytes(im: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    im.save(buf, "PNG", optimize=True, compress_level=9)
+    return buf.getvalue()
 
 
 def _clean_rgba_alpha(im: Image.Image) -> Image.Image:
@@ -1020,6 +1059,29 @@ def _encode_static_rgba_to_gif(im: Image.Image, max_edge: int, fast_bytes: int, 
     return out
 
 
+def _encode_static_rgba_to_png(im: Image.Image, max_edge: int, fast_bytes: int, gifsicle: str | None) -> bytes:
+    """Encode a single RGBA frame into a <=max_edge <=1MB PNG keeping full 8-bit alpha.
+
+    Steps from lossless RGB/RGBA PNG to indexed 256-color RGBA PNG (multi-level `tRNS` alpha) and smaller
+    edges if needed, falling back to transparent GIF only if even a downscaled PNG exceeds 1 MiB.
+    """
+    _ensure_pil()
+    src = im if im.mode == "RGBA" else im.convert("RGBA")
+    for edge in _static_png_edges(max_edge):
+        scaled = src
+        if max(scaled.size) > edge:
+            w, h = _fit_size(scaled.size[0], scaled.size[1], edge)
+            scaled = _resize_rgba(scaled, w, h)
+        prepared = _clean_png_rgba(scaled)
+        out = _save_png_bytes(prepared)
+        if len(out) <= WX_STICKER_MAX_BYTES:
+            return out
+        pal_png = _save_png_bytes(prepared.quantize(colors=256, method=Image.Quantize.FASTOCTREE))
+        if len(pal_png) <= WX_STICKER_MAX_BYTES:
+            return pal_png
+    return _encode_static_rgba_to_gif(src, max_edge, fast_bytes, gifsicle)
+
+
 def _encode_rgba_attempts_to_gif(
     attempts: tuple[tuple[int, float, int, str, str], ...],
     duration: float,
@@ -1035,6 +1097,7 @@ def _encode_rgba_attempts_to_gif(
     max_diff_thresh: int = 4,
     rms_thresh: float = 0.6,
     precleaned_size: tuple[int, int] | None = None,
+    load_static_frame: Callable[[int, int, int], Image.Image] | None = None,
 ) -> bytes:
     """Encode an RGBA animation using target-edge-first quality preservation, still-frame merging, and fast convergence."""
     pil_cache: dict[tuple[int, int, int], Image.Image] = {}
@@ -1076,13 +1139,15 @@ def _encode_rgba_attempts_to_gif(
         # Lottie exports of static stickers often use ip=0, op=1 (totalframe=2 in rlottie) or identical frames.
         if best is None and len(kept_pils) == 1:
             static_edge = max(edge, static_max_edge or edge)
-            if static_edge > edge:
-                sw, sh = size_for_edge(static_edge)
+            sw, sh = size_for_edge(static_edge)
+            if load_static_frame is not None:
+                static_im = load_static_frame(kept_indices[0], sw, sh)
+            elif static_edge > edge:
                 static_im = load_frame(kept_indices[0], sw, sh)
             else:
                 static_im = kept_pils[0]
             eff_static_fast = default_fast_bytes(static_edge) if fast_bytes is None else fast_bytes
-            return _encode_static_rgba_to_gif(static_im, static_edge, eff_static_fast, gifsicle)
+            return _encode_static_rgba_to_png(static_im, static_edge, eff_static_fast, gifsicle)
         spec = (w, h, tuple(kept_indices), tuple(kept_cs), colors, stats_mode, dither)
         if spec in seen:
             continue
@@ -1130,7 +1195,7 @@ def webp_to_wechat_gif(
         if n_frames <= 1:
             im.load()
             eff_fast = default_fast_bytes(static_max_edge) if fast_bytes is None else fast_bytes
-            return _encode_static_rgba_to_gif(im, static_max_edge, eff_fast, gifsicle)
+            return _encode_static_rgba_to_png(im, static_max_edge, eff_fast, gifsicle)
 
         orig_w, orig_h = im.size
         base_w, base_h = _fit_size(orig_w, orig_h, max_edge)
@@ -1157,6 +1222,13 @@ def webp_to_wechat_gif(
                 return _resize_rgba(raw_im, w, h)
         return _resize_rgba(src_frames[idx], w, h)
 
+    def load_static_uncleaned(idx: int, w: int, h: int) -> Image.Image:
+        with Image.open(io.BytesIO(data)) as raw_im:
+            if idx:
+                raw_im.seek(idx)
+            raw_im.load()
+            return _resize_rgba(raw_im, w, h)
+
     duration = max(0.05, acc / 1000.0)
     src_fps = len(src_frames) / duration
     return _encode_rgba_attempts_to_gif(
@@ -1174,6 +1246,7 @@ def webp_to_wechat_gif(
         fast_bytes=fast_bytes,
         static_max_edge=static_max_edge,
         precleaned_size=(base_w, base_h),
+        load_static_frame=load_static_uncleaned,
     )
 
 
@@ -1200,7 +1273,7 @@ def tgs_to_wechat_gif(
             w, h = _tgs_size(anim, static_max_edge)
             frame = _render_tgs_rgba(anim, 0, w, h)
             eff_fast = default_fast_bytes(static_max_edge) if fast_bytes is None else fast_bytes
-            return _encode_static_rgba_to_gif(frame, static_max_edge, eff_fast, gifsicle)
+            return _encode_static_rgba_to_png(frame, static_max_edge, eff_fast, gifsicle)
 
         duration = min(WX_STICKER_MAX_SECONDS, total / src_fps)
         usable_src_frames = max(1, min(total, round(duration * src_fps)))
@@ -1238,6 +1311,7 @@ def tgs_to_wechat_gif(
             fast_bytes=fast_bytes,
             static_max_edge=static_max_edge,
             precleaned_size=(base_w, base_h),
+            load_static_frame=lambda idx, w, h: _render_tgs_rgba(anim, lottie_indices[idx], w, h),
         )
     finally:
         try:
@@ -1492,7 +1566,7 @@ def gif_media_to_wechat_gif(
 
 
 class StickerDiskCache:
-    """Bounded on-disk LRU cache mapping Telegram media digests to converted WeChat sticker GIFs."""
+    """Bounded on-disk LRU cache mapping Telegram media digests to converted WeChat stickers (PNG/GIF)."""
 
     def __init__(self, root: str | os.PathLike[str], max_bytes: int = STICKER_CACHE_MAX_BYTES):
         self.root = Path(root)
@@ -1500,7 +1574,7 @@ class StickerDiskCache:
 
     def _path_for(self, key: str) -> Path:
         digest = hashlib.sha256(f"v{STICKER_CACHE_VERSION}:{key}".encode("utf-8")).hexdigest()[:32]
-        return self.root / f"v{STICKER_CACHE_VERSION}_{digest}.gif"
+        return self.root / f"v{STICKER_CACHE_VERSION}_{digest}.bin"
 
     def get(self, key: str) -> bytes | None:
         if self.max_bytes <= 0:
@@ -1522,7 +1596,7 @@ class StickerDiskCache:
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             dst = self._path_for(key)
-            fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".gif", dir=self.root)
+            fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".bin", dir=self.root)
             try:
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
@@ -1542,7 +1616,7 @@ class StickerDiskCache:
             entries: list[tuple[int, int, Path]] = []
             total = 0
             for p in self.root.iterdir():
-                if not p.is_file() or p.suffix != ".gif" or p.name.startswith(".tmp-"):
+                if not p.is_file() or p.suffix not in (".bin", ".gif", ".png") or p.name.startswith(".tmp-"):
                     continue
                 try:
                     st = p.stat()
@@ -1588,9 +1662,15 @@ async def _run_wechat_sticker_convert(
         try:
             _ensure_pil()
             with Image.open(io.BytesIO(out)) as gim:
-                log.info("Converted %s %s (%d B) -> %dx%d GIF (%d frames, %d B) in %.2fs",
-                         mime, label, len(data), gim.size[0], gim.size[1], getattr(gim, "n_frames", 1),
-                         len(out), time.monotonic() - t0)
+                fmt = (gim.format or ("PNG" if out.startswith(PNG_MAGIC) else "GIF")).upper()
+                if fmt == "PNG":
+                    log.info("Converted %s %s (%d B) -> %dx%d PNG (%d B) in %.2fs",
+                             mime, label, len(data), gim.size[0], gim.size[1],
+                             len(out), time.monotonic() - t0)
+                else:
+                    log.info("Converted %s %s (%d B) -> %dx%d %s (%d frames, %d B) in %.2fs",
+                             mime, label, len(data), gim.size[0], gim.size[1], fmt,
+                             getattr(gim, "n_frames", 1), len(out), time.monotonic() - t0)
         except Exception:
             pass
         return "sticker", out
@@ -1611,7 +1691,7 @@ async def to_wechat_sticker(
     static_max_edge: int = WX_STICKER_STATIC_SIZE,
     fast_bytes: int | None = None,
 ) -> tuple[str, bytes] | str:
-    """Convert a Telegram sticker (.webp / .tgs / .webm) to a transparent GIF for WeChat."""
+    """Convert a Telegram sticker (.webp / .tgs / .webm) to a PNG (static) or transparent GIF (animated) for WeChat."""
     ffmpeg = find_ffmpeg()
     eff_fast = default_fast_bytes(max_edge) if fast_bytes is None else fast_bytes
     key = cache_key or f"sticker:{mime}:{max_edge}:{static_max_edge}:{eff_fast}:{hashlib.sha256(data).hexdigest()}"

@@ -1077,15 +1077,25 @@ class LoginMixin:
                 buttons=self._wx_login_buttons(include_qr=True))
 
     async def on_wx_connection_event(self, data: dict) -> None:
-        """Handle agent-wechat `account.connection` SSE events (v4.1.0+ `-13` session renewal & sign-out)."""
+        """Handle agent-wechat `account.connection` SSE events (scheduled & `-13` session renewal, sign-out)."""
         if not isinstance(data, dict):
             return
         state = str(data.get("state") or "").strip().lower()
         if state == "renewed":
-            log.info(
-                "WeChat session renewed automatically by agent-wechat (source=%s, serviceCode=%s)",
-                data.get("source") or "unknown", data.get("serviceCode"),
-            )
+            source = data.get("source")
+            service_code = data.get("serviceCode")
+            if source or service_code is not None:
+                details = []
+                if source:
+                    details.append(f"source={source}")
+                if service_code is not None:
+                    details.append(f"serviceCode={service_code}")
+                log.info(
+                    "WeChat session renewed automatically by agent-wechat (%s)",
+                    ", ".join(details),
+                )
+            else:
+                log.info("WeChat session renewed on schedule by agent-wechat")
             if self.wx_state != "online" and not self.wx_login_lock.locked():
                 try:
                     info = await self.wx.account_info()

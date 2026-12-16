@@ -1017,13 +1017,29 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.daemon.connected = True
         await self.b.wx.resolve_account()
 
-        await self.b.handle_event({
-            "cursor": "20",
-            "kind": "account.connection",
-            "data": {"state": "renewed", "source": "heartbeat", "serviceCode": -13},
-        })
+        with self.assertLogs("login", "INFO") as logs_reactive:
+            await self.b.handle_event({
+                "cursor": "20",
+                "kind": "account.connection",
+                "data": {"state": "renewed", "source": "heartbeat", "serviceCode": -13},
+            })
         self.assertEqual(self.b.wx_state, "online")
         self.assertEqual(self.b.bot.sent, [])
+        self.assertTrue(any("source=heartbeat, serviceCode=-13" in line for line in logs_reactive.output))
+
+        # Scheduled proactive renewal (agent-wechat >= 4.9.0, #1290) omits source & serviceCode
+        with self.assertLogs("login", "INFO") as logs_sched:
+            await self.b.handle_event({
+                "cursor": "20b",
+                "kind": "account.connection",
+                "data": {"state": "renewed"},
+            })
+        self.assertEqual(self.b.wx_state, "online")
+        self.assertEqual(self.b.bot.sent, [])
+        joined_sched = "\n".join(logs_sched.output)
+        self.assertIn("renewed on schedule", joined_sched)
+        self.assertNotIn("source=unknown", joined_sched)
+        self.assertNotIn("serviceCode=None", joined_sched)
 
         # If bridge was temporarily disconnected / waiting for auto-relogin, renewed restores online cleanly
         self.b.wx_state = "disconnected"

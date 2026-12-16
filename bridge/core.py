@@ -4287,7 +4287,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             if isinstance(converted, str):
                 return None, converted
             _, out = converted
-            return "sticker", Media(out, "image/gif", "sticker.gif")
+            out_mime, out_name = stickers.wechat_sticker_media_info(out)
+            return "sticker", Media(out, out_mime, out_name)
         if msg.voice:
             return "voice", Media(data, "audio/ogg", "voice.ogg", path=media_path)
         if msg.gif and self.cfg.bridge.gif_as_sticker:
@@ -4296,7 +4297,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             converted = await stickers.gif_to_wechat_sticker(data, mime, cache=cache)
             if not isinstance(converted, str):
                 _, out = converted
-                return "sticker", Media(out, "image/gif", "sticker.gif")
+                out_mime, out_name = stickers.wechat_sticker_media_info(out)
+                return "sticker", Media(out, out_mime, out_name)
             log.info("Telegram GIF -> WeChat sticker failed (%s); falling back to %s",
                      converted, "file" if mime == "image/gif" else "video")
             if mime == "image/gif":
