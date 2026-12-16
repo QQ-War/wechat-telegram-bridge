@@ -1623,22 +1623,33 @@
     return box;
   }
 
-  async function apiCall(body) {
+  async function apiCall(body, timeoutMs) {
     var req = Object.assign({}, body, {initData: initData, ticket: ticket, sig: sig});
-    var res = await fetch(base + '/directory/' + encodeURIComponent(eid) + '/data', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(req),
-      cache: 'no-store'
-    });
-    var data = null;
-    try { data = await res.json(); } catch (e) {}
-    if (!res.ok) throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
-    if (data && data.ticket) {
-      ticket = data.ticket;
-      try { sessionStorage.setItem(DIR_TICKET_KEY, ticket); } catch (e) {}
+    var controller = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null;
+    var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
+    try {
+      var options = {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(req),
+        cache: 'no-store'
+      };
+      if (controller) options.signal = controller.signal;
+      var res = await fetch(base + '/directory/' + encodeURIComponent(eid) + '/data', options);
+      var data = null;
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok) throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
+      if (data && data.ticket) {
+        ticket = data.ticket;
+        try { sessionStorage.setItem(DIR_TICKET_KEY, ticket); } catch (e) {}
+      }
+      return data || {};
+    } catch (e) {
+      if (controller && controller.signal.aborted) throw new Error('通讯录请求超时，请重试');
+      throw e;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
     }
-    return data || {};
   }
 
   function hashMix(h, s) {
@@ -2103,6 +2114,8 @@
 
   // Actions
   var directoryLoading = false;
+  var DIRECTORY_LOAD_TIMEOUT_MS = 60000;
+  var DIRECTORY_REQUEST_TIMEOUT_MS = 15000;
   async function loadDirectory(silent) {
     if (directoryLoading) return;
     directoryLoading = true;
@@ -2131,9 +2144,16 @@
     }
     try {
       var previewSeen = false;
+      var deadline = Date.now() + DIRECTORY_LOAD_TIMEOUT_MS;
+      var noPreviewDelay = 500;
       var data = null;
       while (true) {
-        data = await apiCall({action: 'get', progressive: true, poll: previewSeen});
+        var remaining = deadline - Date.now();
+        if (remaining <= 0) throw new Error('加载通讯录超时，请点击提示重试');
+        data = await apiCall(
+          {action: 'get', progressive: true, poll: previewSeen},
+          Math.min(DIRECTORY_REQUEST_TIMEOUT_MS, remaining)
+        );
         if (!data.pending) break;
         if (Array.isArray(data.friends)) {
           previewSeen = true;
@@ -2150,7 +2170,9 @@
             if (pb) pb.textContent = '正在加载完整通讯录，搜索结果暂不完整…';
           }
         }
-        await new Promise(function (resolve) { setTimeout(resolve, 500); });
+        var delay = previewSeen ? 500 : noPreviewDelay;
+        await new Promise(function (resolve) { setTimeout(resolve, Math.min(delay, Math.max(0, deadline - Date.now()))); });
+        if (!previewSeen) noPreviewDelay = Math.min(noPreviewDelay * 2, 4000);
       }
       var prevRenderedPartial = renderedPartial;
       var prevRenderedSig = renderedStateSig;
