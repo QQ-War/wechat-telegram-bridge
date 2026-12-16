@@ -1169,7 +1169,242 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.b.web_app._group_cache[active_wecom_room] = (({"id": active_wecom_room, "isInGroup": True}, [], False), time.monotonic())
         await self.b.handle_event({"kind": "contact.updated", "data": {"contactId": active_wecom_room}})
         self.assertNotIn(active_wecom_room, self.b.web_app._group_cache)
+        self.assertNotIn(active_wecom_room, self.b.web_app._group_meta_cache)
         self.assertIsNone(self.b.web_app._directory_cache)
+
+    async def test_group_meta_cache_avoids_n_plus_1_refetch_and_aborts_on_profile_unavailable(self):
+        left_room = "9834973782@chatroom"
+        removed_wecom_room = "505@im.chatroom"
+        transient_err_room = "707@chatroom"
+
+        self.daemon.groups[ROOM_SAVED].update({
+            "remark": "核心群初版",
+            "savedToContacts": True,
+            "muted": True,
+            "isInGroup": True,
+        })
+        self.daemon.groups[ROOM_OTHER].update({
+            "savedToContacts": False,
+            "muted": False,
+            "isInGroup": True,
+        })
+        self.daemon.add_group(left_room, "已退群", isInGroup=False, savedToContacts=False)
+        self.daemon.add_group(removed_wecom_room, "已删企微群", isInGroup=None, savedToContacts=False)
+        self.daemon.group_detail_errors[removed_wecom_room] = (409, "group_contact_unavailable")
+        self.daemon.add_group(transient_err_room, "临时失败群", isInGroup=True, savedToContacts=False)
+        self.daemon.group_detail_errors[transient_err_room] = (503, "unavailable")
+
+        self.daemon.minimal_group_list = True
+        self.b.web_app.invalidate_all_caches()
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        def _group_detail_calls() -> list[str]:
+            return [
+                p.rsplit("/groups/", 1)[1]
+                for m, p in self.daemon.http_calls
+                if m == "GET" and "/groups/" in p
+            ]
+
+        # 1) Cold load enriches every group once and caches metadata (including left/removed negative entries)
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            first = await r.json()
+        self.assertEqual(
+            set(_group_detail_calls()),
+            {ROOM_SAVED, ROOM_OTHER, left_room, removed_wecom_room, transient_err_room},
+        )
+        self.assertNotIn(left_room, {g["id"] for g in first["groups"]})
+        self.assertNotIn(removed_wecom_room, {g["id"] for g in first["groups"]})
+        self.assertNotIn(transient_err_room, self.b.web_app._group_meta_cache)
+
+        # 2) Directory-only invalidation reuses _group_meta_cache (no refetch for cached active/left/removed groups)
+        self.b.web_app.invalidate_directory()
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            second = await r.json()
+        self.assertEqual(_group_detail_calls(), [transient_err_room])
+        self.assertEqual({g["id"] for g in second["groups"]}, {ROOM_SAVED, ROOM_OTHER, transient_err_room})
+
+        # 3) SSE group.updated invalidates only that single group's meta entry
+        self.daemon.groups[ROOM_SAVED]["remark"] = "核心群新版"
+        await self.b.handle_event({"kind": "group.updated", "data": {"groupId": ROOM_SAVED}})
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            third = await r.json()
+        self.assertEqual(set(_group_detail_calls()), {ROOM_SAVED, transient_err_room})
+        by_gid = {g["id"]: g for g in third["groups"]}
+        self.assertEqual(by_gid[ROOM_SAVED]["remark"], "核心群新版")
+
+        # 4) Explicit refresh=True forces group detail re-fetch
+        self.daemon.http_calls.clear()
+        async with self.http.post(
+            f"{self.base}/directory/groups/data",
+            json={"initData": owner_init, "refresh": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(
+            set(_group_detail_calls()),
+            {ROOM_SAVED, ROOM_OTHER, left_room, removed_wecom_room, transient_err_room},
+        )
+
+        # 5) Systemic 409 profile_unavailable during group enrichment aborts remaining detail fetches cleanly
+        for i in range(12):
+            gid = f"900{i}@chatroom"
+            self.daemon.add_group(gid, f"批量群{i}", isInGroup=True, savedToContacts=False)
+            self.daemon.group_detail_errors[gid] = (409, "profile_unavailable")
+        self.daemon.group_detail_errors[ROOM_SAVED] = (409, "profile_unavailable")
+        self.daemon.group_detail_errors[ROOM_OTHER] = (409, "profile_unavailable")
+        self.b.web_app.invalidate_all_caches()
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            aborted = await r.json()
+        # Concurrency is capped at 4, so abort trips well before hitting all 17 groups
+        self.assertLessEqual(len(_group_detail_calls()), 6)
+        self.assertIn("9000@chatroom", {g["id"] for g in aborted["groups"]})
+        self.assertNotIn("9000@chatroom", self.b.web_app._group_meta_cache)
+
+    async def test_prewarm_online_guard_profile_unavailable_backoff_and_idle_cache_pruning(self):
+        # 1) Offline/signed_out wx_state skips prewarm even when wx_ready is still True
+        self.b.wx_ready = True
+        for offline_state in ("signed_out", "disconnected"):
+            self.b.wx_state = offline_state
+            self.b.web_app.invalidate_directory()
+            self.daemon.http_calls.clear()
+            await self.b.web_app.prewarm_directory()
+            self.assertEqual(self.daemon.http_calls, [])
+            self.assertIsNone(self.b.web_app._directory_cache)
+
+        # 2) maybe_prewarm_directory(only_if_active=True) skips cold accounts that never opened directory
+        self.b.wx_state = "online"
+        self.b.web_app._bg_prewarm_enabled = True
+        self.b.web_app._directory_last_used_at = 0.0
+        self.daemon.http_calls.clear()
+        self.b.web_app.maybe_prewarm_directory(only_if_active=True)
+        self.assertEqual(self.b.web_app._tasks, set())
+        self.assertEqual(self.daemon.http_calls, [])
+
+        # 3) Transient 409 profile_unavailable puts prewarm into exponential backoff; explicit HTTP fetch recovers
+        orig_handler = self.daemon.handler
+
+        def profile_unavail_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and (
+                request.url.path.endswith("/contacts") or request.url.path.endswith("/groups")
+            ):
+                return httpx.Response(409, json={"error": {"code": "profile_unavailable"}})
+            return orig_handler(request)
+
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(profile_unavail_handler),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        self.b.web_app.invalidate_directory()
+        self.daemon.http_calls.clear()
+        await self.b.web_app.prewarm_directory()
+        self.assertIsNone(self.b.web_app._directory_cache)
+        self.assertEqual(self.b.web_app._directory_prewarm_failures, 1)
+        self.assertGreater(self.b.web_app._directory_prewarm_backoff_until, time.monotonic())
+
+        # Second prewarm call during backoff makes zero daemon requests
+        self.daemon.http_calls.clear()
+        await self.b.web_app.prewarm_directory()
+        self.assertEqual(self.daemon.http_calls, [])
+
+        # Restore healthy daemon: explicit Mini App load succeeds and clears backoff
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(orig_handler),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/directory/main/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(self.b.web_app._directory_prewarm_failures, 0)
+        self.assertEqual(self.b.web_app._directory_prewarm_backoff_until, 0.0)
+        self.assertTrue(self.b.web_app._is_directory_recently_used())
+
+        # 4) Idle pruning drops expired directory & group-meta caches
+        old_ts = time.monotonic() - 7200.0
+        self.b.web_app._directory_cache = ({"dummy": True}, old_ts)
+        self.b.web_app._group_meta_cache["old@chatroom"] = ({"isInGroup": True}, "1", old_ts)
+        self.b.web_app._group_meta_cache["fresh@chatroom"] = ({"isInGroup": True}, "1", time.monotonic())
+        self.b.web_app._prune_idle_directory_caches()
+        self.assertIsNone(self.b.web_app._directory_cache)
+        self.assertNotIn("old@chatroom", self.b.web_app._group_meta_cache)
+        self.assertIn("fresh@chatroom", self.b.web_app._group_meta_cache)
+
+    async def test_large_directory_preserves_hot_cache_supports_over_8000_uids_gzips_and_chunks_ui(self):
+        from bridge.web import load_text
+        from bridge.webapp.contacts import _CONTACT_CACHE_MAX
+
+        # Populate > 1,000 friends to exercise thread offloading, gzip encoding, and LRU preservation
+        for i in range(1050):
+            self.daemon.add_contact(
+                f"wxid_scale_{i:04d}",
+                f"联系人{i:04d}",
+                alias=f"scale_{i:04d}",
+                relation="friend",
+                privacyVersion="v1",
+            )
+        hot_uid = "wxid_hot_existing"
+        self.b.web_app._seed_contact_cache(hot_uid, {"id": hot_uid, "displayName": "常用好友", "privacyVersion": "v9"})
+        self.b.web_app.invalidate_directory()
+
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 1) Gzip compression enabled when Accept-Encoding includes gzip
+        async with self.http.post(
+            f"{self.base}/directory/main/data",
+            json={"initData": owner_init},
+            headers={"Accept-Encoding": "gzip"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+            self.assertEqual(r.headers.get("Vary"), "Accept-Encoding")
+            gz_data = await r.json()
+        self.assertEqual(gz_data["counts"]["friends"], 1055)
+
+        # 2) Uncompressed JSON when client requests identity encoding
+        async with self.http.post(
+            f"{self.base}/directory/main/data",
+            json={"initData": owner_init},
+            headers={"Accept-Encoding": "identity"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            self.assertIsNone(r.headers.get("Content-Encoding"))
+            raw_data = await r.json()
+        self.assertEqual(raw_data["counts"]["friends"], 1055)
+
+        # 3) Existing hot contact was preserved (not evicted by bulk directory seeding) and cache stays bounded
+        self.assertIn(hot_uid, self.b.web_app._contact_cache)
+        self.assertLessEqual(len(self.b.web_app._contact_cache), _CONTACT_CACHE_MAX)
+
+        # 4) Snapshot allowed UIDs support > 8,000 contacts without random truncation
+        bulk_uids = frozenset(f"wxid_bulk_{i}" for i in range(9500))
+        self.b.web_app._directory_snapshot_allowed = bulk_uids
+        self.assertTrue(self.b.web_app._is_directory_uid_allowed("main", "wxid_bulk_0"))
+        self.assertTrue(self.b.web_app._is_directory_uid_allowed("main", "wxid_bulk_4750"))
+        self.assertTrue(self.b.web_app._is_directory_uid_allowed("main", "wxid_bulk_9499"))
+        self.assertFalse(self.b.web_app._is_directory_uid_allowed("main", "wxid_not_in_dir"))
+
+        # 5) Frontend directory.html uses lazy/chunked rendering & keeps invariants
+        dir_html = load_text("directory.html")
+        for needle in (
+            "renderChunkedList",
+            "azSectionHydrators",
+            "MAIN_LAZY_THRESHOLD",
+            "DIR_CACHE_MAX_ITEMS",
+            "setCheckCircleState",
+            "requestAnimationFrame",
+        ):
+            self.assertIn(needle, dir_html)
+        self.assertNotIn("backdrop-filter", dir_html)
 
 
 if __name__ == "__main__":

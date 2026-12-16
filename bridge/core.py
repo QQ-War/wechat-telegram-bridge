@@ -965,7 +965,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         self.web_app.invalidate_directory()
             elif kind == "account.connection":
                 if self.web_app is not None and data.get("state") == "connected":
-                    self.web_app.maybe_prewarm_directory()
+                    self.web_app.maybe_prewarm_directory(only_if_active=True)
                 await self.on_wx_connection_event(data)
         except Exception:
             log.exception("Failed to handle %s event %s", kind, event.get("cursor"))

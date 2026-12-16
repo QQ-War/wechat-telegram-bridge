@@ -190,10 +190,25 @@ class ContactsWebMixin:
             return url, f"{self.prefix}{rel}{sep}back=1"
         return url, ""
 
-    def _seed_contact_cache(self, wx_id: str, contact: dict, *, only_complete: bool = False) -> None:
-        """Store a contact record in the in-memory LRU cache."""
+    def _seed_contact_cache(
+        self,
+        wx_id: str,
+        contact: dict,
+        *,
+        only_complete: bool = False,
+        preserve_existing: bool = False,
+    ) -> None:
+        """Store a contact record in the in-memory LRU cache.
+
+        When `preserve_existing=True` (bulk directory seeding), already-cached hot contacts are
+        updated in place and new contacts are inserted only while free capacity remains, avoiding
+        LRU thrashing on large address books.
+        """
         uid = str(wx_id or "").strip()
         if not uid or not isinstance(contact, dict) or is_group_id(uid):
+            return
+        prev_entry = self._contact_cache.get(uid)
+        if preserve_existing and prev_entry is None and len(self._contact_cache) >= _CONTACT_CACHE_MAX:
             return
         if only_complete:
             # Directory list items are only seeded when they carry privacy metadata so profile editing stays accurate
@@ -205,16 +220,16 @@ class ContactsWebMixin:
             if not has_meta:
                 return
         rec = dict(contact)
-        prev_entry = self._contact_cache.get(uid)
         if prev_entry is not None:
             prev_data = prev_entry[0]
             for k in ("_threadMuted", "_threadPinned", "_threadFolded", "_threadFoldSupported"):
                 if k not in rec and k in prev_data:
                     rec[k] = prev_data[k]
         self._contact_cache[uid] = (rec, time.monotonic())
-        self._contact_cache.move_to_end(uid)
-        while len(self._contact_cache) > _CONTACT_CACHE_MAX:
-            self._contact_cache.popitem(last=False)
+        if not preserve_existing:
+            self._contact_cache.move_to_end(uid)
+            while len(self._contact_cache) > _CONTACT_CACHE_MAX:
+                self._contact_cache.popitem(last=False)
 
     async def _refresh_contact_bg(self, wx_id: str) -> None:
         try:

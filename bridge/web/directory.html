@@ -807,6 +807,19 @@
     transition: background 0.14s ease, border-color 0.14s ease;
   }
   .chk-circle.on { background: var(--accent); border-color: var(--accent); }
+  .load-more-row {
+    display: block;
+    width: 100%;
+    height: 46px;
+    border: 0;
+    background: transparent;
+    color: var(--sub);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    text-align: center;
+  }
+  .load-more-row:active { opacity: 0.6; }
 
   /* Label action row */
   .action-strip {
@@ -1107,6 +1120,13 @@
 
   var DIR_CACHE_KEY = 'wxDirCache:' + eid;
   var DIR_CACHE_TTL_MS = 600000;
+  var DIR_CACHE_MAX_ITEMS = 2500;
+  var LIST_BATCH_SIZE = 80;
+  var MAIN_LAZY_THRESHOLD = 150;
+  var MAIN_EAGER_ROWS = 100;
+  var MAIN_ROW_EST_PX = 56;
+  var cacheWriteTimer = null;
+
   function readCachedDir() {
     try {
       var raw = sessionStorage.getItem(DIR_CACHE_KEY);
@@ -1119,24 +1139,41 @@
   }
   function writeCachedDir(data) {
     if (!data || !Array.isArray(data.friends)) return;
-    try {
-      sessionStorage.setItem(DIR_CACHE_KEY, JSON.stringify({
-        ts: Date.now(),
-        data: {
-          friends: data.friends,
-          groups: data.groups || [],
-          labels: data.labels || [],
-          labelsSupported: !!data.labelsSupported,
-          labelsRefreshPending: !!data.labelsRefreshPending,
-          marksSupported: !!data.marksSupported,
-          foldSupported: !!data.foldSupported,
-          officialAccounts: data.officialAccounts || [],
-          wecom: data.wecom || [],
-          blocked: data.blocked || [],
-          counts: data.counts || {}
-        }
-      }));
-    } catch (e) {}
+    if (cacheWriteTimer) { clearTimeout(cacheWriteTimer); cacheWriteTimer = null; }
+    var total = data.friends.length
+      + (Array.isArray(data.groups) ? data.groups.length : 0)
+      + (Array.isArray(data.officialAccounts) ? data.officialAccounts.length : 0)
+      + (Array.isArray(data.wecom) ? data.wecom.length : 0)
+      + (Array.isArray(data.blocked) ? data.blocked.length : 0);
+    if (total > DIR_CACHE_MAX_ITEMS) {
+      try { sessionStorage.removeItem(DIR_CACHE_KEY); } catch (e) {}
+      return;
+    }
+    var snap = {
+      ts: Date.now(),
+      data: {
+        friends: data.friends,
+        groups: data.groups || [],
+        labels: data.labels || [],
+        labelsSupported: !!data.labelsSupported,
+        labelsRefreshPending: !!data.labelsRefreshPending,
+        marksSupported: !!data.marksSupported,
+        foldSupported: !!data.foldSupported,
+        officialAccounts: data.officialAccounts || [],
+        wecom: data.wecom || [],
+        blocked: data.blocked || [],
+        counts: data.counts || {}
+      }
+    };
+    function commit() {
+      cacheWriteTimer = null;
+      try { sessionStorage.setItem(DIR_CACHE_KEY, JSON.stringify(snap)); } catch (e) {}
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      window.requestIdleCallback(commit, {timeout: 1500});
+    } else {
+      cacheWriteTimer = setTimeout(commit, 0);
+    }
   }
 
   var viewStage = document.getElementById('viewStage');
@@ -1157,6 +1194,76 @@
   var azHudTimer = null;
   var activeAzLetter = '';
   var pendingScrollY = null;
+  var lazyObservers = [];
+  var hostRenderGen = 0;
+  var azSectionHydrators = {};
+  var cachedAzHeaders = [];
+  var scrollRafId = 0;
+
+  function resetLazyState() {
+    hostRenderGen++;
+    for (var i = 0; i < lazyObservers.length; i++) {
+      try { lazyObservers[i].disconnect(); } catch (e) {}
+    }
+    lazyObservers = [];
+    azSectionHydrators = {};
+    cachedAzHeaders = [];
+  }
+
+  function renderChunkedList(box, items, makeRowFn, opts) {
+    var wrap = document.createDocumentFragment();
+    wrap.appendChild(box);
+    var batch = (opts && opts.batchSize) || LIST_BATCH_SIZE;
+    var gen = hostRenderGen;
+    var rendered = 0;
+    var moreBtn = null;
+    var io = null;
+
+    function appendNext() {
+      if (gen !== hostRenderGen) return;
+      var end = Math.min(items.length, rendered + batch);
+      if (end <= rendered) return;
+      var chunk = document.createDocumentFragment();
+      for (var i = rendered; i < end; i++) {
+        chunk.appendChild(makeRowFn(items[i]));
+      }
+      box.appendChild(chunk);
+      rendered = end;
+      if (moreBtn) {
+        if (rendered >= items.length) {
+          if (io) { try { io.disconnect(); } catch (e) {} io = null; }
+          if (moreBtn.parentNode) moreBtn.parentNode.removeChild(moreBtn);
+          moreBtn = null;
+        } else {
+          moreBtn.textContent = '加载更多（剩余 ' + (items.length - rendered) + ' 项）';
+        }
+      }
+    }
+
+    appendNext();
+    if (rendered < items.length) {
+      moreBtn = document.createElement('button');
+      moreBtn.className = 'load-more-row';
+      moreBtn.type = 'button';
+      moreBtn.textContent = '加载更多（剩余 ' + (items.length - rendered) + ' 项）';
+      moreBtn.addEventListener('click', appendNext);
+      wrap.appendChild(moreBtn);
+      if (typeof window.IntersectionObserver === 'function') {
+        io = new IntersectionObserver(function (entries) {
+          if (gen !== hostRenderGen) return;
+          for (var i = 0; i < entries.length; i++) {
+            if (entries[i].isIntersecting) {
+              appendNext();
+              break;
+            }
+          }
+        }, {rootMargin: '420px 0px'});
+        io.observe(moreBtn);
+        lazyObservers.push(io);
+      }
+    }
+    return wrap;
+  }
 
   var state = {
     view: 'main', // main | requests | add | chats_only | groups | new_group | labels | label_detail | label_members | oa | wecom | blocked
@@ -2039,13 +2146,15 @@
     }
   }
 
-  // Fuzzy match helper (name, remark, nickname, alias, id, pinyin initials)
+  // Fuzzy match helper (name, remark, nickname, alias, id, pinyin initials) with cached search key
   function matchesItem(item, q) {
     if (!q) return true;
-    var hay = [
-      item.nameRendered, item.name, item.remark, item.nickname, item.alias, item.id, item.py, item.company
-    ].join(' ').toLowerCase();
-    return hay.indexOf(q) !== -1;
+    if (item._q === undefined) {
+      item._q = [
+        item.nameRendered, item.name, item.remark, item.nickname, item.alias, item.id, item.py, item.company
+      ].join(' ').toLowerCase();
+    }
+    return item._q.indexOf(q) !== -1;
   }
 
   function makeSubbar(titleText, rightEl, isCanvas, customLeftEl) {
@@ -2076,7 +2185,7 @@
     return bar;
   }
 
-  function makeSearchBox(value, placeholder, isSub, onChange, onEnter) {
+  function makeSearchBox(value, placeholder, isSub, onChange, onEnter, debounceMs) {
     var box = document.createElement('div');
     box.className = 'wx-search' + (isSub ? ' sub' : '');
     box.appendChild(makeSearchSvg());
@@ -2090,7 +2199,9 @@
     clr.type = 'button';
     clr.textContent = '×';
     clr.hidden = !inp.value;
+    var timer = null;
     clr.addEventListener('click', function () {
+      if (timer) { clearTimeout(timer); timer = null; }
       inp.value = '';
       clr.hidden = true;
       onChange('');
@@ -2098,11 +2209,21 @@
     });
     inp.addEventListener('input', function () {
       clr.hidden = !inp.value;
-      onChange(inp.value);
+      if (debounceMs && debounceMs > 0) {
+        if (timer) clearTimeout(timer);
+        var val = inp.value;
+        timer = setTimeout(function () { timer = null; onChange(val); }, debounceMs);
+      } else {
+        onChange(inp.value);
+      }
     });
     if (onEnter) {
       inp.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter') { ev.preventDefault(); onEnter(inp.value); }
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          if (timer) { clearTimeout(timer); timer = null; }
+          onEnter(inp.value);
+        }
       });
     }
     box.appendChild(inp);
@@ -2142,6 +2263,9 @@
       setActiveAz('');
       if (withHud) azHud.hidden = true;
       return;
+    }
+    if (azSectionHydrators[letter]) {
+      azSectionHydrators[letter]();
     }
     var secId = letter === '#' ? 'hash' : (letter === '☆' ? 'star' : letter);
     var sec = document.getElementById('az-sec-' + secId);
@@ -2212,17 +2336,21 @@
   })();
 
   window.addEventListener('scroll', function () {
-    var bar = mainEl.querySelector('.subbar.canvas');
-    if (bar) bar.classList.toggle('scrolled', window.scrollY > 4);
-    if (state.view !== 'main' || state.mainQuery.trim() || azRail.hidden) return;
-    var headers = mainEl.querySelectorAll('[data-az-sec]');
-    var found = '';
-    for (var i = 0; i < headers.length; i++) {
-      var r = headers[i].getBoundingClientRect();
-      if (r.top <= 62) found = headers[i].getAttribute('data-az-sec');
-      else break;
-    }
-    setActiveAz(found);
+    if (scrollRafId) return;
+    scrollRafId = requestAnimationFrame(function () {
+      scrollRafId = 0;
+      var bar = mainEl.querySelector('.subbar.canvas');
+      if (bar) bar.classList.toggle('scrolled', window.scrollY > 4);
+      if (state.view !== 'main' || state.mainQuery.trim() || azRail.hidden) return;
+      var headers = cachedAzHeaders.length ? cachedAzHeaders : mainEl.querySelectorAll('[data-az-sec]');
+      var found = '';
+      for (var i = 0; i < headers.length; i++) {
+        var r = headers[i].getBoundingClientRect();
+        if (r.top <= 62) found = headers[i].getAttribute('data-az-sec');
+        else break;
+      }
+      setActiveAz(found);
+    });
   }, {passive: true});
 
   // Main View: 通讯录
@@ -2471,7 +2599,7 @@
       frag.appendChild(starSec);
     }
 
-    // 2. A-Z Grouped Friend List
+    // 2. A-Z Grouped Friend List (lazy per-section hydration + chunked rAF batching for large lists)
     var groupsByLetter = {};
     var letters = [];
     state.friends.forEach(function (f) {
@@ -2483,40 +2611,110 @@
       groupsByLetter[lt].push(f);
     });
 
+    function makeFriendRow(f) {
+      var row = document.createElement('button');
+      row.className = 'wx-row';
+      row.type = 'button';
+      row.setAttribute('data-open-uid', f.id);
+      row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
+      var bd = document.createElement('div'); bd.className = 'row-body';
+      var tl = document.createElement('div'); tl.className = 'row-title-line';
+      var tt = document.createElement('span'); tt.className = 'row-title'; tt.textContent = f.nameRendered || f.name;
+      tl.appendChild(tt);
+      if (f.chatsOnly) {
+        var p = document.createElement('span'); p.className = 'mini-pill muted'; p.textContent = '仅聊天';
+        tl.appendChild(p);
+      }
+      bd.appendChild(tl);
+      row.appendChild(bd);
+      return row;
+    }
+
+    cachedAzHeaders = [];
+    if (starredList.length) cachedAzHeaders.push(starHd);
+
     if (!state.friends.length) {
       var empty = document.createElement('div');
       empty.className = 'empty-hint';
       empty.textContent = '暂未缓存微信好友，可点击下方按钮从微信同步全部通讯录。';
       frag.appendChild(empty);
     } else {
+      var useLazy = state.friends.length > MAIN_LAZY_THRESHOLD;
+      var gen = hostRenderGen;
+      var eagerRows = 0;
+      var secObserver = null;
+      var secHydrateMap = typeof WeakMap === 'function' ? new WeakMap() : null;
+      if (useLazy && typeof window.IntersectionObserver === 'function') {
+        secObserver = new IntersectionObserver(function (entries) {
+          if (gen !== hostRenderGen) return;
+          for (var i = 0; i < entries.length; i++) {
+            if (!entries[i].isIntersecting) continue;
+            var target = entries[i].target;
+            secObserver.unobserve(target);
+            var fn = secHydrateMap ? secHydrateMap.get(target) : target._hydrateSec;
+            if (fn) fn();
+          }
+        }, {rootMargin: '600px 0px'});
+        lazyObservers.push(secObserver);
+      }
+
       letters.forEach(function (lt) {
+        var items = groupsByLetter[lt];
         var sh = document.createElement('div');
         sh.className = 'sec-hd';
         sh.id = 'az-sec-' + (lt === '#' ? 'hash' : lt);
         sh.setAttribute('data-az-sec', lt);
         sh.textContent = lt;
         frag.appendChild(sh);
+        cachedAzHeaders.push(sh);
 
         var secList = document.createElement('div');
         secList.className = 'wx-list';
-        groupsByLetter[lt].forEach(function (f) {
-          var row = document.createElement('button');
-          row.className = 'wx-row';
-          row.type = 'button';
-          row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
-          var bd = document.createElement('div'); bd.className = 'row-body';
-          var tl = document.createElement('div'); tl.className = 'row-title-line';
-          var tt = document.createElement('span'); tt.className = 'row-title'; tt.textContent = f.nameRendered || f.name;
-          tl.appendChild(tt);
-          if (f.chatsOnly) {
-            var p = document.createElement('span'); p.className = 'mini-pill muted'; p.textContent = '仅聊天';
-            tl.appendChild(p);
+
+        if (!useLazy) {
+          var directFrag = document.createDocumentFragment();
+          for (var i = 0; i < items.length; i++) directFrag.appendChild(makeFriendRow(items[i]));
+          secList.appendChild(directFrag);
+          frag.appendChild(secList);
+          return;
+        }
+
+        var hydrated = false;
+        function hydrateSection() {
+          if (hydrated || gen !== hostRenderGen) return;
+          hydrated = true;
+          delete azSectionHydrators[lt];
+          if (secObserver) { try { secObserver.unobserve(secList); } catch (e) {} }
+          var idx = 0;
+          function pump() {
+            if (gen !== hostRenderGen) return;
+            var end = Math.min(items.length, idx + LIST_BATCH_SIZE);
+            var batchFrag = document.createDocumentFragment();
+            for (; idx < end; idx++) batchFrag.appendChild(makeFriendRow(items[idx]));
+            secList.appendChild(batchFrag);
+            if (idx < items.length) {
+              requestAnimationFrame(pump);
+            } else {
+              secList.style.minHeight = '';
+            }
           }
-          bd.appendChild(tl);
-          row.appendChild(bd);
-          row.addEventListener('click', function () { openContactProfile(f.id); });
-          secList.appendChild(row);
-        });
+          pump();
+        }
+
+        if (eagerRows < MAIN_EAGER_ROWS) {
+          eagerRows += items.length;
+          hydrateSection();
+        } else {
+          secList.style.minHeight = (items.length * MAIN_ROW_EST_PX) + 'px';
+          azSectionHydrators[lt] = hydrateSection;
+          if (secObserver) {
+            if (secHydrateMap) secHydrateMap.set(secList, hydrateSection);
+            else secList._hydrateSec = hydrateSection;
+            secObserver.observe(secList);
+          } else {
+            requestAnimationFrame(hydrateSection);
+          }
+        }
         frag.appendChild(secList);
       });
     }
@@ -2541,6 +2739,7 @@
   }
 
   function refreshMainContentHost() {
+    resetLazyState();
     var host = document.getElementById('mainDirHost');
     if (host) { host.textContent = ''; host.appendChild(buildMainContentHost()); }
   }
@@ -2572,12 +2771,19 @@
     var sb = makeSearchBox(state.mainQuery, '搜索好友、拼音首字母、群聊或标签', false, function (val) {
       state.mainQuery = val;
       refreshMainContentHost();
-    });
+    }, null, 90);
     sw.appendChild(sb.box);
     frag.appendChild(sw);
 
     var host = document.createElement('div');
     host.id = 'mainDirHost';
+    host.addEventListener('click', function (ev) {
+      var target = ev.target && ev.target.closest ? ev.target.closest('[data-open-uid]') : null;
+      if (target && host.contains(target)) {
+        var uid = target.getAttribute('data-open-uid');
+        if (uid) openContactProfile(uid);
+      }
+    });
     host.appendChild(buildMainContentHost());
     frag.appendChild(host);
     return frag;
@@ -2846,7 +3052,7 @@
       return frag;
     }
     var box = document.createElement('div'); box.className = 'person-list';
-    list.forEach(function (f) {
+    frag.appendChild(renderChunkedList(box, list, function (f) {
       var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
       row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -2858,9 +3064,8 @@
       row.appendChild(bd);
       row.appendChild(makeChevron());
       row.addEventListener('click', function () { openContactProfile(f.id); });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
@@ -2870,9 +3075,10 @@
     var body = document.createElement('div'); body.className = 'sub-body';
     var sb = makeSearchBox(state.chatsOnlyQuery, '搜索仅聊天的朋友', true, function (v) {
       state.chatsOnlyQuery = v;
+      resetLazyState();
       var h = document.getElementById('chatsOnlyHost');
       if (h) { h.textContent = ''; h.appendChild(buildChatsOnlyHost()); }
-    });
+    }, null, 90);
     body.appendChild(sb.box);
     var host = document.createElement('div'); host.id = 'chatsOnlyHost';
     host.appendChild(buildChatsOnlyHost());
@@ -2906,7 +3112,7 @@
       return frag;
     }
     var box = document.createElement('div'); box.className = 'person-list';
-    list.forEach(function (g) {
+    frag.appendChild(renderChunkedList(box, list, function (g) {
       var row = document.createElement('div'); row.className = 'person-row';
       row.appendChild(makeAvatar(g.avatarUrl, g.nameRendered || g.name, g.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -2936,9 +3142,8 @@
       row.appendChild(chatBtn);
       row.appendChild(makeChevron());
       row.addEventListener('click', function () { openGroupDetail(g.id); });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
@@ -2959,9 +3164,10 @@
     var body = document.createElement('div'); body.className = 'sub-body';
     var sb = makeSearchBox(state.groupQuery, '搜索群聊名称或拼音', true, function (v) {
       state.groupQuery = v;
+      resetLazyState();
       var h = document.getElementById('groupsHost');
       if (h) { h.textContent = ''; h.appendChild(buildGroupsHost()); }
-    });
+    }, null, 90);
     body.appendChild(sb.box);
 
     var showFoldedTab = (state.counts.foldedGroups || 0) > 0 || state.groupTab === 'folded';
@@ -2996,29 +3202,64 @@
   }
 
   // Sub-view: 发起群聊
-  function buildNewGroupHost() {
-    var frag = document.createDocumentFragment();
+  function setCheckCircleState(chk, on) {
+    chk.className = 'chk-circle' + (on ? ' on' : '');
+    chk.textContent = '';
+    if (on) chk.appendChild(makeDoneIcon(14));
+  }
+
+  function populateNewGroupSelectedStrip(sh) {
+    if (!sh) return;
+    sh.textContent = '';
     var selIds = Object.keys(state.newGroupSelected);
-    if (selIds.length) {
-      var strip = document.createElement('div'); strip.className = 'selected-strip';
-      var shd = document.createElement('div'); shd.className = 'strip-hd';
-      var sc = document.createElement('span'); sc.textContent = '已选 ' + selIds.length + ' / ' + PICK_MAX + ' 人（至少 2 人）';
-      var cl = document.createElement('button'); cl.className = 'nav-text-btn'; cl.style.fontSize = '12.5px'; cl.style.color = 'var(--sub)';
-      cl.type = 'button'; cl.textContent = '清空';
-      cl.addEventListener('click', function () { state.newGroupSelected = {}; refreshNewGroupHost(); });
-      shd.appendChild(sc); shd.appendChild(cl); strip.appendChild(shd);
+    if (!selIds.length) return;
+    var strip = document.createElement('div'); strip.className = 'selected-strip';
+    var shd = document.createElement('div'); shd.className = 'strip-hd';
+    var sc = document.createElement('span'); sc.textContent = '已选 ' + selIds.length + ' / ' + PICK_MAX + ' 人（至少 2 人）';
+    var cl = document.createElement('button'); cl.className = 'nav-text-btn'; cl.style.fontSize = '12.5px'; cl.style.color = 'var(--sub)';
+    cl.type = 'button'; cl.textContent = '清空';
+    cl.addEventListener('click', function () {
+      state.newGroupSelected = {};
+      var listEl = document.getElementById('newGroupListHost');
+      if (listEl) {
+        var chks = listEl.querySelectorAll('.chk-circle.on');
+        for (var i = 0; i < chks.length; i++) setCheckCircleState(chks[i], false);
+      }
+      syncNewGroupSelectedStrip();
+    });
+    shd.appendChild(sc); shd.appendChild(cl); strip.appendChild(shd);
 
-      var pills = document.createElement('div'); pills.className = 'selected-pills';
-      selIds.forEach(function (uid) {
-        var sp = document.createElement('button'); sp.className = 'sel-pill'; sp.type = 'button';
-        sp.textContent = (state.newGroupSelected[uid] || uid) + ' ×';
-        sp.addEventListener('click', function () { delete state.newGroupSelected[uid]; refreshNewGroupHost(); });
-        pills.appendChild(sp);
+    var pills = document.createElement('div'); pills.className = 'selected-pills';
+    selIds.forEach(function (uid) {
+      var sp = document.createElement('button'); sp.className = 'sel-pill'; sp.type = 'button';
+      sp.textContent = (state.newGroupSelected[uid] || uid) + ' ×';
+      sp.addEventListener('click', function () {
+        delete state.newGroupSelected[uid];
+        var listEl = document.getElementById('newGroupListHost');
+        if (listEl) {
+          var chks = listEl.querySelectorAll('[data-pick-uid]');
+          for (var i = 0; i < chks.length; i++) {
+            if (chks[i].getAttribute('data-pick-uid') === uid) {
+              setCheckCircleState(chks[i], false);
+              break;
+            }
+          }
+        }
+        syncNewGroupSelectedStrip();
       });
-      strip.appendChild(pills);
-      frag.appendChild(strip);
-    }
+      pills.appendChild(sp);
+    });
+    strip.appendChild(pills);
+    sh.appendChild(strip);
+  }
 
+  function syncNewGroupSelectedStrip() {
+    populateNewGroupSelectedStrip(document.getElementById('newGroupSelectedHost'));
+    syncDoneBtn('newGroupDoneBtn', Object.keys(state.newGroupSelected).length, '完成', state.busyAction);
+  }
+
+  function buildNewGroupListHost() {
+    var frag = document.createDocumentFragment();
     var q = state.newGroupQuery.trim().toLowerCase();
     var list = state.friends.filter(function (f) { return matchesItem(f, q); });
     if (!list.length) {
@@ -3028,11 +3269,12 @@
     }
 
     var box = document.createElement('div'); box.className = 'person-list pickable';
-    list.forEach(function (f) {
+    frag.appendChild(renderChunkedList(box, list, function (f) {
       var on = !!state.newGroupSelected[f.id];
       var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
-      var chk = document.createElement('span'); chk.className = 'chk-circle' + (on ? ' on' : '');
-      if (on) chk.appendChild(makeDoneIcon(14));
+      var chk = document.createElement('span');
+      chk.setAttribute('data-pick-uid', f.id);
+      setCheckCircleState(chk, on);
       row.appendChild(chk);
       row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -3043,25 +3285,27 @@
         haptic('light');
         if (state.newGroupSelected[f.id]) {
           delete state.newGroupSelected[f.id];
+          setCheckCircleState(chk, false);
         } else {
           if (Object.keys(state.newGroupSelected).length >= PICK_MAX) {
             showToast('一次最多选择 ' + PICK_MAX + ' 位好友');
             return;
           }
           state.newGroupSelected[f.id] = f.nameRendered || f.name || f.id;
+          setCheckCircleState(chk, true);
         }
-        refreshNewGroupHost();
+        syncNewGroupSelectedStrip();
       });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
   function refreshNewGroupHost() {
-    var h = document.getElementById('newGroupHost');
-    if (h) { h.textContent = ''; h.appendChild(buildNewGroupHost()); }
-    syncDoneBtn('newGroupDoneBtn', Object.keys(state.newGroupSelected).length, '完成', state.busyAction);
+    resetLazyState();
+    var lh = document.getElementById('newGroupListHost');
+    if (lh) { lh.textContent = ''; lh.appendChild(buildNewGroupListHost()); }
+    syncNewGroupSelectedStrip();
   }
 
   function renderNewGroupView() {
@@ -3087,12 +3331,15 @@
     var sb = makeSearchBox(state.newGroupQuery, '搜索好友', true, function (v) {
       state.newGroupQuery = v;
       refreshNewGroupHost();
-    });
+    }, null, 90);
     body.appendChild(sb.box);
 
-    var host = document.createElement('div'); host.id = 'newGroupHost';
-    host.appendChild(buildNewGroupHost());
-    body.appendChild(host);
+    var selHost = document.createElement('div'); selHost.id = 'newGroupSelectedHost';
+    populateNewGroupSelectedStrip(selHost);
+    body.appendChild(selHost);
+    var listHost = document.createElement('div'); listHost.id = 'newGroupListHost';
+    listHost.appendChild(buildNewGroupListHost());
+    body.appendChild(listHost);
     frag.appendChild(body);
     return frag;
   }
@@ -3203,7 +3450,7 @@
       body.appendChild(em);
     } else {
       var box = document.createElement('div'); box.className = 'person-list';
-      members.forEach(function (f) {
+      body.appendChild(renderChunkedList(box, members, function (f) {
         var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
         row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
         var bd = document.createElement('div'); bd.className = 'row-body';
@@ -3212,9 +3459,8 @@
         row.appendChild(bd);
         row.appendChild(makeChevron());
         row.addEventListener('click', function () { openContactProfile(f.id); });
-        box.appendChild(row);
-      });
-      body.appendChild(box);
+        return row;
+      }));
     }
     frag.appendChild(body);
     return frag;
@@ -3228,6 +3474,15 @@
     return n;
   }
 
+  function syncLabelMembersDoneBtn() {
+    var diff = countLabelMemberChanges();
+    var btn = document.getElementById('labelMembersDoneBtn');
+    if (btn) {
+      btn.textContent = diff > 0 ? ('保存(' + diff + ')') : '保存';
+      btn.disabled = diff === 0 || state.busyAction;
+    }
+  }
+
   function buildLabelMembersHost() {
     var frag = document.createDocumentFragment();
     var q = state.labelMemberQuery.trim().toLowerCase();
@@ -3238,11 +3493,11 @@
       return frag;
     }
     var box = document.createElement('div'); box.className = 'person-list pickable';
-    list.forEach(function (f) {
+    frag.appendChild(renderChunkedList(box, list, function (f) {
       var on = !!state.labelMemberSelected[f.id];
       var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
-      var chk = document.createElement('span'); chk.className = 'chk-circle' + (on ? ' on' : '');
-      if (on) chk.appendChild(makeDoneIcon(14));
+      var chk = document.createElement('span');
+      setCheckCircleState(chk, on);
       row.appendChild(chk);
       row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -3251,25 +3506,25 @@
       row.appendChild(bd);
       row.addEventListener('click', function () {
         haptic('light');
-        if (state.labelMemberSelected[f.id]) delete state.labelMemberSelected[f.id];
-        else state.labelMemberSelected[f.id] = true;
-        refreshLabelMembersHost();
+        if (state.labelMemberSelected[f.id]) {
+          delete state.labelMemberSelected[f.id];
+          setCheckCircleState(chk, false);
+        } else {
+          state.labelMemberSelected[f.id] = true;
+          setCheckCircleState(chk, true);
+        }
+        syncLabelMembersDoneBtn();
       });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
   function refreshLabelMembersHost() {
+    resetLazyState();
     var h = document.getElementById('labelMembersHost');
     if (h) { h.textContent = ''; h.appendChild(buildLabelMembersHost()); }
-    var diff = countLabelMemberChanges();
-    var btn = document.getElementById('labelMembersDoneBtn');
-    if (btn) {
-      btn.textContent = diff > 0 ? ('保存(' + diff + ')') : '保存';
-      btn.disabled = diff === 0 || state.busyAction;
-    }
+    syncLabelMembersDoneBtn();
   }
 
   function renderLabelMembersView() {
@@ -3286,7 +3541,7 @@
     var sb = makeSearchBox(state.labelMemberQuery, '搜索好友', true, function (v) {
       state.labelMemberQuery = v;
       refreshLabelMembersHost();
-    });
+    }, null, 90);
     body.appendChild(sb.box);
     var host = document.createElement('div'); host.id = 'labelMembersHost';
     host.appendChild(buildLabelMembersHost());
@@ -3307,7 +3562,7 @@
       return frag;
     }
     var box = document.createElement('div'); box.className = 'person-list';
-    list.forEach(function (o) {
+    frag.appendChild(renderChunkedList(box, list, function (o) {
       var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
       row.appendChild(makeAvatar(o.avatarUrl, o.nameRendered || o.name, o.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -3321,9 +3576,8 @@
       btn.textContent = o.hasChat ? '打开聊天' : '发起聊天';
       row.appendChild(btn);
       row.addEventListener('click', function () { openTelegramChat(o.id, o.name); });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
@@ -3333,9 +3587,10 @@
     var body = document.createElement('div'); body.className = 'sub-body';
     var sb = makeSearchBox(state.oaQuery, '搜索公众号或服务号', true, function (v) {
       state.oaQuery = v;
+      resetLazyState();
       var h = document.getElementById('oaHost');
       if (h) { h.textContent = ''; h.appendChild(buildOaHost()); }
-    });
+    }, null, 90);
     body.appendChild(sb.box);
     var host = document.createElement('div'); host.id = 'oaHost';
     host.appendChild(buildOaHost());
@@ -3356,7 +3611,7 @@
       return frag;
     }
     var box = document.createElement('div'); box.className = 'person-list';
-    list.forEach(function (w) {
+    frag.appendChild(renderChunkedList(box, list, function (w) {
       var row = document.createElement('div'); row.className = 'person-row';
       row.appendChild(makeAvatar(w.avatarUrl, w.nameRendered || w.name, w.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -3380,9 +3635,8 @@
       row.appendChild(chatBtn);
       row.appendChild(makeChevron());
       row.addEventListener('click', function () { openContactProfile(w.id); });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
@@ -3392,9 +3646,10 @@
     var body = document.createElement('div'); body.className = 'sub-body';
     var sb = makeSearchBox(state.wecomQuery, '搜索企业微信联系人或公司', true, function (v) {
       state.wecomQuery = v;
+      resetLazyState();
       var h = document.getElementById('wecomHost');
       if (h) { h.textContent = ''; h.appendChild(buildWecomHost()); }
-    });
+    }, null, 90);
     body.appendChild(sb.box);
     var host = document.createElement('div'); host.id = 'wecomHost';
     host.appendChild(buildWecomHost());
@@ -3417,7 +3672,7 @@
       return frag;
     }
     var box = document.createElement('div'); box.className = 'person-list';
-    list.forEach(function (b) {
+    frag.appendChild(renderChunkedList(box, list, function (b) {
       var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
       row.appendChild(makeAvatar(b.avatarUrl, b.nameRendered || b.name, b.id));
       var bd = document.createElement('div'); bd.className = 'row-body';
@@ -3437,9 +3692,8 @@
       row.appendChild(bd);
       row.appendChild(makeChevron());
       row.addEventListener('click', function () { openContactProfile(b.id); });
-      box.appendChild(row);
-    });
-    frag.appendChild(box);
+      return row;
+    }));
     return frag;
   }
 
@@ -3449,9 +3703,10 @@
     var body = document.createElement('div'); body.className = 'sub-body';
     var sb = makeSearchBox(state.blockedQuery, '搜索黑名单联系人', true, function (v) {
       state.blockedQuery = v;
+      resetLazyState();
       var h = document.getElementById('blockedHost');
       if (h) { h.textContent = ''; h.appendChild(buildBlockedHost()); }
-    });
+    }, null, 90);
     body.appendChild(sb.box);
     var host = document.createElement('div'); host.id = 'blockedHost';
     host.appendChild(buildBlockedHost());
@@ -3462,6 +3717,7 @@
 
   // Root render
   function render() {
+    resetLazyState();
     var sheetViews = {chats_only: 1, groups: 1, new_group: 1, labels: 1, label_detail: 1, label_members: 1, oa: 1, wecom: 1, blocked: 1};
     var isSheet = !state.loading && !state.error && !!sheetViews[state.view];
     var showNativeBack = !state.loading && !state.error && state.view !== 'main';

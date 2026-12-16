@@ -124,6 +124,7 @@ class WebApp(
         self._group_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._group_allowed_avatars: OrderedDict[str, set[str]] = OrderedDict()
         self._directory_allowed_avatars: OrderedDict[str, set[str]] = OrderedDict()
+        self._directory_snapshot_allowed: frozenset[str] = frozenset()
         self._red_packet_allowed_avatars: OrderedDict[str, tuple[set[str], str]] = OrderedDict()
         # In-memory TTL caches & singleflight tasks for instant Mini App loading
         self._bg_prewarm_enabled: bool = False
@@ -134,8 +135,13 @@ class WebApp(
         self._labels_inflight: asyncio.Task | None = None
         self._directory_cache: tuple[dict, float] | None = None
         self._directory_inflight: asyncio.Task | None = None
+        self._directory_last_used_at: float = 0.0
+        self._directory_prewarm_backoff_until: float = 0.0
+        self._directory_prewarm_failures: int = 0
         self._group_cache: OrderedDict[str, tuple[tuple[dict, list[dict], bool], float]] = OrderedDict()
         self._group_inflight: dict[str, asyncio.Task] = {}
+        # Lightweight per-group directory metadata cache (gid -> (meta_or_None, catalog_version, ts))
+        self._group_meta_cache: OrderedDict[str, tuple[dict | None, str, float]] = OrderedDict()
 
     # ------------------------------------------------------------------ HTTP lifecycle & routing
     def make_app(self) -> web.Application:
@@ -236,16 +242,19 @@ class WebApp(
 
     async def _background_cache_loop(self, interval: float) -> None:
         try:
-            await asyncio.sleep(0.5)
             while True:
-                if getattr(self.bridge, "wx_ready", False):
+                await asyncio.sleep(interval)
+                if not self._is_wx_online_for_bg():
+                    continue
+                if self._is_directory_recently_used():
                     try:
                         await self.prewarm_directory(force=False)
                     except asyncio.CancelledError:
                         raise
                     except Exception:
                         log.debug("Background directory cache warm-up failed", exc_info=True)
-                await asyncio.sleep(interval)
+                else:
+                    self._prune_idle_directory_caches()
         except asyncio.CancelledError:
             return
 
@@ -263,8 +272,10 @@ class WebApp(
     def invalidate_group(self, room: str | None = None) -> None:
         if room:
             self._group_cache.pop(room, None)
+            self._group_meta_cache.pop(room, None)
         else:
             self._group_cache.clear()
+            self._group_meta_cache.clear()
         self._directory_cache = None
 
     def invalidate_directory(self) -> None:
@@ -274,7 +285,9 @@ class WebApp(
         self._contact_cache.clear()
         self._labels_cache = None
         self._directory_cache = None
+        self._directory_snapshot_allowed = frozenset()
         self._group_cache.clear()
+        self._group_meta_cache.clear()
         self._moments_media_cache.clear()
         self._moments_media_cache_bytes = 0
         self._moments_media_kinds.clear()
