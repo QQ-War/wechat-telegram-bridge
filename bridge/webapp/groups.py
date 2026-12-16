@@ -248,10 +248,14 @@ class GroupsWebMixin:
                         g_copy["folded"] = bool(th.get("folded"))
                         g_copy["_foldSupported"] = True
                 entry = (g_copy, list(m_raw), unavail)
-                self._group_cache[room] = (entry, time.monotonic())
+                now_g = time.monotonic()
+                self._group_cache[room] = (entry, now_g)
                 self._group_cache.move_to_end(room)
                 while len(self._group_cache) > _GROUP_CACHE_MAX:
                     self._group_cache.popitem(last=False)
+                # Backfill lightweight directory group metadata so large-directory summary entries stay up to date
+                if hasattr(self, "_seed_group_meta_from_detail"):
+                    self._seed_group_meta_from_detail(room, g_copy, now_g)
                 return entry
 
             task = asyncio.create_task(_fetch())

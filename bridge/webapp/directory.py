@@ -39,12 +39,17 @@ _ALPHA_RE = re.compile(r"[A-Za-z]")
 _LABEL_BATCH_MAX = 50
 _DIRECTORY_CACHE_TTL = 300.0
 _DIRECTORY_CACHE_SOFT_TTL = 60.0
+_DIRECTORY_DISK_KEY = "directory:v1"
+_DIRECTORY_DISK_FRESH_TTL = 120.0
+_DIRECTORY_DISK_STALE_TTL = 3600.0
+_DIRECTORY_FIRST_WAIT = 0.5
+_DIRECTORY_POLL_WAIT = 4.0
 _DIRECTORY_BG_ACTIVE_WINDOW = 1800.0
 _DIRECTORY_PREWARM_BACKOFF_BASE = 30.0
 _DIRECTORY_PREWARM_BACKOFF_MAX = 600.0
 _GROUP_META_CACHE_TTL = 3600.0
 _GROUP_META_CACHE_MAX = 4000
-_GROUP_ENRICH_CONCURRENCY = 4
+_GROUP_ENRICH_MAX_GROUPS = 200
 _DIRECTORY_CATALOG_CONCURRENCY = 3
 _DIRECTORY_OFFLOAD_THRESHOLD = 200
 _DIRECTORY_GZIP_MIN_BYTES = 1024
@@ -820,11 +825,76 @@ class DirectoryWebMixin:
             for gid in expired:
                 self._group_meta_cache.pop(gid, None)
 
+    def _directory_identity(self) -> str:
+        """Account-scoped identity key isolating persisted snapshots & avatar caches across accounts."""
+        acc = str(getattr(self.bridge.wx, "account", "") or "").strip()
+        if not acc:
+            return ""
+        wxid = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+        return f"{acc}:{wxid}"
+
     def _put_group_meta_cache(self, gid: str, meta: dict | None, version: str, now: float) -> None:
         self._group_meta_cache[gid] = (meta, version, now)
         self._group_meta_cache.move_to_end(gid)
         while len(self._group_meta_cache) > _GROUP_META_CACHE_MAX:
             self._group_meta_cache.popitem(last=False)
+
+    def _seed_group_meta_from_detail(self, gid: str, detail: dict, now: float | None = None) -> None:
+        """Backfill lightweight directory group metadata when a group is opened in Group Mini App."""
+        if not gid or not isinstance(detail, dict) or "isInGroup" not in detail:
+            return
+        ts = now if now is not None else time.monotonic()
+        ver = str(detail.get("version") or "")
+        meta = None if detail.get("isInGroup") is False else _extract_group_meta(detail)
+        self._put_group_meta_cache(gid, meta, ver, ts)
+
+    async def _save_directory_snapshot(self, identity: str, snap: dict) -> None:
+        """Persist a ticket-free directory snapshot to `bridge.db` for fast cold starts."""
+        if not identity:
+            return
+        try:
+            saved = dict(snap, allowedUids=list(snap.get("allowedUids") or ()))
+            payload = [identity, time.time(), saved]
+            total = len(saved.get("friends") or ()) + len(saved.get("groups") or ())
+            if total >= _DIRECTORY_ENCODE_OFFLOAD_ITEMS:
+                encoded = await asyncio.to_thread(
+                    json.dumps, payload, ensure_ascii=False, separators=(",", ":"),
+                )
+            else:
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            self.bridge.store.set(_DIRECTORY_DISK_KEY, encoded)
+        except Exception:
+            log.warning("Could not save directory snapshot", exc_info=True)
+
+    async def _load_directory_snapshot(self, identity: str) -> tuple[dict, float] | None:
+        """Load an account-scoped persisted snapshot `(snap, age_seconds)` if still within stale TTL."""
+        if not identity:
+            return None
+        try:
+            raw = self.bridge.store.get(_DIRECTORY_DISK_KEY)
+            if not raw:
+                return None
+            if len(raw) >= 65536:
+                parsed = await asyncio.to_thread(json.loads, raw)
+            else:
+                parsed = json.loads(raw)
+            if not isinstance(parsed, list) or len(parsed) != 3:
+                return None
+            owner, saved_at, snap = parsed
+            if owner != identity or not isinstance(snap, dict):
+                return None
+            age = time.time() - float(saved_at)
+            if age < 0.0 or age >= _DIRECTORY_DISK_STALE_TTL:
+                return None
+            allowed = snap.get("allowedUids")
+            snap["allowedUids"] = frozenset(allowed) if isinstance(allowed, (list, set, frozenset)) else frozenset()
+            return snap, age
+        except (ValueError, TypeError):
+            log.warning("Ignoring invalid directory snapshot")
+            return None
+        except Exception:
+            log.debug("Could not read directory snapshot", exc_info=True)
+            return None
 
     async def _directory_json_response(
         self,
@@ -905,10 +975,16 @@ class DirectoryWebMixin:
             return
         self._spawn(self.prewarm_directory(force=False))
 
-    async def _fetch_directory_raw(self, *, force: bool = False, refresh_groups: bool = False) -> dict:
+    async def _fetch_directory_raw(
+        self,
+        *,
+        force: bool = False,
+        refresh_groups: bool = False,
+        preview: bool = False,
+    ) -> dict:
         """Fetch & sort the ticket-independent directory snapshot with TTL cache, SWR & singleflight."""
         now = time.monotonic()
-        if not force and self._directory_cache is not None:
+        if not preview and not force and self._directory_cache is not None:
             snap, ts = self._directory_cache
             age = now - ts
             if age < _DIRECTORY_CACHE_TTL:
@@ -920,21 +996,24 @@ class DirectoryWebMixin:
                     self._spawn(self._refresh_directory_bg())
                 return snap
 
-        task = None if (force or refresh_groups) else self._directory_inflight
+        task = None if (force or refresh_groups or preview) else self._directory_inflight
         if task is None:
             async def _fetch() -> dict:
                 wx = self.bridge.wx
                 self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+                identity = self._directory_identity()
                 catalog_sem = asyncio.Semaphore(_DIRECTORY_CATALOG_CONCURRENCY)
 
                 async def _safe_friends() -> list[dict]:
                     async with catalog_sem:
-                        return await wx.list_contacts(relation="friend", limit=200, max_pages=25)
+                        return await wx.list_contacts(
+                            relation="friend", limit=200, max_pages=1 if preview else 25,
+                        )
 
                 async def _safe_groups() -> list[dict]:
                     async with catalog_sem:
                         try:
-                            return await wx.list_groups(limit=200, max_pages=15)
+                            return await wx.list_groups(limit=200, max_pages=1 if preview else 15)
                         except WeChatError as e:
                             if e.code in _DIRECTORY_TRANSIENT_PREWARM_CODES:
                                 log.debug("Directory list_groups deferred: %s", e.code)
@@ -969,23 +1048,30 @@ class DirectoryWebMixin:
                         except WeChatError:
                             return []
 
-                (
-                    raw_friends,
-                    raw_groups,
-                    pending_reqs,
-                    labels_tuple,
-                    raw_oa,
-                    raw_threads,
-                ) = await asyncio.gather(
-                    _safe_friends(),
-                    _safe_groups(),
-                    _safe_pending_requests(),
-                    _safe_labels(),
-                    _safe_oa_search(),
-                    _safe_threads(),
-                )
+                if preview:
+                    raw_friends, raw_groups = await asyncio.gather(_safe_friends(), _safe_groups())
+                    pending_reqs = 0
+                    labels_tuple: tuple[list[dict], bool, bool, str] = ([], False, False, "")
+                    raw_oa: list[dict] = []
+                    raw_threads: list[dict] = []
+                else:
+                    (
+                        raw_friends,
+                        raw_groups,
+                        pending_reqs,
+                        labels_tuple,
+                        raw_oa,
+                        raw_threads,
+                    ) = await asyncio.gather(
+                        _safe_friends(),
+                        _safe_groups(),
+                        _safe_pending_requests(),
+                        _safe_labels(),
+                        _safe_oa_search(),
+                        _safe_threads(),
+                    )
                 extra_wecom: list[dict] = []
-                if len(raw_friends) >= 200 * 25:
+                if not preview and len(raw_friends) >= 200 * 25:
                     try:
                         extra_wecom = await wx.list_contacts(
                             search="@openim", relation="friend", limit=200, max_pages=5,
@@ -1026,7 +1112,7 @@ class DirectoryWebMixin:
                             )
 
                 _ingest_threads(raw_threads)
-                if fold_supported and len(raw_threads) >= 200:
+                if not preview and fold_supported and len(raw_threads) >= 200:
                     try:
                         _ingest_threads(await wx.list_threads(limit=200, folded=True))
                     except WeChatError:
@@ -1045,19 +1131,16 @@ class DirectoryWebMixin:
                         continue
                     unique_raw_groups.append((gid, raw))
 
-                group_sem = asyncio.Semaphore(_GROUP_ENRICH_CONCURRENCY)
-                stop_enrich = False
-
-                async def _enrich_group(gid: str, raw: dict) -> tuple[str, dict] | None:
-                    nonlocal stop_enrich
-                    # agent-wechat's GET /groups only returns catalog summaries (no isInGroup,
-                    # savedToContacts, remark, or muted); enrich via local GET /groups/{id} and
-                    # cache lightweight per-group metadata so subsequent refreshes avoid N+1 storms.
+                # First pass: resolve groups already complete or hitting local metadata caches without I/O.
+                resolved_groups: list[tuple[str, dict] | None] = []
+                uncached_groups: list[tuple[str, dict, str]] = []
+                now_m = time.monotonic()
+                for gid, raw in unique_raw_groups:
                     if "isInGroup" in raw and "savedToContacts" in raw:
-                        return (gid, raw)
+                        resolved_groups.append((gid, raw))
+                        continue
                     catalog_ver = str(raw.get("version") or "")
                     if not refresh_groups:
-                        now_m = time.monotonic()
                         meta_entry = self._group_meta_cache.get(gid)
                         if meta_entry is not None:
                             meta_c, ver_c, ts_m = meta_entry
@@ -1066,52 +1149,74 @@ class DirectoryWebMixin:
                             ):
                                 self._group_meta_cache.move_to_end(gid)
                                 if meta_c is None:
-                                    return None
+                                    continue
                                 merged = _merge_group_meta(raw, meta_c)
-                                return None if merged.get("isInGroup") is False else (gid, merged)
+                                if merged.get("isInGroup") is not False:
+                                    resolved_groups.append((gid, merged))
+                                continue
                         cached_g = self._group_cache.get(gid)
                         if cached_g is not None:
                             (g_c, _, _), ts_c = cached_g
                             if (now_m - ts_c) < 180.0 and "isInGroup" in g_c:
                                 meta_from_g = None if g_c.get("isInGroup") is False else _extract_group_meta(g_c)
                                 self._put_group_meta_cache(gid, meta_from_g, catalog_ver, now_m)
-                                if meta_from_g is None:
-                                    return None
-                                return (gid, _merge_group_meta(raw, meta_from_g))
-                    if stop_enrich:
-                        return (gid, raw)
-                    async with group_sem:
+                                if meta_from_g is not None:
+                                    resolved_groups.append((gid, _merge_group_meta(raw, meta_from_g)))
+                                continue
+                    uncached_groups.append((gid, raw, catalog_ver))
+
+                # Adaptively skip blocking N+1 GET /groups/{id} storms on huge uncached group catalogs
+                # or preview loads; keep summaries and enrich individual groups on demand when opened.
+                summary_groups = False
+                if uncached_groups and (preview or len(uncached_groups) > _GROUP_ENRICH_MAX_GROUPS):
+                    summary_groups = True
+                    for gid, raw, _ in uncached_groups:
+                        resolved_groups.append((gid, raw))
+                    enriched_groups = resolved_groups
+                elif uncached_groups:
+                    stop_enrich = False
+
+                    async def _enrich_one(gid: str, raw: dict, catalog_ver: str) -> tuple[str, dict] | None:
+                        nonlocal stop_enrich
                         if stop_enrich:
                             return (gid, raw)
-                        try:
-                            detail = await wx.group(gid)
-                        except WeChatError as e:
-                            if e.code in ("not_found", "group_contact_unavailable"):
-                                self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
-                                return None
-                            if e.code in _GROUP_ENRICH_ABORT_CODES:
-                                stop_enrich = True
-                                log.debug(
-                                    "Directory group enrichment aborted at %s (%s); keeping catalog summaries",
-                                    gid, e.code,
-                                )
-                            else:
-                                log.debug("Directory group detail fetch failed for %s: %s", gid, e.code)
+                        async with self._directory_group_sem:
+                            if stop_enrich:
+                                return (gid, raw)
+                            try:
+                                detail = await wx.group(gid)
+                            except WeChatError as e:
+                                if e.code in ("not_found", "group_contact_unavailable"):
+                                    self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
+                                    return None
+                                if e.code in _GROUP_ENRICH_ABORT_CODES:
+                                    stop_enrich = True
+                                    log.debug(
+                                        "Directory group enrichment aborted at %s (%s); keeping catalog summaries",
+                                        gid, e.code,
+                                    )
+                                else:
+                                    log.debug("Directory group detail fetch failed for %s: %s", gid, e.code)
+                                return (gid, raw)
+                        if not isinstance(detail, dict):
                             return (gid, raw)
-                    if not isinstance(detail, dict):
-                        return (gid, raw)
-                    merged = _merge_group_meta(raw, detail)
-                    if merged.get("isInGroup") is False:
-                        self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
-                        return None
-                    self._put_group_meta_cache(gid, _extract_group_meta(detail), catalog_ver, time.monotonic())
-                    return (gid, merged)
+                        merged = _merge_group_meta(raw, detail)
+                        if merged.get("isInGroup") is False:
+                            self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
+                            return None
+                        self._put_group_meta_cache(gid, _extract_group_meta(detail), catalog_ver, time.monotonic())
+                        return (gid, merged)
 
-                enriched_groups = list(
-                    await asyncio.gather(
-                        *(_enrich_group(gid, raw) for gid, raw in unique_raw_groups),
+                    fetched_groups = list(
+                        await asyncio.gather(
+                            *(_enrich_one(gid, raw, ver) for gid, raw, ver in uncached_groups),
+                        )
                     )
-                )
+                    if stop_enrich:
+                        summary_groups = True
+                    enriched_groups = resolved_groups + fetched_groups
+                else:
+                    enriched_groups = resolved_groups
 
                 build_args = (
                     self_id,
@@ -1133,6 +1238,10 @@ class DirectoryWebMixin:
                     snap_out, seed_candidates = await asyncio.to_thread(_build_directory_snapshot_sync, *build_args)
                 else:
                     snap_out, seed_candidates = _build_directory_snapshot_sync(*build_args)
+                snap_out["summaryGroups"] = summary_groups
+
+                if preview:
+                    return snap_out
 
                 if seed_candidates:
                     dest_for = self.bridge._dest_for_thread
@@ -1152,10 +1261,15 @@ class DirectoryWebMixin:
 
                 self._directory_prewarm_failures = 0
                 self._directory_prewarm_backoff_until = 0.0
+                self._directory_dirty = False
                 self._directory_snapshot_allowed = snap_out["allowedUids"]
                 self._directory_cache = (snap_out, time.monotonic())
+                if identity and identity == self._directory_identity():
+                    await self._save_directory_snapshot(identity, snap_out)
                 return snap_out
 
+            if preview:
+                return await _fetch()
             task = asyncio.create_task(_fetch())
             self._directory_inflight = task
 
@@ -1167,6 +1281,80 @@ class DirectoryWebMixin:
 
             task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
+
+    async def _progressive_directory(self, eid: str, ticket: str, *, polling: bool = False) -> dict:
+        """Keep every HTTP request short for large accounts: fast complete on small ones, preview+poll on large."""
+        now = time.monotonic()
+        if not self._directory_dirty and self._directory_cache is not None:
+            snap_c, ts_c = self._directory_cache
+            if (now - ts_c) < _DIRECTORY_CACHE_TTL:
+                if (
+                    (now - ts_c) >= _DIRECTORY_CACHE_SOFT_TTL
+                    and self._directory_inflight is None
+                    and now >= self._directory_prewarm_backoff_until
+                ):
+                    self._spawn(self._refresh_directory_bg())
+                return self._materialize_directory_state(snap_c, eid, ticket)
+
+        job = self._directory_job
+        if job is not None and job.done() and not polling:
+            if (
+                job.cancelled()
+                or job.exception() is not None
+                or self._directory_dirty
+                or self._directory_cache is None
+                or (now - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL
+            ):
+                self._directory_job = None
+                job = None
+
+        if job is None:
+            self._directory_preview = None
+            identity = self._directory_identity()
+            disk_loaded = await self._load_directory_snapshot(identity) if identity else None
+            if disk_loaded is not None:
+                disk_snap, disk_age = disk_loaded
+                if not self._directory_dirty and disk_age < _DIRECTORY_DISK_FRESH_TTL:
+                    self._directory_cache = (disk_snap, max(0.0, time.monotonic() - disk_age))
+                    return self._materialize_directory_state(disk_snap, eid, ticket)
+                self._directory_preview = disk_snap
+
+            job = asyncio.create_task(self._fetch_directory_raw())
+            self._directory_job = job
+
+            def _consume(t: asyncio.Task) -> None:
+                if not t.cancelled():
+                    t.exception()
+
+            job.add_done_callback(_consume)
+
+        if not job.done():
+            await asyncio.wait([job], timeout=_DIRECTORY_POLL_WAIT if polling else _DIRECTORY_FIRST_WAIT)
+
+        if job.done():
+            if self._directory_job is job:
+                self._directory_job = None
+                self._directory_preview = None
+            return self._materialize_directory_state(job.result(), eid, ticket)
+
+        if not polling:
+            if self._directory_preview is None:
+                try:
+                    self._directory_preview = await self._fetch_directory_raw(preview=True)
+                except WeChatError:
+                    pass
+                if job.done():
+                    if self._directory_job is job:
+                        self._directory_job = None
+                        self._directory_preview = None
+                    return self._materialize_directory_state(job.result(), eid, ticket)
+            if self._directory_preview is not None:
+                return {
+                    **self._materialize_directory_state(self._directory_preview, eid, ticket),
+                    "pending": True,
+                    "preview": True,
+                }
+        return {"pending": True}
 
     def _materialize_directory_state(self, snap: dict, eid: str, ticket: str) -> dict:
         """Stamp fresh per-request ticket avatar URLs and live `hasChat` flags onto a cached snapshot."""
@@ -1190,6 +1378,7 @@ class DirectoryWebMixin:
         return {
             "friends": _stamp(snap["friends"]),
             "groups": _stamp(snap["groups"]),
+            "summaryGroups": bool(snap.get("summaryGroups")),
             "labels": [dict(lb) for lb in snap["labels"]],
             "labelsSupported": snap["labelsSupported"],
             "labelsRefreshPending": snap["labelsRefreshPending"],
@@ -1223,9 +1412,9 @@ class DirectoryWebMixin:
             return web.Response(status=403, text="forbidden")
         if not self._is_directory_uid_allowed(eid, uid):
             return web.Response(status=403, text="forbidden")
-        got = await self._get_history_avatar(uid)
+        got = await self._get_history_avatar(uid, cache_only=True)
         if got is None:
-            return web.Response(status=404, text="not found")
+            return web.Response(status=204, headers={"Cache-Control": "no-store"})
         raw, content_type = got
         return web.Response(
             body=raw,
@@ -1266,9 +1455,12 @@ class DirectoryWebMixin:
         try:
             if action == "get":
                 refresh = bool(body.get("refresh"))
-                state = await self._build_directory_state(
-                    eid, ticket, force=refresh, refresh_groups=refresh,
-                )
+                if body.get("progressive") and not refresh:
+                    state = await self._progressive_directory(eid, ticket, polling=bool(body.get("poll")))
+                else:
+                    state = await self._build_directory_state(
+                        eid, ticket, force=refresh, refresh_groups=refresh,
+                    )
                 return await self._directory_json_response(request, {"ticket": ticket, **state})
 
             if action == "requests":

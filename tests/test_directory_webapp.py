@@ -1,6 +1,7 @@
 """WeChat Address Book (通讯录) Mini App tests."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -1402,9 +1403,244 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             "DIR_CACHE_MAX_ITEMS",
             "setCheckCircleState",
             "requestAnimationFrame",
+            "avatarQueue",
+            "AVATAR_CONCURRENCY",
+            "progressive: true",
+            "summaryGroups",
+            "partialNotice",
         ):
             self.assertIn(needle, dir_html)
         self.assertNotIn("backdrop-filter", dir_html)
+
+    async def test_progressive_directory_fast_small_slow_preview_poll_and_sqlite_snapshot(self):
+        app = self.b.web_app
+        owner_init = _make_init_data(self.bot_token, 999)
+        url = f"{self.base}/directory/main/data"
+
+        # 1) Small/fast account completes in one single progressive HTTP call with no preview double-fetch
+        self.daemon.http_calls.clear()
+        async with self.http.post(url, json={"initData": owner_init, "progressive": True}) as r:
+            self.assertEqual(r.status, 200)
+            fast = await r.json()
+        self.assertFalse(fast.get("pending"))
+        self.assertEqual(fast["counts"]["friends"], 5)
+        saved_raw = self.b.store.get("directory:v1")
+        self.assertTrue(saved_raw)
+        self.assertNotIn(fast["ticket"], saved_raw)
+        # Only one list_contacts(friend) + one list_contacts(gh_) — no extra preview page
+        contact_gets = [p for m, p in self.daemon.http_calls if m == "GET" and p.endswith("/contacts")]
+        self.assertEqual(len(contact_gets), 2)
+
+        # 2) Clean restart hits fresh persisted bridge.db snapshot with zero daemon HTTP calls
+        app._directory_cache = None
+        app._directory_dirty = False
+        app._directory_job = None
+        self.daemon.http_calls.clear()
+        async with self.http.post(url, json={"initData": owner_init, "progressive": True}) as r:
+            self.assertEqual(r.status, 200)
+            restarted = await r.json()
+        self.assertFalse(restarted.get("pending"))
+        self.assertEqual(self.daemon.http_calls, [])
+        self.assertIn(restarted["ticket"], restarted["friends"][0]["avatarUrl"])
+
+        # 3) Cold slow start (no snapshot yet) returns 1-page preview quickly, then poll finishes full load
+        self.b.store.set("directory:v1", "")
+        app.invalidate_all_caches()
+        self.daemon.minimal_group_list = True
+        ready = asyncio.Event()
+        orig_list_groups = self.b.wx.list_groups
+
+        async def slow_groups(**kw):
+            if kw.get("max_pages", 15) > 1:
+                await ready.wait()
+            return await orig_list_groups(**kw)
+
+        self.b.wx.list_groups = slow_groups
+        try:
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+                self.assertEqual(r.status, 200)
+                preview = await r.json()
+            self.assertTrue(preview.get("pending"))
+            self.assertTrue(preview.get("preview"))
+            self.assertTrue(preview.get("summaryGroups"))
+            self.assertTrue(preview["friends"])
+            self.assertTrue(preview["groups"])
+            # Preview must not have run GET /groups/{id}
+            self.assertFalse(any(m == "GET" and "/groups/" in p for m, p in self.daemon.http_calls))
+
+            ready.set()
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": True}) as r:
+                self.assertEqual(r.status, 200)
+                full = await r.json()
+            self.assertFalse(full.get("pending"))
+            self.assertEqual(full["counts"]["friends"], 5)
+            self.assertEqual(full["counts"]["groups"], 2)
+        finally:
+            self.b.wx.list_groups = orig_list_groups
+
+        # 4) Dirty state (after live contact edit) serves disk snapshot as preview while refreshing fresh data
+        self.daemon.contacts[FRIEND_L]["remark"] = "林总监"
+        self.daemon.contacts[FRIEND_L]["displayName"] = "林总监"
+        await self.b.handle_event({"kind": "contact.updated", "data": {"contactId": FRIEND_L}})
+        self.assertTrue(app._directory_dirty)
+        ready2 = asyncio.Event()
+
+        async def slow_groups_2(**kw):
+            await ready2.wait()
+            return await orig_list_groups(**kw)
+
+        self.b.wx.list_groups = slow_groups_2
+        try:
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+                self.assertEqual(r.status, 200)
+                stale_prev = await r.json()
+            self.assertTrue(stale_prev.get("pending"))
+            self.assertTrue(stale_prev.get("preview"))
+            ready2.set()
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": True}) as r:
+                self.assertEqual(r.status, 200)
+                refreshed = await r.json()
+            self.assertFalse(refreshed.get("pending"))
+            by_id = {f["id"]: f for f in refreshed["friends"]}
+            self.assertEqual(by_id[FRIEND_L]["name"], "林总监")
+        finally:
+            self.b.wx.list_groups = orig_list_groups
+
+        # 5) Switching WeChat account ignores previous account's persisted snapshot
+        app._directory_cache = None
+        app._directory_dirty = False
+        self.b._self_wxid = "wxid_different_account"
+        self.daemon.http_calls.clear()
+        async with self.http.post(url, json={"initData": owner_init, "progressive": True}) as r:
+            self.assertEqual(r.status, 200)
+        self.assertTrue(self.daemon.http_calls)
+
+    async def test_adaptive_group_summary_mode_above_200_groups_and_group_open_backfill(self):
+        self.daemon.minimal_group_list = True
+        self.daemon.groups[ROOM_SAVED].update({
+            "remark": "点开后回填备注",
+            "savedToContacts": True,
+            "muted": True,
+            "isInGroup": True,
+        })
+        for i in range(205):
+            self.daemon.add_group(f"880{i}@chatroom", f"大群{i}", isInGroup=True, savedToContacts=False)
+
+        self.b.web_app.invalidate_all_caches()
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 1) > 200 uncached minimal groups skips N+1 GET /groups/{id} storm and flags summaryGroups=True
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            data = await r.json()
+        self.assertTrue(data["summaryGroups"])
+        self.assertEqual(data["counts"]["groups"], 207)
+        self.assertFalse(any(m == "GET" and "/groups/" in p for m, p in self.daemon.http_calls))
+
+        # 2) Opening a single Group Mini App backfills _group_meta_cache for subsequent directory loads
+        self.daemon.group_members[ROOM_SAVED] = [{"id": SELF_ID, "displayName": "我"}]
+        async with self.http.post(f"{self.base}/group/r_101/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+        self.assertIn(ROOM_SAVED, self.b.web_app._group_meta_cache)
+
+        self.b.web_app.invalidate_directory()
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            data2 = await r.json()
+        self.assertTrue(data2["summaryGroups"])
+        self.assertFalse(any(m == "GET" and "/groups/" in p for m, p in self.daemon.http_calls))
+        by_gid = {g["id"]: g for g in data2["groups"]}
+        self.assertTrue(by_gid[ROOM_SAVED]["savedToContacts"])
+        self.assertEqual(by_gid[ROOM_SAVED]["remark"], "点开后回填备注")
+
+    async def test_directory_avatar_cache_only_negative_cache_burst_bound_and_account_isolation(self):
+        app = self.b.web_app
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/directory/main/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            ticket = (await r.json())["ticket"]
+
+        # 1) Directory avatar endpoint uses cache-only lookup (204 on miss, never triggers POST /refresh)
+        self.daemon.avatar_refresh_requests.clear()
+        self.daemon.http_calls.clear()
+        async with self.http.get(f"{self.base}/directory/main/avatar/{FRIEND_C}?ticket={ticket}") as r:
+            self.assertEqual(r.status, 204)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
+        self.assertIn(FRIEND_C, app._avatar_missing)
+
+        # Second request hits 404 negative cache with zero daemon calls
+        self.daemon.http_calls.clear()
+        async with self.http.get(f"{self.base}/directory/main/avatar/{FRIEND_C}?ticket={ticket}") as r:
+            self.assertEqual(r.status, 204)
+        self.assertEqual(self.daemon.http_calls, [])
+
+        # SSE contact.updated clears negative cache for that contact
+        await self.b.handle_event({"kind": "contact.updated", "data": {"contactId": FRIEND_C}})
+        self.assertNotIn(FRIEND_C, app._avatar_missing)
+
+        # 2) Transient timeouts do not poison negative cache; 404s do
+        seen_methods: list[str] = []
+
+        def flaky_avatar_handler(request: httpx.Request) -> httpx.Response:
+            seen_methods.append(request.method)
+            if request.url.path.endswith("/missing_u"):
+                return httpx.Response(404)
+            if request.url.path.endswith("/slow_u"):
+                raise httpx.ReadTimeout("slow")
+            return httpx.Response(200, content=AVATAR, headers={"Content-Type": "image/png"})
+
+        old_http = self.b.wx.http
+        async with httpx.AsyncClient(transport=httpx.MockTransport(flaky_avatar_handler)) as client:
+            self.b.wx.http = client
+            try:
+                for _ in range(2):
+                    self.assertIsNone(await app._get_history_avatar("missing_u", cache_only=True))
+                    self.assertIsNone(await app._get_history_avatar("slow_u", cache_only=True))
+                    got = await app._get_history_avatar("found_u", cache_only=True)
+                    self.assertEqual(got, (AVATAR, "image/png"))
+                # missing_u: 1 GET (2nd hit negative cache), found_u: 1 GET (2nd hit RAM cache), slow_u: 2 GETs
+                self.assertEqual(seen_methods, ["GET"] * 4)
+                self.assertIn("missing_u", app._avatar_missing)
+                self.assertNotIn("slow_u", app._avatar_missing)
+                self.assertIn("found_u", app._avatar_cache)
+            finally:
+                self.b.wx.http = old_http
+
+        # 3) Account identity switch clears both positive & negative avatar caches
+        self.b._self_wxid = "wxid_switched_account"
+        self.daemon.http_calls.clear()
+        self.assertIsNone(await app._get_history_avatar("missing_u", cache_only=True))
+        self.assertNotIn("found_u", app._avatar_cache)
+        self.assertTrue(self.daemon.http_calls)
+
+        # 4) Burst of 100 concurrent cache_only lookups is strictly bounded (peak <= 4, inflight <= 8, singleflight)
+        app._avatar_cache.clear()
+        app._avatar_missing.clear()
+        active = peak = 0
+        fetched: list[str] = []
+        orig_cached_avatar = self.b.wx.cached_avatar
+
+        async def tracked_cached_avatar(uid: str) -> bytes | None:
+            nonlocal active, peak
+            fetched.append(uid)
+            active += 1
+            peak = max(peak, active)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return AVATAR
+
+        self.b.wx.cached_avatar = tracked_cached_avatar
+        try:
+            ids = ["same_u"] * 10 + [f"burst_{i}" for i in range(90)]
+            await asyncio.gather(*(app._get_history_avatar(uid, cache_only=True) for uid in ids))
+            self.assertLessEqual(peak, 4)
+            self.assertEqual(fetched.count("same_u"), 1)
+            self.assertLessEqual(len(fetched), 8)
+            self.assertFalse(app._avatar_fetches)
+        finally:
+            self.b.wx.cached_avatar = orig_cached_avatar
 
 
 if __name__ == "__main__":

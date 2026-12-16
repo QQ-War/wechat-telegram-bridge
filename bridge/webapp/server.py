@@ -90,8 +90,11 @@ class WebApp(
         self._history_item_locks: dict[tuple[str, str, bool], asyncio.Lock] = {}
         self._history_sticker_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._history_sticker_cache_bytes: int = 0
+        self._avatar_owner: str = ""
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
-        self._avatar_fetches: dict[str, asyncio.Task] = {}
+        self._avatar_missing: OrderedDict[str, float] = OrderedDict()
+        self._avatar_fetches: dict[tuple[str, str, bool], asyncio.Task] = {}
+        self._avatar_slots = asyncio.Semaphore(4)
         self._openim_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._member_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._moments_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -134,7 +137,10 @@ class WebApp(
         self._labels_cache: tuple[tuple[list[dict], bool, bool, str], float] | None = None
         self._labels_inflight: asyncio.Task | None = None
         self._directory_cache: tuple[dict, float] | None = None
+        self._directory_preview: dict | None = None
+        self._directory_job: asyncio.Task | None = None
         self._directory_inflight: asyncio.Task | None = None
+        self._directory_dirty: bool = False
         self._directory_last_used_at: float = 0.0
         self._directory_prewarm_backoff_until: float = 0.0
         self._directory_prewarm_failures: int = 0
@@ -142,6 +148,7 @@ class WebApp(
         self._group_inflight: dict[str, asyncio.Task] = {}
         # Lightweight per-group directory metadata cache (gid -> (meta_or_None, catalog_version, ts))
         self._group_meta_cache: OrderedDict[str, tuple[dict | None, str, float]] = OrderedDict()
+        self._directory_group_sem = asyncio.Semaphore(4)
 
     # ------------------------------------------------------------------ HTTP lifecycle & routing
     def make_app(self) -> web.Application:
@@ -214,6 +221,9 @@ class WebApp(
         if self._labels_inflight is not None:
             pending.append(self._labels_inflight)
             self._labels_inflight = None
+        if self._directory_job is not None:
+            pending.append(self._directory_job)
+            self._directory_job = None
         if self._directory_inflight is not None:
             pending.append(self._directory_inflight)
             self._directory_inflight = None
@@ -261,30 +271,48 @@ class WebApp(
     def invalidate_contact(self, wx_id: str | None = None) -> None:
         if wx_id:
             self._contact_cache.pop(wx_id, None)
+            self._avatar_missing.pop(wx_id, None)
         else:
             self._contact_cache.clear()
+            self._avatar_missing.clear()
         self._directory_cache = None
+        self._directory_dirty = True
 
     def invalidate_labels(self) -> None:
         self._labels_cache = None
         self._directory_cache = None
+        self._directory_dirty = True
 
     def invalidate_group(self, room: str | None = None) -> None:
         if room:
             self._group_cache.pop(room, None)
             self._group_meta_cache.pop(room, None)
+            self._avatar_missing.pop(room, None)
         else:
             self._group_cache.clear()
             self._group_meta_cache.clear()
+            self._avatar_missing.clear()
         self._directory_cache = None
+        self._directory_dirty = True
 
     def invalidate_directory(self) -> None:
         self._directory_cache = None
+        self._directory_dirty = True
 
     def invalidate_all_caches(self) -> None:
+        self._avatar_cache.clear()
+        self._avatar_missing.clear()
+        self._directory_preview = None
+        if self._directory_job is not None:
+            self._directory_job.cancel()
+            self._directory_job = None
+        if self._directory_inflight is not None:
+            self._directory_inflight.cancel()
+            self._directory_inflight = None
         self._contact_cache.clear()
         self._labels_cache = None
         self._directory_cache = None
+        self._directory_dirty = True
         self._directory_snapshot_allowed = frozenset()
         self._group_cache.clear()
         self._group_meta_cache.clear()

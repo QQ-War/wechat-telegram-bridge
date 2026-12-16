@@ -9,13 +9,19 @@ import time
 from urllib.parse import quote
 
 from aiohttp import web
+import httpx
 
 from ..formatting import _avatar_photo
-from ..wechat import is_group_id, is_wecom_group_id
+from ..wechat import WeChatError, is_group_id, is_wecom_group_id
 
 log = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$")
+_AVATAR_CACHE_MAX = 512
+_AVATAR_CACHE_TTL = 600.0
+_AVATAR_NEGATIVE_MAX = 10000
+_AVATAR_NEGATIVE_TTL = 600.0
+_AVATAR_MAX_CACHE_ONLY_INFLIGHT = 8
 
 
 def _sniff_web_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
@@ -228,14 +234,34 @@ class WebAvatarMixin:
                         break
         return found
 
+    def _remember_avatar(self, uid: str, result: tuple[bytes, str] | None, ttl: float) -> None:
+        expires = time.monotonic() + ttl
+        if result is None:
+            self._avatar_missing[uid] = expires
+            self._avatar_missing.move_to_end(uid)
+            while len(self._avatar_missing) > _AVATAR_NEGATIVE_MAX:
+                self._avatar_missing.popitem(last=False)
+            return
+        self._avatar_missing.pop(uid, None)
+        self._avatar_cache[uid] = (*result, expires)
+        self._avatar_cache.move_to_end(uid)
+        while len(self._avatar_cache) > _AVATAR_CACHE_MAX:
+            self._avatar_cache.popitem(last=False)
+
     async def _get_history_avatar(
         self,
         uid: str,
         *,
+        cache_only: bool = False,
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
-        """Return `(image_bytes, content_type)` for `uid`, refreshing via `agent-wechat` on cache miss."""
+        """Return `(image_bytes, content_type)` for `uid`, bounded by concurrency & negative cache."""
+        owner = self._directory_identity()
+        if owner != self._avatar_owner:
+            self._avatar_cache.clear()
+            self._avatar_missing.clear()
+            self._avatar_owner = owner
         now = time.monotonic()
         cached = self._avatar_cache.get(uid)
         if cached is not None:
@@ -244,25 +270,68 @@ class WebAvatarMixin:
                 return cached[0], cached[1]
             self._avatar_cache.pop(uid, None)
 
-        task = self._avatar_fetches.get(uid)
+        if cache_only and now < self._avatar_missing.get(uid, 0.0):
+            return None
+
+        key = (owner, uid, cache_only)
+        task = self._avatar_fetches.get(key)
         if task is None:
-            task = asyncio.create_task(
-                self._fetch_and_decode_avatar(uid, room_ids=room_ids, source_msg_ids=source_msg_ids)
-            )
-            self._avatar_fetches[uid] = task
-            task.add_done_callback(lambda _t, k=uid: self._avatar_fetches.pop(k, None))
+            if cache_only and len(self._avatar_fetches) >= _AVATAR_MAX_CACHE_ONLY_INFLIGHT:
+                return None
+
+            async def _run() -> tuple[bytes, str] | None:
+                async with self._avatar_slots:
+                    if owner != self._directory_identity():
+                        return None
+                    try:
+                        res = await self._fetch_and_decode_avatar(
+                            uid,
+                            cache_only=cache_only,
+                            room_ids=room_ids,
+                            source_msg_ids=source_msg_ids,
+                        )
+                    except (httpx.HTTPError, WeChatError, asyncio.TimeoutError):
+                        # Transient failures must neither break the page nor poison the 404 negative cache.
+                        return None
+                    if owner != self._directory_identity():
+                        return None
+                    if res is not None:
+                        self._remember_avatar(uid, res, _AVATAR_CACHE_TTL)
+                    return res
+
+            task = asyncio.create_task(_run())
+            self._avatar_fetches[key] = task
+
+            def _cleanup(t: asyncio.Task, k: tuple[str, str, bool] = key) -> None:
+                if self._avatar_fetches.get(k) is t:
+                    self._avatar_fetches.pop(k, None)
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_cleanup)
         return await asyncio.shield(task)
 
     async def _fetch_and_decode_avatar(
         self,
         uid: str,
         *,
+        cache_only: bool = False,
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
-        raw = await self.bridge.wx.avatar(uid)
-        last_why = ""
-        if not raw and getattr(self.bridge, "wx_ready", True):
+        if cache_only:
+            owner = self._directory_identity()
+            raw = await self.bridge.wx.cached_avatar(uid)
+            if raw is None and owner == self._directory_identity():
+                self._remember_avatar(uid, None, _AVATAR_NEGATIVE_TTL)
+                return None
+            if not raw:
+                return None
+            last_why = ""
+        else:
+            raw = await self.bridge.wx.avatar(uid)
+            last_why = ""
+        if not cache_only and not raw and getattr(self.bridge, "wx_ready", True):
             if uid.endswith("@openim"):
                 candidates: list[str] = []
 
@@ -338,8 +407,4 @@ class WebAvatarMixin:
             content_type = "image/webp"
         else:
             content_type = "image/jpeg"
-        self._avatar_cache[uid] = (raw, content_type, time.monotonic() + 600.0)
-        self._avatar_cache.move_to_end(uid)
-        while len(self._avatar_cache) > 512:
-            self._avatar_cache.popitem(last=False)
         return raw, content_type

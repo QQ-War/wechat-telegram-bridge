@@ -820,6 +820,25 @@
     text-align: center;
   }
   .load-more-row:active { opacity: 0.6; }
+  .partial-banner {
+    display: block;
+    width: 100%;
+    padding: 8px 14px;
+    border: 0;
+    border-bottom: 0.5px solid var(--divider);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font: inherit;
+    font-size: 12.5px;
+    text-align: center;
+    cursor: pointer;
+  }
+  .summary-note {
+    margin: 8px 2px 2px;
+    font-size: 12px;
+    color: var(--sub);
+    line-height: 1.45;
+  }
 
   /* Label action row */
   .action-strip {
@@ -1154,6 +1173,7 @@
       data: {
         friends: data.friends,
         groups: data.groups || [],
+        summaryGroups: !!data.summaryGroups,
         labels: data.labels || [],
         labelsSupported: !!data.labelsSupported,
         labelsRefreshPending: !!data.labelsRefreshPending,
@@ -1199,6 +1219,53 @@
   var azSectionHydrators = {};
   var cachedAzHeaders = [];
   var scrollRafId = 0;
+  var AVATAR_CONCURRENCY = 3;
+  var avatarQueue = typeof Set === 'function' ? new Set() : null;
+  var avatarActive = 0;
+  var avatarObserver = (typeof window.IntersectionObserver === 'function' && avatarQueue)
+    ? new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i++) {
+        var entry = entries[i];
+        var box = entry.target;
+        if (entry.isIntersecting && box.isConnected) avatarQueue.add(box);
+        else avatarQueue.delete(box);
+        if (!box.isConnected) avatarObserver.unobserve(box);
+      }
+      pumpAvatars();
+    }, {rootMargin: '120px 0px'})
+    : null;
+
+  function pumpAvatars() {
+    if (!avatarQueue) return;
+    while (!document.hidden && avatarActive < AVATAR_CONCURRENCY && avatarQueue.size) {
+      var box = avatarQueue.values().next().value;
+      avatarQueue.delete(box);
+      if (!box || !box.isConnected) continue;
+      if (avatarObserver) avatarObserver.unobserve(box);
+      if (!box.dataset || !box.dataset.avatar) continue;
+      loadQueuedAvatar(box);
+    }
+  }
+
+  function loadQueuedAvatar(box) {
+    var src = box.dataset.avatar;
+    var name = box.dataset.name || '';
+    delete box.dataset.avatar;
+    avatarActive++;
+    var img = new Image();
+    img.alt = name;
+    img.decoding = 'async';
+    img.onload = img.onerror = function (ev) {
+      if (ev && ev.type === 'load' && box.isConnected) {
+        box.textContent = '';
+        box.appendChild(img);
+      }
+      avatarActive = Math.max(0, avatarActive - 1);
+      pumpAvatars();
+    };
+    img.src = src;
+  }
+  document.addEventListener('visibilitychange', pumpAvatars);
 
   function resetLazyState() {
     hostRenderGen++;
@@ -1206,6 +1273,10 @@
       try { lazyObservers[i].disconnect(); } catch (e) {}
     }
     lazyObservers = [];
+    if (avatarObserver) {
+      try { avatarObserver.disconnect(); } catch (e) {}
+    }
+    if (avatarQueue) avatarQueue.clear();
     azSectionHydrators = {};
     cachedAzHeaders = [];
   }
@@ -1269,6 +1340,8 @@
     view: 'main', // main | requests | add | chats_only | groups | new_group | labels | label_detail | label_members | oa | wecom | blocked
     prevView: 'main',
     loading: true,
+    partial: false,
+    summaryGroups: false,
     error: '',
     busySync: false,
     busyAction: false,
@@ -1434,17 +1507,23 @@
     var initial = String(name || uid || '?').trim().slice(0, 1).toUpperCase();
     box.textContent = initial;
     if (url) {
-      var img = document.createElement('img');
-      img.alt = name || '';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      img.onerror = function () {
-        if (img.parentNode) img.parentNode.removeChild(img);
-        if (!box.textContent) box.textContent = initial;
-      };
-      img.src = url;
-      box.textContent = '';
-      box.appendChild(img);
+      if (avatarObserver) {
+        box.dataset.avatar = url;
+        box.dataset.name = name || '';
+        avatarObserver.observe(box);
+      } else {
+        var img = document.createElement('img');
+        img.alt = name || '';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.onerror = function () {
+          if (img.parentNode) img.parentNode.removeChild(img);
+          if (!box.textContent) box.textContent = initial;
+        };
+        img.src = url;
+        box.textContent = '';
+        box.appendChild(img);
+      }
     }
     return box;
   }
@@ -1467,6 +1546,7 @@
   function applyDirState(data) {
     if (Array.isArray(data.friends)) state.friends = data.friends;
     if (Array.isArray(data.groups)) state.groups = data.groups;
+    if (typeof data.summaryGroups === 'boolean') state.summaryGroups = data.summaryGroups;
     if (Array.isArray(data.labels)) state.labels = data.labels;
     if (typeof data.labelsSupported === 'boolean') state.labelsSupported = data.labelsSupported;
     if (typeof data.labelsRefreshPending === 'boolean') state.labelsRefreshPending = data.labelsRefreshPending;
@@ -1476,6 +1556,9 @@
     if (Array.isArray(data.wecom)) state.wecom = data.wecom;
     if (Array.isArray(data.blocked)) state.blocked = data.blocked;
     if (data.counts && typeof data.counts === 'object') state.counts = data.counts;
+    if (state.summaryGroups && state.groupTab === 'saved' && !(state.counts && state.counts.savedGroups > 0)) {
+      state.groupTab = 'all';
+    }
     if (Array.isArray(data.requests)) {
       state.requests = data.requests;
       state.requestsLoaded = true;
@@ -1483,7 +1566,7 @@
     if (typeof data.pendingRequests === 'number') {
       state.counts.pendingRequests = data.pendingRequests;
     }
-    if (Array.isArray(data.friends)) writeCachedDir(data);
+    if (Array.isArray(data.friends) && !data.pending) writeCachedDir(data);
   }
 
   function saveReturnState() {
@@ -1842,7 +1925,10 @@
   })();
 
   // Actions
+  var directoryLoading = false;
   async function loadDirectory(silent) {
+    if (directoryLoading) return;
+    directoryLoading = true;
     var hadCache = false;
     if (!silent) {
       var cached = readCachedDir();
@@ -1864,7 +1950,28 @@
       }
     }
     try {
-      var data = await apiCall({action: 'get'});
+      var previewSeen = false;
+      var data = null;
+      while (true) {
+        data = await apiCall({action: 'get', progressive: true, poll: previewSeen});
+        if (!data.pending) break;
+        if (Array.isArray(data.friends)) {
+          previewSeen = true;
+          if (!silent && !hadCache) {
+            applyDirState(data);
+            state.loading = false;
+            state.partial = true;
+            hadCache = true;
+            render();
+          } else {
+            state.partial = true;
+            var pb = document.getElementById('partialNotice');
+            if (pb) pb.textContent = '正在加载完整通讯录，搜索结果暂不完整…';
+          }
+        }
+        await new Promise(function (resolve) { setTimeout(resolve, 500); });
+      }
+      state.partial = false;
       var keepY = (silent || hadCache) ? (window.scrollY || 0) : null;
       applyDirState(data);
       state.loading = false;
@@ -1882,6 +1989,14 @@
         state.loading = false;
         state.error = e.message || '加载通讯录失败';
         render();
+      } else {
+        showToast('更新通讯录失败，当前显示已有数据');
+      }
+    } finally {
+      directoryLoading = false;
+      if (state.partial) {
+        var pbEnd = document.getElementById('partialNotice');
+        if (pbEnd) pbEnd.textContent = '通讯录更新中断，点击重试';
       }
     }
   }
@@ -2522,7 +2637,7 @@
       {kind: 'chats_only', title: '仅聊天的朋友', badge: 0, count: state.counts.chatsOnly || 0, onClick: function () { state.chatsOnlyQuery = ''; navigateTo('chats_only'); }},
       {kind: 'groups', title: '群聊', badge: 0, count: state.counts.groups || 0, onClick: function () {
         state.groupQuery = '';
-        state.groupTab = (state.counts.savedGroups || 0) > 0 ? 'saved' : 'all';
+        state.groupTab = (!state.summaryGroups && (state.counts.savedGroups || 0) > 0) ? 'saved' : 'all';
         navigateTo('groups');
       }},
       {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, show: state.labelsSupported, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }},
@@ -3170,29 +3285,42 @@
     }, null, 90);
     body.appendChild(sb.box);
 
+    var showSavedTab = !state.summaryGroups || (state.counts.savedGroups || 0) > 0;
     var showFoldedTab = (state.counts.foldedGroups || 0) > 0 || state.groupTab === 'folded';
-    var seg = document.createElement('div');
-    seg.className = 'seg-bar' + (showFoldedTab ? ' cols-3' : '');
-    var bSaved = document.createElement('button');
-    bSaved.className = 'seg-btn' + (state.groupTab === 'saved' ? ' active' : '');
-    bSaved.type = 'button';
-    bSaved.textContent = (showFoldedTab ? '已存通讯录 (' : '保存到通讯录 (') + (state.counts.savedGroups || 0) + ')';
-    bSaved.addEventListener('click', function () { state.groupTab = 'saved'; render(); });
-    var bAll = document.createElement('button');
-    bAll.className = 'seg-btn' + (state.groupTab === 'all' ? ' active' : '');
-    bAll.type = 'button';
-    bAll.textContent = '全部群聊 (' + state.groups.length + ')';
-    bAll.addEventListener('click', function () { state.groupTab = 'all'; render(); });
-    seg.appendChild(bSaved); seg.appendChild(bAll);
-    if (showFoldedTab) {
-      var bFolded = document.createElement('button');
-      bFolded.className = 'seg-btn' + (state.groupTab === 'folded' ? ' active' : '');
-      bFolded.type = 'button';
-      bFolded.textContent = '已折叠 (' + (state.counts.foldedGroups || 0) + ')';
-      bFolded.addEventListener('click', function () { state.groupTab = 'folded'; render(); });
-      seg.appendChild(bFolded);
+    if (!showSavedTab && state.groupTab === 'saved') state.groupTab = 'all';
+    if (showSavedTab || showFoldedTab) {
+      var seg = document.createElement('div');
+      seg.className = 'seg-bar' + (showSavedTab && showFoldedTab ? ' cols-3' : '');
+      if (showSavedTab) {
+        var bSaved = document.createElement('button');
+        bSaved.className = 'seg-btn' + (state.groupTab === 'saved' ? ' active' : '');
+        bSaved.type = 'button';
+        bSaved.textContent = (showFoldedTab ? '已存通讯录 (' : '保存到通讯录 (') + (state.counts.savedGroups || 0) + ')';
+        bSaved.addEventListener('click', function () { state.groupTab = 'saved'; render(); });
+        seg.appendChild(bSaved);
+      }
+      var bAll = document.createElement('button');
+      bAll.className = 'seg-btn' + (state.groupTab === 'all' ? ' active' : '');
+      bAll.type = 'button';
+      bAll.textContent = '全部群聊 (' + state.groups.length + ')';
+      bAll.addEventListener('click', function () { state.groupTab = 'all'; render(); });
+      seg.appendChild(bAll);
+      if (showFoldedTab) {
+        var bFolded = document.createElement('button');
+        bFolded.className = 'seg-btn' + (state.groupTab === 'folded' ? ' active' : '');
+        bFolded.type = 'button';
+        bFolded.textContent = '已折叠 (' + (state.counts.foldedGroups || 0) + ')';
+        bFolded.addEventListener('click', function () { state.groupTab = 'folded'; render(); });
+        seg.appendChild(bFolded);
+      }
+      body.appendChild(seg);
     }
-    body.appendChild(seg);
+    if (state.summaryGroups) {
+      var note = document.createElement('p');
+      note.className = 'summary-note';
+      note.textContent = '群聊较多，已按摘要快速加载（可能包含已退群）；打开单个群聊即可查看完整详情。';
+      body.appendChild(note);
+    }
 
     var host = document.createElement('div'); host.id = 'groupsHost';
     host.appendChild(buildGroupsHost());
@@ -3759,6 +3887,21 @@
     else if (state.view === 'wecom') mainEl.appendChild(renderWecomView());
     else if (state.view === 'blocked') mainEl.appendChild(renderBlockedView());
     else mainEl.appendChild(renderMainView());
+
+    if (state.partial) {
+      var notice = document.createElement('button');
+      notice.id = 'partialNotice';
+      notice.className = 'partial-banner';
+      notice.type = 'button';
+      notice.textContent = directoryLoading ? '正在加载完整通讯录，搜索结果暂不完整…' : '通讯录更新中断，点击重试';
+      notice.addEventListener('click', function () { loadDirectory(true); });
+      var firstSubbar = mainEl.querySelector('.subbar');
+      if (firstSubbar && firstSubbar.nextSibling) {
+        mainEl.insertBefore(notice, firstSubbar.nextSibling);
+      } else {
+        mainEl.insertBefore(notice, mainEl.firstChild);
+      }
+    }
   }
 
   // Initial state restoration (supports returning from Contact Profile or Group Info)
