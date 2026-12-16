@@ -1729,6 +1729,176 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(needle, dir_html)
         self.assertNotIn("backdrop-filter", dir_html)
 
+    async def test_directory_seven_day_snapshot_stale_fallback_and_bounded_preview_timeout(self):
+        from unittest.mock import patch
+        from bridge.web import load_text
+
+        app = self.b.web_app
+        owner_init = _make_init_data(self.bot_token, 999)
+        url = f"{self.base}/directory/main/data"
+
+        # Seed a persisted SQLite snapshot via a normal initial load
+        async with self.http.post(url, json={"initData": owner_init, "progressive": True}) as r:
+            self.assertEqual(r.status, 200)
+            initial = await r.json()
+        self.assertEqual(initial["counts"]["friends"], 5)
+
+        saved_payload = json.loads(self.b.store.get("directory:v1"))
+        self.assertEqual(len(saved_payload), 3)
+
+        def _age_snapshot(age_seconds: float) -> None:
+            aged = [saved_payload[0], time.time() - age_seconds, saved_payload[2]]
+            self.b.store.set("directory:v1", json.dumps(aged, ensure_ascii=False, separators=(",", ":")))
+
+        # 1) 6-day-old snapshot is reused as stale preview while slow refresh runs; 8-day-old expires
+        _age_snapshot(6 * 24 * 3600)
+        app._directory_cache = None
+        app._directory_dirty = False
+        app._directory_job = None
+        app._directory_preview = None
+        ready = asyncio.Event()
+        orig_list_groups = self.b.wx.list_groups
+
+        async def slow_groups(**kw):
+            await ready.wait()
+            return await orig_list_groups(**kw)
+
+        self.b.wx.list_groups = slow_groups
+        try:
+            with patch("bridge.webapp.directory._DIRECTORY_FIRST_WAIT", 0.02):
+                async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+                    self.assertEqual(r.status, 200)
+                    prev6 = await r.json()
+            self.assertTrue(prev6.get("pending"))
+            self.assertTrue(prev6.get("preview"))
+            self.assertEqual(prev6["counts"]["friends"], 5)
+            ready.set()
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": True}) as r:
+                self.assertEqual(r.status, 200)
+                done6 = await r.json()
+            self.assertFalse(done6.get("pending"))
+            self.assertFalse(done6.get("stale"))
+        finally:
+            self.b.wx.list_groups = orig_list_groups
+
+        _age_snapshot(8 * 24 * 3600)
+        self.assertIsNone(await app._load_directory_snapshot(app._directory_identity()))
+
+        # 2) Fast 409 profile_unavailable (< 0.5s) falls back to the 2-day-old SQLite snapshot with stale=True
+        _age_snapshot(2 * 24 * 3600)
+        app._directory_cache = None
+        app._directory_dirty = False
+        app._directory_job = None
+        app._directory_preview = None
+        orig_handler = self.daemon.handler
+
+        def make_error_handler(status: int, code: str):
+            def _handler(request: httpx.Request) -> httpx.Response:
+                if request.method == "GET" and request.url.path.endswith("/contacts"):
+                    return httpx.Response(status, json={"error": {"code": code}})
+                return orig_handler(request)
+            return _handler
+
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(make_error_handler(409, "profile_unavailable")),
+            base_url="http://mock/v1/",
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        try:
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+                self.assertEqual(r.status, 200)
+                fallback = await r.json()
+            self.assertFalse(fallback.get("pending"))
+            self.assertTrue(fallback.get("stale"))
+            self.assertIn("微信资料暂时不可读", fallback.get("staleError") or "")
+            self.assertEqual(fallback["counts"]["friends"], 5)
+            self.assertIn(fallback["ticket"], fallback["friends"][0]["avatarUrl"])
+            self.assertIsNone(app._directory_job)
+            # Stale fallback must NOT poison RAM cache as fresh, while arming background prewarm backoff
+            self.assertIsNone(app._directory_cache)
+            self.assertGreater(app._directory_prewarm_failures, 0)
+
+            # 3) Auth failure (401 auth_required) must NOT fall back to stale snapshot
+            await self.b.wx.http.aclose()
+            self.b.wx.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(make_error_handler(401, "auth_required")),
+                base_url="http://mock/v1/",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+                self.assertEqual(r.status, 502)
+                auth_err = await r.json()
+            self.assertIn("微信未登录", auth_err.get("error") or "")
+        finally:
+            await self.b.wx.http.aclose()
+            self.b.wx.http = httpx.AsyncClient(
+                transport=httpx.MockTransport(orig_handler),
+                base_url="http://mock/v1/",
+                headers={"Authorization": "Bearer secret-token"},
+            )
+
+        # Retry after daemon recovers hits daemon immediately (not blocked by stale RAM cache) and clears backoff
+        self.daemon.contacts[FRIEND_L]["remark"] = "林复原"
+        self.daemon.contacts[FRIEND_L]["displayName"] = "林复原"
+        async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+            self.assertEqual(r.status, 200)
+            recovered = await r.json()
+        self.assertFalse(recovered.get("pending"))
+        self.assertFalse(recovered.get("stale"))
+        self.assertEqual(recovered["counts"]["friends"], 5)
+        self.assertEqual({f["id"]: f["name"] for f in recovered["friends"]}[FRIEND_L], "林复原")
+        self.assertEqual(app._directory_prewarm_failures, 0)
+
+        # 4) Cold start with slow /contacts bounds preview fetch so poll=False returns pending=True promptly
+        self.b.store.set("directory:v1", "")
+        app.invalidate_all_caches()
+        contacts_ready = asyncio.Event()
+        orig_list_contacts = self.b.wx.list_contacts
+
+        async def slow_contacts(**kw):
+            await contacts_ready.wait()
+            return await orig_list_contacts(**kw)
+
+        self.b.wx.list_contacts = slow_contacts
+        try:
+            t0 = time.monotonic()
+            with (
+                patch("bridge.webapp.directory._DIRECTORY_FIRST_WAIT", 0.02),
+                patch("bridge.webapp.directory._DIRECTORY_PREVIEW_WAIT", 0.05),
+            ):
+                async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": False}) as r:
+                    self.assertEqual(r.status, 200)
+                    pending_resp = await r.json()
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.0)
+            self.assertTrue(pending_resp.get("pending"))
+            self.assertNotIn("friends", pending_resp)
+
+            contacts_ready.set()
+            async with self.http.post(url, json={"initData": owner_init, "progressive": True, "poll": True}) as r:
+                self.assertEqual(r.status, 200)
+                completed = await r.json()
+            self.assertFalse(completed.get("pending"))
+            self.assertEqual(completed["counts"]["friends"], 5)
+        finally:
+            self.b.wx.list_contacts = orig_list_contacts
+
+        # 5) Frontend HTML includes bounded timeout, abort-safe JSON parse, stale fallback & retry banner guards
+        dir_html = load_text("directory.html")
+        for needle in (
+            "AbortController",
+            "DIRECTORY_LOAD_TIMEOUT_MS",
+            "DIRECTORY_REQUEST_TIMEOUT_MS",
+            "pollingStarted",
+            "ensurePartialBanner",
+            "data.stale",
+            "isTimeout",
+            "通讯录响应格式异常，请重试",
+        ):
+            self.assertIn(needle, dir_html)
+        self.assertNotIn("backdrop-filter", dir_html)
+
 
 if __name__ == "__main__":
     unittest.main()

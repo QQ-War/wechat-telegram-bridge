@@ -47,6 +47,7 @@ _DIRECTORY_DISK_FRESH_TTL = 120.0
 _DIRECTORY_DISK_STALE_TTL = 7 * 24 * 3600.0
 _DIRECTORY_FIRST_WAIT = 0.5
 _DIRECTORY_POLL_WAIT = 4.0
+_DIRECTORY_PREVIEW_WAIT = 4.0
 _DIRECTORY_BG_ACTIVE_WINDOW = 1800.0
 _DIRECTORY_PREWARM_BACKOFF_BASE = 30.0
 _DIRECTORY_PREWARM_BACKOFF_MAX = 600.0
@@ -61,6 +62,11 @@ _DIRECTORY_TRANSIENT_PREWARM_CODES = frozenset({
     "profile_unavailable",
     "profile_busy",
     "auth_required",
+    "service_stopping",
+})
+_DIRECTORY_STALE_FALLBACK_CODES = frozenset({
+    "profile_unavailable",
+    "profile_busy",
     "service_stopping",
 })
 _GROUP_ENRICH_ABORT_CODES = frozenset({
@@ -311,6 +317,12 @@ def _merge_group_meta(raw: dict, meta: dict) -> dict:
         if v is not None or k not in merged:
             merged[k] = v
     return merged
+
+
+def _can_fallback_to_stale(exc: WeChatError) -> bool:
+    if exc.code == "auth_required" or exc.status in (401, 403):
+        return False
+    return exc.code in _DIRECTORY_STALE_FALLBACK_CODES or exc.retryable or exc.status >= 500
 
 
 def _encode_json_bytes(payload: dict, use_gzip: bool) -> tuple[bytes, bool]:
@@ -1313,15 +1325,12 @@ class DirectoryWebMixin:
 
         job = self._directory_job
         if job is not None and job.done() and not polling:
-            # Keep failed jobs until the common completion path can serve their
-            # last preview/cache instead of immediately starting another fetch.
-            if job.cancelled() or (
-                job.exception() is None
-                and (
-                    self._directory_dirty
-                    or self._directory_cache is None
-                    or (now - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL
-                )
+            if (
+                job.cancelled()
+                or job.exception() is not None
+                or self._directory_dirty
+                or self._directory_cache is None
+                or (now - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL
             ):
                 self._directory_job = None
                 job = None
@@ -1349,39 +1358,43 @@ class DirectoryWebMixin:
         if not job.done():
             await asyncio.wait([job], timeout=_DIRECTORY_POLL_WAIT if polling else _DIRECTORY_FIRST_WAIT)
 
-        if job.done():
+        def _finish_job() -> dict:
+            preview = self._directory_preview
+            if preview is None and self._directory_cache is not None:
+                preview = self._directory_cache[0]
             if self._directory_job is job:
                 self._directory_job = None
+                self._directory_preview = None
             try:
                 snap = job.result()
-            except WeChatError as e:
-                preview = self._directory_preview
-                if preview is None and self._directory_cache is not None:
-                    preview = self._directory_cache[0]
-                self._directory_preview = None
-                if e.code not in _DIRECTORY_TRANSIENT_PREWARM_CODES or preview is None:
-                    raise
-                self._note_directory_prewarm_transient_error(e.code)
-                self._directory_cache = (preview, time.monotonic())
-                log.info("Directory refresh deferred (%s); serving cached snapshot", e.code)
-                return {
-                    **self._materialize_directory_state(preview, eid, ticket),
-                    "stale": True,
-                }
-            self._directory_preview = None
+            except WeChatError as exc:
+                if exc.code in _DIRECTORY_TRANSIENT_PREWARM_CODES:
+                    self._note_directory_prewarm_transient_error(exc.code)
+                if not polling and preview is not None and _can_fallback_to_stale(exc):
+                    log.info("Directory refresh deferred (%s); serving stale snapshot fallback", exc.code)
+                    return {
+                        **self._materialize_directory_state(preview, eid, ticket),
+                        "pending": False,
+                        "stale": True,
+                        "staleError": friendly(exc.code) if exc.code != _api_error(exc) else _api_error(exc),
+                    }
+                raise
             return self._materialize_directory_state(snap, eid, ticket)
+
+        if job.done():
+            return _finish_job()
 
         if not polling:
             if self._directory_preview is None:
                 try:
-                    self._directory_preview = await self._fetch_directory_raw(preview=True)
-                except WeChatError:
+                    self._directory_preview = await asyncio.wait_for(
+                        self._fetch_directory_raw(preview=True),
+                        timeout=_DIRECTORY_PREVIEW_WAIT,
+                    )
+                except (WeChatError, asyncio.TimeoutError):
                     pass
                 if job.done():
-                    if self._directory_job is job:
-                        self._directory_job = None
-                        self._directory_preview = None
-                    return self._materialize_directory_state(job.result(), eid, ticket)
+                    return _finish_job()
             if self._directory_preview is not None:
                 return {
                     **self._materialize_directory_state(self._directory_preview, eid, ticket),

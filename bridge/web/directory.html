@@ -1627,6 +1627,11 @@
     var req = Object.assign({}, body, {initData: initData, ticket: ticket, sig: sig});
     var controller = timeoutMs && typeof AbortController !== 'undefined' ? new AbortController() : null;
     var timer = controller ? setTimeout(function () { controller.abort(); }, timeoutMs) : null;
+    function makeTimeoutError() {
+      var err = new Error('通讯录请求超时，请重试');
+      err.isTimeout = true;
+      return err;
+    }
     try {
       var options = {
         method: 'POST',
@@ -1637,15 +1642,20 @@
       if (controller) options.signal = controller.signal;
       var res = await fetch(base + '/directory/' + encodeURIComponent(eid) + '/data', options);
       var data = null;
-      try { data = await res.json(); } catch (e) {}
+      try {
+        data = await res.json();
+      } catch (e) {
+        if (controller && controller.signal.aborted) throw e;
+      }
       if (!res.ok) throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
-      if (data && data.ticket) {
+      if (!data || typeof data !== 'object') throw new Error('通讯录响应格式异常，请重试');
+      if (data.ticket) {
         ticket = data.ticket;
         try { sessionStorage.setItem(DIR_TICKET_KEY, ticket); } catch (e) {}
       }
-      return data || {};
+      return data;
     } catch (e) {
-      if (controller && controller.signal.aborted) throw new Error('通讯录请求超时，请重试');
+      if (controller && controller.signal.aborted) throw makeTimeoutError();
       throw e;
     } finally {
       if (timer !== null) clearTimeout(timer);
@@ -1752,7 +1762,10 @@
     if (typeof data.pendingRequests === 'number') {
       state.counts.pendingRequests = data.pendingRequests;
     }
-    if (!skipCacheWrite && Array.isArray(data.friends) && !data.pending) writeCachedDir(data);
+    if (Array.isArray(data.friends) && !data.pending && !data.stale) {
+      state.partial = false;
+      if (!skipCacheWrite) writeCachedDir(data);
+    }
   }
 
   function saveReturnState() {
@@ -2116,6 +2129,27 @@
   var directoryLoading = false;
   var DIRECTORY_LOAD_TIMEOUT_MS = 60000;
   var DIRECTORY_REQUEST_TIMEOUT_MS = 15000;
+  var DIRECTORY_MIN_REMAINING_MS = 250;
+  function ensurePartialBanner(text) {
+    var notice = document.getElementById('partialNotice');
+    if (!notice) {
+      if (state.loading || state.error) return null;
+      notice = document.createElement('button');
+      notice.id = 'partialNotice';
+      notice.className = 'partial-banner';
+      notice.type = 'button';
+      notice.addEventListener('click', function () { loadDirectory(true); });
+      var firstSubbar = mainEl.querySelector('.subbar');
+      if (firstSubbar && firstSubbar.nextSibling) {
+        mainEl.insertBefore(notice, firstSubbar.nextSibling);
+      } else {
+        mainEl.insertBefore(notice, mainEl.firstChild);
+      }
+    }
+    notice.textContent = text;
+    renderedPartial = true;
+    return notice;
+  }
   async function loadDirectory(silent) {
     if (directoryLoading) return;
     directoryLoading = true;
@@ -2141,6 +2175,8 @@
         state.error = '';
         render();
       }
+    } else if (state.partial) {
+      ensurePartialBanner('正在加载完整通讯录，搜索结果暂不完整…');
     }
     try {
       var previewSeen = false;
@@ -2150,11 +2186,19 @@
       var data = null;
       while (true) {
         var remaining = deadline - Date.now();
-        if (remaining <= 0) throw new Error('加载通讯录超时，请点击提示重试');
-        data = await apiCall(
-          {action: 'get', progressive: true, poll: pollingStarted},
-          Math.min(DIRECTORY_REQUEST_TIMEOUT_MS, remaining)
-        );
+        if (remaining < DIRECTORY_MIN_REMAINING_MS) throw new Error('加载通讯录超时，请重试');
+        var isDeadlineCap = remaining <= DIRECTORY_REQUEST_TIMEOUT_MS;
+        try {
+          data = await apiCall(
+            {action: 'get', progressive: true, poll: pollingStarted},
+            Math.min(DIRECTORY_REQUEST_TIMEOUT_MS, remaining)
+          );
+        } catch (reqErr) {
+          if (isDeadlineCap && reqErr && reqErr.isTimeout) {
+            throw new Error('加载通讯录超时，请重试');
+          }
+          throw reqErr;
+        }
         pollingStarted = true;
         if (!data.pending) break;
         if (Array.isArray(data.friends)) {
@@ -2168,24 +2212,26 @@
             wasRendered = true;
           } else {
             state.partial = true;
-            var pb = document.getElementById('partialNotice');
-            if (pb) pb.textContent = '正在加载完整通讯录，搜索结果暂不完整…';
+            ensurePartialBanner('正在加载完整通讯录，搜索结果暂不完整…');
           }
         }
+        var sleepRemaining = deadline - Date.now();
+        if (sleepRemaining < DIRECTORY_MIN_REMAINING_MS) throw new Error('加载通讯录超时，请重试');
         var delay = previewSeen ? 500 : noPreviewDelay;
-        await new Promise(function (resolve) { setTimeout(resolve, Math.min(delay, Math.max(0, deadline - Date.now()))); });
+        await new Promise(function (resolve) { setTimeout(resolve, Math.min(delay, sleepRemaining)); });
         if (!previewSeen) noPreviewDelay = Math.min(noPreviewDelay * 2, 4000);
       }
+      if (!Array.isArray(data.friends)) throw new Error('通讯录响应格式异常，请重试');
+      var isStale = !!data.stale;
       var prevRenderedPartial = renderedPartial;
       var prevRenderedSig = renderedStateSig;
-      state.partial = false;
+      state.partial = isStale;
       var keepY = (silent || hadCache) ? (window.scrollY || 0) : null;
       applyDirState(data);
       state.loading = false;
       state.error = '';
-      if (data.stale) showToast('微信资料暂时不可用，当前显示缓存通讯录');
       var nextSig = dirStateSignature();
-      var unchanged = wasRendered && !prevRenderedPartial && prevRenderedSig && nextSig === prevRenderedSig;
+      var unchanged = wasRendered && prevRenderedPartial === !!state.partial && prevRenderedSig && nextSig === prevRenderedSig;
       if (!unchanged && (!hadCache || modalMask.hidden)) {
         render();
         if (pendingScrollY !== null) {
@@ -2195,10 +2241,20 @@
         } else if (keepY !== null && keepY > 0) {
           window.scrollTo(0, keepY);
         }
-      } else if (pendingScrollY !== null) {
-        var sy2 = pendingScrollY;
-        pendingScrollY = null;
-        setTimeout(function () { window.scrollTo(0, sy2); }, 20);
+      } else {
+        if (!state.partial) {
+          var oldPb = document.getElementById('partialNotice');
+          if (oldPb && oldPb.parentNode) oldPb.parentNode.removeChild(oldPb);
+          renderedPartial = false;
+        }
+        if (pendingScrollY !== null) {
+          var sy2 = pendingScrollY;
+          pendingScrollY = null;
+          setTimeout(function () { window.scrollTo(0, sy2); }, 20);
+        }
+      }
+      if (isStale) {
+        showToast('更新通讯录失败，当前显示已有数据');
       }
     } catch (e) {
       if (!silent && !hadCache) {
@@ -2206,13 +2262,13 @@
         state.error = e.message || '加载通讯录失败';
         render();
       } else {
+        if (!state.error) state.partial = true;
         showToast('更新通讯录失败，当前显示已有数据');
       }
     } finally {
       directoryLoading = false;
       if (state.partial) {
-        var pbEnd = document.getElementById('partialNotice');
-        if (pbEnd) pbEnd.textContent = '通讯录更新中断，点击重试';
+        ensurePartialBanner('通讯录更新中断，点击重试');
       }
     }
   }
@@ -4105,18 +4161,7 @@
     else mainEl.appendChild(renderMainView());
 
     if (state.partial) {
-      var notice = document.createElement('button');
-      notice.id = 'partialNotice';
-      notice.className = 'partial-banner';
-      notice.type = 'button';
-      notice.textContent = directoryLoading ? '正在加载完整通讯录，搜索结果暂不完整…' : '通讯录更新中断，点击重试';
-      notice.addEventListener('click', function () { loadDirectory(true); });
-      var firstSubbar = mainEl.querySelector('.subbar');
-      if (firstSubbar && firstSubbar.nextSibling) {
-        mainEl.insertBefore(notice, firstSubbar.nextSibling);
-      } else {
-        mainEl.insertBefore(notice, mainEl.firstChild);
-      }
+      ensurePartialBanner(directoryLoading ? '正在加载完整通讯录，搜索结果暂不完整…' : '通讯录更新中断，点击重试');
     }
     renderedStateSig = dirStateSignature();
     renderedPartial = !!state.partial;
