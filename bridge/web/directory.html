@@ -8,95 +8,125 @@
 <style>
   :root {
     color-scheme: light dark;
-    --bg: #ededed;
+    --bg: #f5f6f8;
     --card: #ffffff;
-    --card-active: #ececef;
-    --card-border: rgba(0, 0, 0, 0.06);
+    --card-raised: #ffffff;
+    --card-active: #eaecf0;
+    --card-border: rgba(15, 23, 42, 0.085);
     --input-bg: #ffffff;
-    --input-sub-bg: #f2f2f4;
-    --fg: #18181a;
-    --sub: #76767a;
-    --muted: #a8a8ae;
-    --wx-blue: #576b95;
-    --wecom-orange: #e68a2e;
+    --input-sub-bg: #eef0f4;
+    --fg: #141517;
+    --sub: #5c626d;
+    --muted: #8e95a2;
+    --wx-blue: #4f6a99;
+    --wecom-orange: #e88c28;
     --accent: #07c160;
     --accent-soft: rgba(7, 193, 96, 0.12);
-    --accent-border: rgba(7, 193, 96, 0.48);
-    --danger: #fa5151;
-    --danger-soft: rgba(250, 81, 81, 0.11);
-    --divider: rgba(0, 0, 0, 0.08);
-    --chip-bg: #f3f3f5;
-    --chip-border: rgba(0, 0, 0, 0.12);
-    --switch-off: #e0e0e5;
+    --accent-border: rgba(7, 193, 96, 0.44);
+    --danger: #e5484d;
+    --danger-soft: rgba(229, 72, 77, 0.11);
+    --divider: rgba(15, 23, 42, 0.075);
+    --chip-bg: #eef0f4;
+    --chip-border: rgba(15, 23, 42, 0.12);
+    --quote-bg: #f3f5f8;
+    --switch-off: #dcdfe6;
     --avatar-bg: #d9dde3;
-    --avatar-ring: rgba(0, 0, 0, 0.08);
-    --btn-disabled-bg: #e5e5e8;
-    --btn-disabled-fg: #b2b2b8;
-    --sheet-handle: rgba(0, 0, 0, 0.16);
-    --seg-bg: rgba(0, 0, 0, 0.06);
+    --avatar-ring: rgba(15, 23, 42, 0.08);
+    --btn-disabled-bg: #e6e8ec;
+    --btn-disabled-fg: #9aa1ad;
+    --sheet-handle: rgba(15, 23, 42, 0.18);
+    --seg-bg: #e5e8ee;
     --seg-active: #ffffff;
+    --pill-btn-bg: #ffffff;
+    --pill-btn-border: rgba(15, 23, 42, 0.09);
+    --az-rail-bg: rgba(255, 255, 255, 0.9);
+    --az-rail-border: rgba(15, 23, 42, 0.08);
+    --dock-bg: #ffffff;
+    --dock-shadow: 0 -6px 22px rgba(15, 23, 42, 0.09);
+    --skel-a: #e8ebf0;
+    --skel-b: #f3f5f8;
     --safe-top: env(safe-area-inset-top, 0px);
     --safe-bottom: env(safe-area-inset-bottom, 0px);
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) {
-      --bg: #111113;
-      --card: #1c1c1e;
-      --card-active: #27272b;
-      --card-border: rgba(255, 255, 255, 0.06);
-      --input-bg: #1c1c1e;
-      --input-sub-bg: #27272a;
-      --fg: rgba(255, 255, 255, 0.92);
-      --sub: rgba(255, 255, 255, 0.56);
-      --muted: rgba(255, 255, 255, 0.34);
-      --wx-blue: #7d90a9;
-      --wecom-orange: #f0a14b;
+      --bg: #0e0e11;
+      --card: #17171b;
+      --card-raised: #1f1f25;
+      --card-active: #272730;
+      --card-border: rgba(255, 255, 255, 0.085);
+      --input-bg: #17171b;
+      --input-sub-bg: #1f1f25;
+      --fg: #f2f3f5;
+      --sub: #9a9fa9;
+      --muted: #686e79;
+      --wx-blue: #7d9bc6;
+      --wecom-orange: #f59e3d;
       --accent: #07c160;
-      --accent-soft: rgba(7, 193, 96, 0.18);
-      --accent-border: rgba(7, 193, 96, 0.55);
-      --danger: #ff6b6b;
-      --danger-soft: rgba(255, 107, 107, 0.16);
-      --divider: rgba(255, 255, 255, 0.08);
-      --chip-bg: #27272b;
-      --chip-border: rgba(255, 255, 255, 0.12);
-      --switch-off: #3a3a3f;
-      --avatar-bg: #2c2f36;
+      --accent-soft: rgba(7, 193, 96, 0.17);
+      --accent-border: rgba(7, 193, 96, 0.48);
+      --danger: #ff5c5c;
+      --danger-soft: rgba(255, 92, 92, 0.16);
+      --divider: rgba(255, 255, 255, 0.068);
+      --chip-bg: #23232b;
+      --chip-border: rgba(255, 255, 255, 0.11);
+      --quote-bg: #1f1f26;
+      --switch-off: #34343d;
+      --avatar-bg: #2a2d36;
       --avatar-ring: rgba(255, 255, 255, 0.12);
-      --btn-disabled-bg: #2c2c30;
-      --btn-disabled-fg: rgba(255, 255, 255, 0.3);
+      --btn-disabled-bg: #272730;
+      --btn-disabled-fg: rgba(255, 255, 255, 0.32);
       --sheet-handle: rgba(255, 255, 255, 0.22);
-      --seg-bg: rgba(255, 255, 255, 0.08);
-      --seg-active: #2e2e33;
+      --seg-bg: #17171b;
+      --seg-active: #282832;
+      --pill-btn-bg: #1a1a20;
+      --pill-btn-border: rgba(255, 255, 255, 0.09);
+      --az-rail-bg: rgba(24, 24, 30, 0.9);
+      --az-rail-border: rgba(255, 255, 255, 0.08);
+      --dock-bg: #18181e;
+      --dock-shadow: 0 -8px 26px rgba(0, 0, 0, 0.5);
+      --skel-a: #1b1b22;
+      --skel-b: #25252f;
     }
   }
   :root[data-theme="dark"] {
-    --bg: #111113;
-    --card: #1c1c1e;
-    --card-active: #27272b;
-    --card-border: rgba(255, 255, 255, 0.06);
-    --input-bg: #1c1c1e;
-    --input-sub-bg: #27272a;
-    --fg: rgba(255, 255, 255, 0.92);
-    --sub: rgba(255, 255, 255, 0.56);
-    --muted: rgba(255, 255, 255, 0.34);
-    --wx-blue: #7d90a9;
-    --wecom-orange: #f0a14b;
+    --bg: #0e0e11;
+    --card: #17171b;
+    --card-raised: #1f1f25;
+    --card-active: #272730;
+    --card-border: rgba(255, 255, 255, 0.085);
+    --input-bg: #17171b;
+    --input-sub-bg: #1f1f25;
+    --fg: #f2f3f5;
+    --sub: #9a9fa9;
+    --muted: #686e79;
+    --wx-blue: #7d9bc6;
+    --wecom-orange: #f59e3d;
     --accent: #07c160;
-    --accent-soft: rgba(7, 193, 96, 0.18);
-    --accent-border: rgba(7, 193, 96, 0.55);
-    --danger: #ff6b6b;
-    --danger-soft: rgba(255, 107, 107, 0.16);
-    --divider: rgba(255, 255, 255, 0.08);
-    --chip-bg: #27272b;
-    --chip-border: rgba(255, 255, 255, 0.12);
-    --switch-off: #3a3a3f;
-    --avatar-bg: #2c2f36;
+    --accent-soft: rgba(7, 193, 96, 0.17);
+    --accent-border: rgba(7, 193, 96, 0.48);
+    --danger: #ff5c5c;
+    --danger-soft: rgba(255, 92, 92, 0.16);
+    --divider: rgba(255, 255, 255, 0.068);
+    --chip-bg: #23232b;
+    --chip-border: rgba(255, 255, 255, 0.11);
+    --quote-bg: #1f1f26;
+    --switch-off: #34343d;
+    --avatar-bg: #2a2d36;
     --avatar-ring: rgba(255, 255, 255, 0.12);
-    --btn-disabled-bg: #2c2c30;
-    --btn-disabled-fg: rgba(255, 255, 255, 0.3);
+    --btn-disabled-bg: #272730;
+    --btn-disabled-fg: rgba(255, 255, 255, 0.32);
     --sheet-handle: rgba(255, 255, 255, 0.22);
-    --seg-bg: rgba(255, 255, 255, 0.08);
-    --seg-active: #2e2e33;
+    --seg-bg: #17171b;
+    --seg-active: #282832;
+    --pill-btn-bg: #1a1a20;
+    --pill-btn-border: rgba(255, 255, 255, 0.09);
+    --az-rail-bg: rgba(24, 24, 30, 0.9);
+    --az-rail-border: rgba(255, 255, 255, 0.08);
+    --dock-bg: #18181e;
+    --dock-shadow: 0 -8px 26px rgba(0, 0, 0, 0.5);
+    --skel-a: #1b1b22;
+    --skel-b: #25252f;
   }
 
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -118,7 +148,7 @@
     overflow-wrap: break-word;
     padding-bottom: calc(28px + var(--safe-bottom));
   }
-  body.view-sheet { background: var(--card); }
+  body.view-sheet { background: var(--bg); }
   body.modal-open { overflow: hidden; }
 
   .app-shell {
@@ -137,7 +167,7 @@
     background: var(--bg);
     will-change: transform;
   }
-  body.view-sheet .view-stage { background: var(--card); }
+  body.view-sheet .view-stage { background: var(--bg); }
   .view-stage.swiping { box-shadow: -8px 0 28px rgba(0, 0, 0, 0.28); }
 
   .ico-wrap {
@@ -149,6 +179,14 @@
   }
   .ico-wrap svg { display: block; }
   @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes skelPulse {
+    0%, 100% { background-color: var(--skel-a); }
+    50% { background-color: var(--skel-b); }
+  }
+  @keyframes sheetSlideUp {
+    from { transform: translate3d(0, 32px, 0); }
+    to { transform: translate3d(0, 0, 0); }
+  }
 
   /* Left-edge swipe-back pill */
   .edge-back-pill {
@@ -160,7 +198,7 @@
     width: 34px;
     height: 34px;
     border-radius: 50%;
-    background: rgba(24, 24, 28, 0.72);
+    background: rgba(24, 24, 28, 0.82);
     color: #ffffff;
     display: flex;
     align-items: center;
@@ -169,36 +207,38 @@
     opacity: 0;
     transition: opacity 0.12s ease, transform 0.12s ease, background 0.12s ease;
   }
-  .edge-back-pill.visible { opacity: 0.78; transform: translateY(-50%) scale(0.95); }
+  .edge-back-pill.visible { opacity: 0.82; transform: translateY(-50%) scale(0.95); }
   .edge-back-pill.armed { opacity: 1; transform: translateY(-50%) scale(1.06); background: var(--accent); }
 
-  /* Top navigation bar (main & sub-views) */
+  /* Top navigation bar (100% opaque sticky bar) */
   .subbar {
     position: sticky;
     top: 0;
     z-index: 30;
-    height: calc(48px + var(--safe-top));
+    height: calc(50px + var(--safe-top));
     padding: var(--safe-top) 12px 0;
-    background: var(--card);
-    border-bottom: 0.5px solid var(--divider);
+    background: var(--bg);
+    border-bottom: 0.5px solid transparent;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    transition: border-color 0.14s ease;
   }
   .subbar.canvas { background: var(--bg); border-bottom-color: transparent; }
-  .subbar.canvas.scrolled { border-bottom-color: var(--divider); }
-  .subbar-left, .subbar-right { min-width: 72px; display: flex; align-items: center; gap: 2px; }
+  .subbar.scrolled { border-bottom-color: var(--divider); }
+  .subbar-left, .subbar-right { min-width: 72px; display: flex; align-items: center; gap: 6px; }
   .subbar-right { justify-content: flex-end; }
   .subbar-title {
     position: absolute;
     left: 88px;
     right: 88px;
-    top: calc(var(--safe-top) + 24px);
+    top: calc(var(--safe-top) + 25px);
     transform: translateY(-50%);
     text-align: center;
-    font-size: 17px;
+    font-size: 16.5px;
     font-weight: 600;
+    letter-spacing: -0.01em;
     color: var(--fg);
     white-space: nowrap;
     overflow: hidden;
@@ -210,22 +250,22 @@
     background: transparent;
     color: var(--fg);
     font: inherit;
-    font-size: 15.5px;
+    font-size: 15px;
     padding: 6px 4px;
-    border-radius: 6px;
+    border-radius: 8px;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
-    gap: 2px;
+    gap: 3px;
     white-space: nowrap;
   }
   .nav-text-btn:active { opacity: 0.6; }
-  .nav-text-btn.accent { color: var(--accent); font-weight: 500; }
+  .nav-text-btn.accent { color: var(--accent); font-weight: 600; }
   .nav-done-btn {
-    height: 30px;
-    padding: 0 13px;
+    height: 32px;
+    padding: 0 14px;
     border: 0;
-    border-radius: 6px;
+    border-radius: 9px;
     background: var(--accent);
     color: #ffffff;
     font: inherit;
@@ -233,6 +273,7 @@
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
+    transition: opacity 0.14s ease, background 0.14s ease;
   }
   .nav-done-btn.danger { background: var(--danger); }
   .nav-done-btn:active { opacity: 0.82; }
@@ -242,38 +283,41 @@
     cursor: default;
   }
   .ghost-icon-btn {
-    width: 36px;
-    height: 36px;
-    border: 0;
+    width: 34px;
+    height: 34px;
+    border: 0.5px solid var(--pill-btn-border);
     border-radius: 50%;
-    background: transparent;
+    background: var(--pill-btn-bg);
     color: var(--fg);
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    transition: background 0.14s ease, color 0.14s ease;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
   }
   .ghost-icon-btn.muted { color: var(--sub); }
   .ghost-icon-btn:active { background: var(--card-active); }
-  .ghost-icon-btn.spinning { color: var(--accent); }
+  .ghost-icon-btn.spinning { color: var(--accent); border-color: var(--accent-border); }
   .ghost-icon-btn.spinning svg { animation: spin 0.8s linear infinite; }
 
-  /* WeChat main search bar */
+  /* Search bar */
   .main-search-wrap {
-    padding: 6px 12px 10px;
+    padding: 4px 12px 12px;
     background: var(--bg);
   }
   .wx-search {
     background: var(--input-bg);
-    border-radius: 8px;
-    height: 36px;
-    padding: 0 10px;
+    border: 0.5px solid var(--card-border);
+    border-radius: 12px;
+    height: 38px;
+    padding: 0 11px;
     display: flex;
     align-items: center;
-    gap: 7px;
+    gap: 8px;
+    transition: border-color 0.15s ease;
   }
-  .wx-search.sub { background: var(--input-sub-bg); height: 38px; border-radius: 9px; }
+  .wx-search:focus-within { border-color: var(--accent-border); }
+  .wx-search.sub { background: var(--input-bg); height: 38px; border-radius: 12px; }
   .search-ico { color: var(--muted); }
   .search-input {
     flex: 1 1 auto;
@@ -283,16 +327,26 @@
     background: transparent;
     color: var(--fg);
     font: inherit;
-    font-size: 16px;
+    font-size: 15px;
     line-height: 22px;
+    -webkit-appearance: none;
+    appearance: none;
+  }
+  .search-input::-webkit-search-decoration,
+  .search-input::-webkit-search-cancel-button,
+  .search-input::-webkit-search-results-button,
+  .search-input::-webkit-search-results-decoration {
+    -webkit-appearance: none;
+    appearance: none;
+    display: none;
   }
   .search-input::placeholder { color: var(--muted); }
   .search-clear {
     border: 0;
-    background: rgba(128, 128, 128, 0.3);
-    color: var(--card);
-    width: 18px;
-    height: 18px;
+    background: var(--chip-bg);
+    color: var(--sub);
+    width: 19px;
+    height: 19px;
     border-radius: 50%;
     font-size: 13px;
     line-height: 1;
@@ -303,9 +357,74 @@
     padding: 0;
     flex: 0 0 auto;
   }
+  .search-clear:active { opacity: 0.7; }
   .search-clear[hidden] { display: none; }
 
-  /* Official WeChat colorful top menu list */
+  /* Global search filter chips + keyword highlight */
+  .search-filter-chips {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 2px 12px 10px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .search-filter-chips::-webkit-scrollbar { display: none; }
+  .filter-chip {
+    flex: 0 0 auto;
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 0.5px solid var(--card-border);
+    background: var(--card);
+    color: var(--sub);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+  .filter-chip.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .filter-chip:active { opacity: 0.78; }
+  .kw-hl {
+    background: transparent;
+    color: var(--accent);
+    font-weight: 600;
+    padding: 0;
+  }
+
+  /* Inset grouped menu cards (Hub B: iOS rounded card groups with official WeChat icons) */
+  .menu-group-card {
+    margin: 0 12px 10px;
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+  .has-az .menu-group-card {
+    margin-right: 28px;
+  }
+  .menu-group-card .wx-row {
+    min-height: 54px;
+    padding: 9px 14px;
+  }
+  .menu-group-card .wx-row + .wx-row::before {
+    left: 62px;
+  }
+  .az-section {
+    position: relative;
+  }
+
+  /* Full-bleed friend list sections (Row B: Pure clean rows) */
   .wx-list {
     background: var(--card);
     border-top: 0.5px solid var(--card-border);
@@ -317,7 +436,7 @@
     align-items: center;
     gap: 12px;
     min-height: 56px;
-    padding: 8px 28px 8px 16px;
+    padding: 8px 34px 8px 16px;
     width: 100%;
     border: 0;
     background: transparent;
@@ -325,8 +444,9 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
+    transition: background 0.12s ease;
   }
-  .wx-row.no-index { padding-right: 16px; }
+  .wx-row.no-index { padding-right: 14px; }
   .wx-row + .wx-row::before {
     content: "";
     position: absolute;
@@ -338,16 +458,18 @@
   }
   .wx-row:active { background: var(--card-active); }
 
+  /* Official WeChat solid colorful function icons */
   .fn-icon {
-    width: 40px;
-    height: 40px;
-    border-radius: 7px;
-    flex: 0 0 40px;
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    flex: 0 0 36px;
     display: flex;
     align-items: center;
     justify-content: center;
     color: #ffffff;
   }
+  .fn-icon svg { width: 21px; height: 21px; }
   .fn-icon.orange { background: #fa9d3b; }
   .fn-icon.green { background: #07c160; }
   .fn-icon.blue { background: #1485ee; }
@@ -357,7 +479,7 @@
   .av-box {
     width: 40px;
     height: 40px;
-    border-radius: 7px;
+    border-radius: 9px;
     overflow: hidden;
     background: var(--avatar-bg);
     box-shadow: inset 0 0 0 0.5px var(--avatar-ring);
@@ -374,7 +496,8 @@
   .row-body { flex: 1 1 auto; min-width: 0; }
   .row-title-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .row-title {
-    font-size: 16px;
+    font-size: 15.5px;
+    font-weight: 450;
     line-height: 1.35;
     color: var(--fg);
     white-space: nowrap;
@@ -390,7 +513,7 @@
     margin-top: 2px;
   }
   .wecom-corp {
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--wecom-orange);
     white-space: nowrap;
     overflow: hidden;
@@ -403,7 +526,7 @@
     gap: 6px;
     flex: 0 0 auto;
   }
-  .row-count { font-size: 13.5px; color: var(--muted); }
+  .row-count { font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .badge-dot {
     min-width: 19px;
     height: 19px;
@@ -411,19 +534,20 @@
     border-radius: 999px;
     background: var(--danger);
     color: #ffffff;
-    font-size: 11.5px;
+    font-size: 11px;
     font-weight: 600;
     line-height: 19px;
     text-align: center;
+    font-variant-numeric: tabular-nums;
   }
   .mini-pill {
     display: inline-flex;
     align-items: center;
-    padding: 1px 6px;
+    padding: 1px 7px;
     border-radius: 999px;
     font-size: 11px;
     font-weight: 500;
-    line-height: 1.45;
+    line-height: 1.5;
     flex: 0 0 auto;
   }
   .mini-pill.muted { background: var(--chip-bg); color: var(--sub); }
@@ -433,7 +557,7 @@
   .star-mark {
     display: inline-flex;
     align-items: center;
-    color: var(--sub);
+    color: var(--wecom-orange);
     flex: 0 0 auto;
   }
   .sec-hd-star {
@@ -441,78 +565,86 @@
     align-items: center;
     gap: 5px;
   }
-  .chev { color: var(--muted); }
-  .chev-slot { width: 16px; height: 16px; flex: 0 0 16px; }
+  .chev { color: var(--muted); opacity: 0.72; }
+  .chev-slot { width: 14px; height: 14px; flex: 0 0 14px; }
 
   .quick-chat-btn {
     border: 0;
-    background: var(--chip-bg);
-    color: var(--wx-blue);
-    border-radius: 6px;
-    padding: 5px 9px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border-radius: 999px;
+    padding: 5px 11px;
     font: inherit;
-    font-size: 12.5px;
-    font-weight: 500;
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
     flex: 0 0 auto;
     white-space: nowrap;
   }
-  .quick-chat-btn:active { opacity: 0.68; }
+  .quick-chat-btn:active { opacity: 0.72; }
 
   /* A-Z sticky section header */
   .sec-hd {
     position: sticky;
-    top: calc(48px + var(--safe-top));
+    top: calc(50px + var(--safe-top));
     z-index: 12;
-    padding: 5px 16px;
-    font-size: 13px;
-    font-weight: 500;
+    padding: 7px 34px 5px 16px;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
     color: var(--sub);
     background: var(--bg);
     line-height: 1.4;
   }
   .dir-footer {
-    padding: 20px 16px 26px;
+    padding: 22px 16px 30px;
     text-align: center;
-    color: var(--sub);
-    font-size: 14px;
+    color: var(--muted);
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
   }
   .dir-sync-link {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    margin-top: 8px;
-    border: 0;
-    background: transparent;
-    color: var(--wx-blue);
+    gap: 6px;
+    margin-top: 10px;
+    border: 0.5px solid var(--card-border);
+    background: var(--card);
+    color: var(--sub);
     font: inherit;
-    font-size: 13px;
-    padding: 6px 10px;
-    border-radius: 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 7px 14px;
+    border-radius: 999px;
     cursor: pointer;
+    transition: background 0.14s ease;
   }
   .dir-sync-link:active { background: var(--card-active); }
 
-  /* Floating A-Z Index Bar (WeChat right rail) */
+  /* Floating A-Z Index Bar (slim pill capsule) */
   .az-rail {
     position: fixed;
     right: max(3px, calc((100vw - 640px) / 2 + 3px));
-    top: 52%;
+    top: 56%;
     transform: translateY(-50%);
     z-index: 36;
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 6px 2px;
+    gap: 1px;
+    padding: 5px 2px;
+    border-radius: 999px;
+    background: var(--az-rail-bg);
+    border: 0.5px solid var(--az-rail-border);
     user-select: none;
     touch-action: none;
   }
   .az-rail[hidden] { display: none; }
   .az-item {
-    width: 17px;
-    height: 17px;
+    width: 16px;
+    height: 16px;
     border-radius: 50%;
-    font-size: 10.5px;
+    font-size: 10px;
     font-weight: 600;
     color: var(--sub);
     display: flex;
@@ -532,13 +664,15 @@
     top: 46%;
     transform: translate(-50%, -50%);
     z-index: 70;
-    width: 66px;
-    height: 66px;
-    border-radius: 14px;
-    background: rgba(28, 28, 32, 0.86);
+    width: 68px;
+    height: 68px;
+    border-radius: 16px;
+    background: #1c1c23;
+    border: 0.5px solid rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
     color: #ffffff;
-    font-size: 30px;
-    font-weight: 600;
+    font-size: 28px;
+    font-weight: 700;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -546,13 +680,15 @@
   }
   .az-hud[hidden] { display: none; }
 
-  /* Sub-views shared layout */
-  .sub-body { padding: 10px 14px 28px; }
+  /* Sub-views shared layout (Sub-view A: Rounded inset cards on canvas) */
+  .sub-body { padding: 6px 12px 28px; }
+  .sub-body.has-dock { padding-bottom: calc(96px + var(--safe-bottom)); }
   .seg-bar {
     margin-top: 10px;
     padding: 3px;
-    border-radius: 9px;
+    border-radius: 11px;
     background: var(--seg-bg);
+    border: 0.5px solid var(--card-border);
     display: grid;
     grid-auto-flow: column;
     grid-auto-columns: minmax(0, 1fr);
@@ -560,13 +696,13 @@
   }
   .seg-btn {
     border: 0;
-    border-radius: 7px;
+    border-radius: 8px;
     height: 32px;
     padding: 0 6px;
     background: transparent;
     color: var(--sub);
     font: inherit;
-    font-size: 13.5px;
+    font-size: 13px;
     font-weight: 500;
     white-space: nowrap;
     overflow: hidden;
@@ -580,63 +716,76 @@
   .seg-btn.active {
     background: var(--seg-active);
     color: var(--fg);
-    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    font-weight: 600;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
   }
 
-  /* Inset cards for requests / add friend / label detail */
-  .inset-wrap { padding: 12px 12px 28px; }
+  /* Inset cards for sub-views & search results */
+  .inset-wrap { padding: 6px 12px 28px; }
   .card-box {
     background: var(--card);
     border: 0.5px solid var(--card-border);
-    border-radius: 12px;
+    border-radius: 14px;
     overflow: hidden;
   }
   .card-box + .card-box { margin-top: 10px; }
   .sec-caption {
     font-size: 12.5px;
+    font-weight: 600;
     color: var(--sub);
-    padding: 12px 6px 6px;
+    padding: 14px 6px 7px;
   }
   .req-item {
     position: relative;
-    padding: 13px 14px;
+    padding: 14px;
     display: flex;
     align-items: flex-start;
-    gap: 11px;
+    gap: 12px;
   }
   .req-item + .req-item::before {
     content: "";
     position: absolute;
     top: 0;
-    left: 65px;
+    left: 66px;
     right: 0;
     height: 0.5px;
     background: var(--divider);
   }
   .req-main { flex: 1 1 auto; min-width: 0; }
   .req-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-  .req-name { font-size: 15.5px; font-weight: 500; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .req-when { font-size: 11.5px; color: var(--muted); flex: 0 0 auto; }
-  .req-msg { font-size: 13.5px; color: var(--sub); margin-top: 3px; line-height: 1.45; }
-  .req-hist { margin-top: 6px; padding-left: 8px; border-left: 2px solid var(--divider); font-size: 12px; color: var(--muted); line-height: 1.5; }
-  .req-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .req-name { font-size: 15.5px; font-weight: 600; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .req-when { font-size: 11.5px; color: var(--muted); flex: 0 0 auto; font-variant-numeric: tabular-nums; }
+  .req-msg { font-size: 13.5px; color: var(--sub); margin-top: 4px; line-height: 1.48; }
+  .req-quote {
+    margin-top: 7px;
+    padding: 8px 10px;
+    border-radius: 9px;
+    background: var(--quote-bg);
+    border: 0.5px solid var(--divider);
+    font-size: 13px;
+    color: var(--sub);
+    line-height: 1.48;
+  }
+  .req-hist { margin-top: 7px; padding-left: 9px; border-left: 2px solid var(--divider); font-size: 12px; color: var(--muted); line-height: 1.5; }
+  .req-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 11px; }
   .btn-sm {
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 6px;
+    height: 31px;
+    padding: 0 13px;
+    border-radius: 8px;
     border: 0;
     font: inherit;
     font-size: 13px;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
     justify-content: center;
     gap: 4px;
+    transition: opacity 0.14s ease;
   }
   .btn-sm.primary { background: var(--accent); color: #ffffff; }
-  .btn-sm.soft { background: var(--chip-bg); color: var(--fg); }
-  .btn-sm.danger-soft { background: var(--danger-soft); color: var(--danger); }
+  .btn-sm.soft { background: var(--chip-bg); color: var(--fg); font-weight: 500; }
+  .btn-sm.danger-soft { background: var(--danger-soft); color: var(--danger); font-weight: 500; }
   .btn-sm:active { opacity: 0.78; }
   .btn-sm:disabled { opacity: 0.5; cursor: default; }
 
@@ -651,32 +800,36 @@
     height: 38px;
     padding: 0 16px;
     border: 0;
-    border-radius: 9px;
+    border-radius: 11px;
     background: var(--accent);
     color: #ffffff;
     font: inherit;
-    font-size: 14.5px;
+    font-size: 14px;
     font-weight: 600;
     cursor: pointer;
     flex: 0 0 auto;
   }
   .add-go-btn:disabled { background: var(--btn-disabled-bg); color: var(--btn-disabled-fg); cursor: default; }
   .add-result-card {
-    margin-top: 14px;
+    margin-top: 12px;
     background: var(--card);
     border: 0.5px solid var(--card-border);
-    border-radius: 12px;
+    border-radius: 14px;
     padding: 16px;
   }
-  .field-label { font-size: 12.5px; color: var(--sub); margin: 12px 0 6px; }
+  .field-label { font-size: 12.5px; font-weight: 500; color: var(--sub); margin: 12px 0 6px; }
   .wx-input-box {
     display: flex;
     align-items: center;
-    background: var(--input-sub-bg);
-    border-radius: 9px;
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    border-radius: 12px;
     padding: 0 12px;
     height: 44px;
+    transition: border-color 0.15s ease;
   }
+  .wx-input-box:focus-within { border-color: var(--accent-border); }
+  .add-result-card .wx-input-box { background: var(--input-sub-bg); border-color: transparent; }
   .wx-input {
     flex: 1 1 auto;
     min-width: 0;
@@ -685,12 +838,12 @@
     background: transparent;
     color: var(--fg);
     font: inherit;
-    font-size: 16px;
+    font-size: 15px;
   }
   .wx-input::placeholder { color: var(--muted); }
   .switch-line {
     margin-top: 14px;
-    padding: 10px 0 4px;
+    padding: 12px 0 4px;
     border-top: 0.5px solid var(--divider);
     display: flex;
     align-items: center;
@@ -728,53 +881,31 @@
     width: 100%;
     height: 44px;
     border: 0;
-    border-radius: 10px;
+    border-radius: 12px;
     background: var(--accent);
     color: #ffffff;
     font: inherit;
-    font-size: 15.5px;
+    font-size: 15px;
     font-weight: 600;
     cursor: pointer;
   }
   .primary-full-btn:disabled { opacity: 0.5; cursor: default; }
 
-  /* Multi-select pickers (New Group / Label Members) */
-  .selected-strip {
+  /* Multi-select pickers & bottom floating selected avatar dock */
+  .person-list {
     margin-top: 10px;
-    padding-bottom: 10px;
-    border-bottom: 0.5px solid var(--divider);
-  }
-  .strip-hd {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 7px;
-    font-size: 12.5px;
-    color: var(--sub);
-  }
-  .selected-pills { display: flex; flex-wrap: wrap; gap: 7px; }
-  .sel-pill {
-    display: inline-flex;
-    align-items: center;
-    height: 28px;
-    padding: 0 10px;
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
     border-radius: 14px;
-    border: 1px solid var(--accent-border);
-    background: var(--accent-soft);
-    color: var(--accent);
-    font: inherit;
-    font-size: 13px;
-    font-weight: 500;
-    cursor: pointer;
+    overflow: hidden;
   }
-  .person-list { margin-top: 8px; }
   .person-row {
     position: relative;
     display: flex;
     align-items: center;
-    gap: 11px;
+    gap: 12px;
     min-height: 56px;
-    padding: 8px 4px;
+    padding: 9px 14px;
     width: 100%;
     border: 0;
     background: transparent;
@@ -782,18 +913,19 @@
     font: inherit;
     text-align: left;
     cursor: pointer;
+    transition: background 0.12s ease;
   }
   .person-row + .person-row::before {
     content: "";
     position: absolute;
     top: 0;
-    left: 55px;
+    left: 66px;
     right: 0;
     height: 0.5px;
     background: var(--divider);
   }
-  .person-list.pickable .person-row + .person-row::before { left: 88px; }
-  .person-row:active { background: var(--card-active); border-radius: 8px; }
+  .person-list.pickable .person-row + .person-row::before { left: 100px; }
+  .person-row:active { background: var(--card-active); }
   .chk-circle {
     width: 22px;
     height: 22px;
@@ -807,6 +939,87 @@
     transition: background 0.14s ease, border-color 0.14s ease;
   }
   .chk-circle.on { background: var(--accent); border-color: var(--accent); }
+
+  /* Floating bottom selected avatar dock */
+  .picker-dock {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 42;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .picker-dock-inner {
+    width: 100%;
+    max-width: 640px;
+    pointer-events: auto;
+    background: var(--dock-bg);
+    border-top: 0.5px solid var(--card-border);
+    box-shadow: var(--dock-shadow);
+    padding: 7px 14px calc(10px + var(--safe-bottom));
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .dock-avatars {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: 6px 6px 2px 0;
+  }
+  .dock-avatars::-webkit-scrollbar { display: none; }
+  .dock-empty {
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .dock-av-chip {
+    position: relative;
+    flex: 0 0 auto;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .dock-av-chip .av-box {
+    width: 34px;
+    height: 34px;
+    border-radius: 8px;
+    flex: 0 0 34px;
+    font-size: 13.5px;
+  }
+  .dock-av-x {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: var(--fg);
+    color: var(--card);
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 15px;
+    text-align: center;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
+  }
+  .dock-cta {
+    flex: 0 0 auto;
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 10px;
+    font-size: 13.5px;
+  }
+
   .load-more-row {
     display: block;
     width: 100%;
@@ -830,32 +1043,52 @@
     color: var(--accent);
     font: inherit;
     font-size: 12.5px;
+    font-weight: 500;
     text-align: center;
     cursor: pointer;
   }
   .summary-note {
-    margin: 8px 2px 2px;
+    margin: 9px 4px 2px;
     font-size: 12px;
     color: var(--sub);
-    line-height: 1.45;
+    line-height: 1.48;
   }
 
   /* Label action row */
   .action-strip {
     display: flex;
     gap: 8px;
-    margin-bottom: 12px;
+    margin-bottom: 10px;
   }
-  .action-strip .btn-sm { flex: 1 1 0; height: 36px; font-size: 13.5px; }
+  .action-strip .btn-sm { flex: 1 1 0; height: 38px; border-radius: 11px; font-size: 13.5px; }
 
   /* Search results sections */
+  .search-results-wrap { padding: 0 12px 24px; }
   .search-group-hd {
-    padding: 10px 16px 6px;
+    padding: 12px 6px 6px;
     font-size: 12.5px;
-    font-weight: 500;
+    font-weight: 600;
     color: var(--sub);
-    background: var(--bg);
   }
+  .search-results-wrap .card-box .wx-row { padding: 9px 14px; }
+  .search-results-wrap .card-box .wx-row + .wx-row::before { left: 66px; }
+
+  /* Skeleton loader */
+  .skel-dir { padding: 6px 12px 24px; }
+  .skel-bar { height: 38px; border-radius: 12px; margin-bottom: 12px; animation: skelPulse 1.4s ease-in-out infinite; }
+  .skel-card {
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    border-radius: 14px;
+    margin-bottom: 10px;
+    overflow: hidden;
+  }
+  .skel-row { display: flex; align-items: center; gap: 12px; padding: 10px 14px; }
+  .skel-row + .skel-row { border-top: 0.5px solid var(--divider); }
+  .skel-av { width: 38px; height: 38px; border-radius: 9px; flex: 0 0 38px; animation: skelPulse 1.4s ease-in-out infinite; }
+  .skel-lines { flex: 1 1 auto; display: flex; flex-direction: column; gap: 7px; }
+  .skel-line { height: 12px; border-radius: 6px; animation: skelPulse 1.4s ease-in-out infinite; }
+  .skel-sec { width: 42px; height: 11px; border-radius: 5px; margin: 14px 4px 8px; animation: skelPulse 1.4s ease-in-out infinite; }
 
   /* Empty / Loading / Error */
   .state-box {
@@ -866,11 +1099,11 @@
     line-height: 1.6;
   }
   .empty-hint {
-    padding: 40px 20px;
+    padding: 44px 20px;
     text-align: center;
     color: var(--sub);
-    font-size: 14px;
-    line-height: 1.6;
+    font-size: 13.5px;
+    line-height: 1.65;
   }
   .spinner {
     width: 24px;
@@ -882,12 +1115,12 @@
     animation: spin 0.75s linear infinite;
   }
 
-  /* Bottom sheet modal */
+  /* Bottom sheet modal (100% opaque, transform-only entrance) */
   .modal-mask {
     position: fixed;
     inset: 0;
     z-index: 80;
-    background: rgba(0, 0, 0, 0.5);
+    background: rgba(0, 0, 0, 0.54);
     display: flex;
     align-items: flex-end;
     justify-content: center;
@@ -897,9 +1130,11 @@
     width: 100%;
     max-width: 640px;
     background: var(--card);
-    border-radius: 16px 16px 0 0;
+    border-top: 0.5px solid var(--card-border);
+    border-radius: 18px 18px 0 0;
     padding: 8px 16px calc(18px + var(--safe-bottom));
     will-change: transform;
+    animation: sheetSlideUp 0.2s cubic-bezier(0.22, 1, 0.36, 1);
   }
   .sheet-handle {
     width: 36px;
@@ -940,7 +1175,7 @@
     background: transparent;
     color: var(--sub);
     font: inherit;
-    font-size: 15.5px;
+    font-size: 15px;
     padding: 4px 2px;
     cursor: pointer;
     min-width: 48px;
@@ -957,11 +1192,13 @@
     display: flex;
     align-items: center;
     background: var(--input-sub-bg);
-    border-radius: 10px;
+    border: 0.5px solid var(--card-border);
+    border-radius: 12px;
     padding: 0 12px;
     height: 46px;
     margin-bottom: 10px;
   }
+  .modal-field:focus-within { border-color: var(--accent-border); }
   .modal-input {
     flex: 1 1 auto;
     min-width: 0;
@@ -970,7 +1207,7 @@
     background: transparent;
     color: var(--fg);
     font: inherit;
-    font-size: 16px;
+    font-size: 15.5px;
     line-height: 22px;
   }
   .modal-input::placeholder { color: var(--muted); }
@@ -980,14 +1217,14 @@
   .modal-btn {
     flex: 1 1 0;
     height: 44px;
-    border-radius: 10px;
+    border-radius: 12px;
     border: 0;
     font: inherit;
-    font-size: 15.5px;
-    font-weight: 500;
+    font-size: 15px;
+    font-weight: 600;
     cursor: pointer;
   }
-  .modal-btn.cancel { background: var(--chip-bg); color: var(--fg); }
+  .modal-btn.cancel { background: var(--chip-bg); color: var(--fg); font-weight: 500; }
   .modal-btn.primary { background: var(--accent); color: #ffffff; }
   .modal-btn.danger { background: var(--danger); color: #ffffff; }
   .modal-btn:disabled { opacity: 0.5; cursor: default; }
@@ -1002,11 +1239,13 @@
     width: fit-content;
     max-width: calc(100vw - 32px);
     z-index: 120;
-    background: rgba(28, 28, 32, 0.92);
+    background: #1c1c23;
+    border: 0.5px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.34);
     color: #ffffff;
     font-size: 13.5px;
-    padding: 8px 16px;
-    border-radius: 20px;
+    padding: 9px 16px;
+    border-radius: 999px;
     text-align: center;
     pointer-events: none;
   }
@@ -1106,7 +1345,7 @@
   var lastBackVisible = null;
   function syncTgChrome(isSheetView, showNativeBack, force) {
     if (!inTg) return;
-    var color = isSheetView ? (dark ? '#1c1c1e' : '#ffffff') : (dark ? '#111113' : '#ededed');
+    var color = isSheetView ? (dark ? '#17171b' : '#ffffff') : (dark ? '#0e0e11' : '#f5f6f8');
     if (force || color !== lastChromeColor) {
       lastChromeColor = color;
       postTg('web_app_set_header_color', {color: color});
@@ -1437,6 +1676,7 @@
     blocked: [],
     counts: {friends: 0, starred: 0, blocked: 0, pendingRequests: 0, chatsOnly: 0, groups: 0, savedGroups: 0, foldedGroups: 0, labels: 0, oa: 0, wecom: 0},
     mainQuery: '',
+    searchFilter: 'all',
     // Requests
     requestsLoaded: false,
     requestsLoading: false,
@@ -2521,6 +2761,72 @@
     }
   }
 
+  function appendHighlightedText(el, text, q) {
+    var str = String(text || '');
+    if (!q) {
+      el.textContent = str;
+      return;
+    }
+    var lower = str.toLowerCase();
+    var needle = String(q).toLowerCase();
+    var pos = 0;
+    var idx = lower.indexOf(needle, pos);
+    if (idx === -1) {
+      el.textContent = str;
+      return;
+    }
+    el.textContent = '';
+    while (idx !== -1) {
+      if (idx > pos) el.appendChild(document.createTextNode(str.slice(pos, idx)));
+      var mk = document.createElement('mark');
+      mk.className = 'kw-hl';
+      mk.textContent = str.slice(idx, idx + needle.length);
+      el.appendChild(mk);
+      pos = idx + needle.length;
+      idx = lower.indexOf(needle, pos);
+    }
+    if (pos < str.length) el.appendChild(document.createTextNode(str.slice(pos)));
+  }
+
+  function findFriendById(uid) {
+    for (var i = 0; i < state.friends.length; i++) {
+      if (state.friends[i].id === uid) return state.friends[i];
+    }
+    return null;
+  }
+
+  function buildDirectorySkeleton() {
+    var wrap = document.createElement('div');
+    wrap.appendChild(makeSubbar('通讯录', null, true, document.createElement('span')));
+    var body = document.createElement('div');
+    body.className = 'skel-dir';
+    var bar = document.createElement('div');
+    bar.className = 'skel-bar';
+    body.appendChild(bar);
+    function addSkelCard(rows) {
+      var card = document.createElement('div');
+      card.className = 'skel-card';
+      for (var i = 0; i < rows; i++) {
+        var r = document.createElement('div'); r.className = 'skel-row';
+        var av = document.createElement('div'); av.className = 'skel-av';
+        var ls = document.createElement('div'); ls.className = 'skel-lines';
+        var l1 = document.createElement('div'); l1.className = 'skel-line';
+        l1.style.width = (42 + ((i * 19) % 34)) + '%';
+        ls.appendChild(l1);
+        r.appendChild(av); r.appendChild(ls);
+        card.appendChild(r);
+      }
+      body.appendChild(card);
+    }
+    addSkelCard(3);
+    addSkelCard(4);
+    var sec = document.createElement('div'); sec.className = 'skel-sec';
+    body.appendChild(sec);
+    addSkelCard(4);
+    wrap.appendChild(body);
+    return wrap;
+  }
+
   // Fuzzy match helper (name, remark, nickname, alias, id, pinyin initials) with cached search key
   function matchesItem(item, q) {
     if (!q) return true;
@@ -2645,7 +2951,7 @@
     var secId = letter === '#' ? 'hash' : (letter === '☆' ? 'star' : letter);
     var sec = document.getElementById('az-sec-' + secId);
     if (!sec) return;
-    var top = sec.getBoundingClientRect().top + window.scrollY - 48;
+    var top = sec.getBoundingClientRect().top + window.scrollY - 50;
     window.scrollTo({top: Math.max(0, top), behavior: 'auto'});
     if (letter !== activeAzLetter) haptic('select');
     setActiveAz(letter);
@@ -2714,7 +3020,7 @@
     if (scrollRafId) return;
     scrollRafId = requestAnimationFrame(function () {
       scrollRafId = 0;
-      var bar = mainEl.querySelector('.subbar.canvas');
+      var bar = mainEl.querySelector('.subbar');
       if (bar) bar.classList.toggle('scrolled', window.scrollY > 4);
       if (state.view !== 'main' || state.mainQuery.trim() || azRail.hidden) return;
       var headers = cachedAzHeaders.length ? cachedAzHeaders : mainEl.querySelectorAll('[data-az-sec]');
@@ -2734,16 +3040,17 @@
     var q = state.mainQuery.trim().toLowerCase();
 
     if (q) {
-      // Cross-category live search
+      // Cross-category live search with category filter chips + keyword highlight
       var fHits = state.friends.filter(function (f) { return matchesItem(f, q); });
       var gHits = state.groups.filter(function (g) { return matchesItem(g, q); });
+      var lHits = state.labels.filter(function (lb) { return (lb.name || '').toLowerCase().indexOf(q) !== -1; });
       var wHits = state.wecom.filter(function (w) { return matchesItem(w, q); });
       var bHits = state.blocked.filter(function (b) { return matchesItem(b, q); });
       var oHits = state.officialAccounts.filter(function (o) { return matchesItem(o, q); });
-      var lHits = state.labels.filter(function (lb) { return (lb.name || '').toLowerCase().indexOf(q) !== -1; });
 
-      var total = fHits.length + gHits.length + wHits.length + bHits.length + oHits.length + lHits.length;
+      var total = fHits.length + gHits.length + lHits.length + wHits.length + bHits.length + oHits.length;
       if (!total) {
+        state.searchFilter = 'all';
         var em = document.createElement('div');
         em.className = 'empty-hint';
         em.textContent = '没有找到匹配「' + state.mainQuery.trim() + '」的联系人、群聊或标签';
@@ -2752,42 +3059,90 @@
         return frag;
       }
 
-      if (fHits.length) {
+      var cats = [
+        {key: 'all', label: '全部', count: total},
+        {key: 'friends', label: '联系人', count: fHits.length},
+        {key: 'groups', label: '群聊', count: gHits.length},
+        {key: 'labels', label: '标签', count: lHits.length},
+        {key: 'wecom', label: '企微', count: wHits.length},
+        {key: 'blocked', label: '黑名单', count: bHits.length},
+        {key: 'oa', label: '公众号', count: oHits.length}
+      ].filter(function (c) { return c.count > 0; });
+
+      var filterValid = false;
+      for (var ci = 0; ci < cats.length; ci++) {
+        if (cats[ci].key === state.searchFilter) { filterValid = true; break; }
+      }
+      if (!filterValid) state.searchFilter = 'all';
+
+      if (cats.length > 2) {
+        var chipBar = document.createElement('div');
+        chipBar.className = 'search-filter-chips';
+        chipBar.setAttribute('role', 'tablist');
+        cats.forEach(function (c) {
+          var ch = document.createElement('button');
+          ch.className = 'filter-chip' + (state.searchFilter === c.key ? ' active' : '');
+          ch.type = 'button';
+          ch.setAttribute('role', 'tab');
+          ch.setAttribute('aria-selected', state.searchFilter === c.key ? 'true' : 'false');
+          ch.textContent = c.label + ' ' + c.count;
+          ch.addEventListener('click', function () {
+            if (state.searchFilter === c.key) return;
+            state.searchFilter = c.key;
+            haptic('select');
+            refreshMainContentHost();
+          });
+          chipBar.appendChild(ch);
+        });
+        frag.appendChild(chipBar);
+      }
+
+      var resWrap = document.createElement('div');
+      resWrap.className = 'search-results-wrap';
+      var activeF = state.searchFilter;
+
+      if (fHits.length && (activeF === 'all' || activeF === 'friends')) {
         var fh = document.createElement('div'); fh.className = 'search-group-hd'; fh.textContent = '联系人 (' + fHits.length + ')';
-        frag.appendChild(fh);
-        var fl = document.createElement('div'); fl.className = 'wx-list';
+        resWrap.appendChild(fh);
+        var fl = document.createElement('div'); fl.className = 'card-box';
         fHits.slice(0, 60).forEach(function (f) {
           var row = document.createElement('button'); row.className = 'wx-row no-index'; row.type = 'button';
           row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
           var bd = document.createElement('div'); bd.className = 'row-body';
           var tl = document.createElement('div'); tl.className = 'row-title-line';
-          var tt = document.createElement('span'); tt.className = 'row-title'; tt.textContent = f.nameRendered || f.name;
+          var tt = document.createElement('span'); tt.className = 'row-title';
+          appendHighlightedText(tt, f.nameRendered || f.name, q);
           tl.appendChild(tt);
           if (f.chatsOnly) { var p = document.createElement('span'); p.className = 'mini-pill muted'; p.textContent = '仅聊天'; tl.appendChild(p); }
           bd.appendChild(tl);
           if (f.nickname && f.nickname !== (f.nameRendered || f.name)) {
-            var sub = document.createElement('div'); sub.className = 'row-sub'; sub.textContent = '昵称：' + f.nickname; bd.appendChild(sub);
+            var sub = document.createElement('div'); sub.className = 'row-sub';
+            appendHighlightedText(sub, '昵称：' + f.nickname, q);
+            bd.appendChild(sub);
           } else if (f.alias) {
-            var sub2 = document.createElement('div'); sub2.className = 'row-sub'; sub2.textContent = '微信号：' + f.alias; bd.appendChild(sub2);
+            var sub2 = document.createElement('div'); sub2.className = 'row-sub';
+            appendHighlightedText(sub2, '微信号：' + f.alias, q);
+            bd.appendChild(sub2);
           }
           row.appendChild(bd);
           row.appendChild(makeChevron());
           row.addEventListener('click', function () { openContactProfile(f.id); });
           fl.appendChild(row);
         });
-        frag.appendChild(fl);
+        resWrap.appendChild(fl);
       }
 
-      if (gHits.length) {
+      if (gHits.length && (activeF === 'all' || activeF === 'groups')) {
         var gh = document.createElement('div'); gh.className = 'search-group-hd'; gh.textContent = '群聊 (' + gHits.length + ')';
-        frag.appendChild(gh);
-        var gl = document.createElement('div'); gl.className = 'wx-list';
+        resWrap.appendChild(gh);
+        var gl = document.createElement('div'); gl.className = 'card-box';
         gHits.slice(0, 40).forEach(function (g) {
           var row = document.createElement('button'); row.className = 'wx-row no-index'; row.type = 'button';
           row.appendChild(makeAvatar(g.avatarUrl, g.nameRendered || g.name, g.id));
           var bd = document.createElement('div'); bd.className = 'row-body';
           var tl = document.createElement('div'); tl.className = 'row-title-line';
-          var tt = document.createElement('span'); tt.className = 'row-title'; tt.textContent = g.nameRendered || g.name;
+          var tt = document.createElement('span'); tt.className = 'row-title';
+          appendHighlightedText(tt, g.nameRendered || g.name, q);
           tl.appendChild(tt);
           if (g.isWecom) { var wp = document.createElement('span'); wp.className = 'mini-pill wecom'; wp.textContent = '企微'; tl.appendChild(wp); }
           bd.appendChild(tl);
@@ -2799,37 +3154,39 @@
           row.addEventListener('click', function () { openGroupDetail(g.id); });
           gl.appendChild(row);
         });
-        frag.appendChild(gl);
+        resWrap.appendChild(gl);
       }
 
-      if (lHits.length) {
+      if (lHits.length && (activeF === 'all' || activeF === 'labels')) {
         var lh = document.createElement('div'); lh.className = 'search-group-hd'; lh.textContent = '标签 (' + lHits.length + ')';
-        frag.appendChild(lh);
-        var ll = document.createElement('div'); ll.className = 'wx-list';
+        resWrap.appendChild(lh);
+        var ll = document.createElement('div'); ll.className = 'card-box';
         lHits.forEach(function (lb) {
           var row = document.createElement('button'); row.className = 'wx-row no-index'; row.type = 'button';
           row.appendChild(makeFnIcon('labels'));
           var bd = document.createElement('div'); bd.className = 'row-body';
-          var tt = document.createElement('div'); tt.className = 'row-title'; tt.textContent = lb.name + ' (' + (lb.count || 0) + ')';
+          var tt = document.createElement('div'); tt.className = 'row-title';
+          appendHighlightedText(tt, lb.name + ' (' + (lb.count || 0) + ')', q);
           bd.appendChild(tt);
           row.appendChild(bd);
           row.appendChild(makeChevron());
           row.addEventListener('click', function () { state.activeLabelId = lb.id; navigateTo('label_detail'); });
           ll.appendChild(row);
         });
-        frag.appendChild(ll);
+        resWrap.appendChild(ll);
       }
 
-      if (wHits.length) {
+      if (wHits.length && (activeF === 'all' || activeF === 'wecom')) {
         var wh = document.createElement('div'); wh.className = 'search-group-hd'; wh.textContent = '企业微信联系人 (' + wHits.length + ')';
-        frag.appendChild(wh);
-        var wl = document.createElement('div'); wl.className = 'wx-list';
+        resWrap.appendChild(wh);
+        var wl = document.createElement('div'); wl.className = 'card-box';
         wHits.slice(0, 30).forEach(function (w) {
           var row = document.createElement('button'); row.className = 'wx-row no-index'; row.type = 'button';
           row.appendChild(makeAvatar(w.avatarUrl, w.nameRendered || w.name, w.id));
           var bd = document.createElement('div'); bd.className = 'row-body';
           var tl = document.createElement('div'); tl.className = 'row-title-line';
-          var tt = document.createElement('span'); tt.className = 'row-title'; tt.textContent = w.nameRendered || w.name;
+          var tt = document.createElement('span'); tt.className = 'row-title';
+          appendHighlightedText(tt, w.nameRendered || w.name, q);
           tl.appendChild(tt);
           if (w.company) { var cp = document.createElement('span'); cp.className = 'wecom-corp'; cp.textContent = '@' + w.company; tl.appendChild(cp); }
           bd.appendChild(tl);
@@ -2838,43 +3195,47 @@
           row.addEventListener('click', function () { openContactProfile(w.id); });
           wl.appendChild(row);
         });
-        frag.appendChild(wl);
+        resWrap.appendChild(wl);
       }
 
-      if (bHits.length) {
+      if (bHits.length && (activeF === 'all' || activeF === 'blocked')) {
         var bh = document.createElement('div'); bh.className = 'search-group-hd'; bh.textContent = '黑名单 (' + bHits.length + ')';
-        frag.appendChild(bh);
-        var bl = document.createElement('div'); bl.className = 'wx-list';
+        resWrap.appendChild(bh);
+        var bl = document.createElement('div'); bl.className = 'card-box';
         bHits.slice(0, 30).forEach(function (b) {
           var row = document.createElement('button'); row.className = 'wx-row no-index'; row.type = 'button';
           row.appendChild(makeAvatar(b.avatarUrl, b.nameRendered || b.name, b.id));
           var bd = document.createElement('div'); bd.className = 'row-body';
           var tl = document.createElement('div'); tl.className = 'row-title-line';
-          var tt = document.createElement('span'); tt.className = 'row-title'; tt.textContent = b.nameRendered || b.name;
+          var tt = document.createElement('span'); tt.className = 'row-title';
+          appendHighlightedText(tt, b.nameRendered || b.name, q);
           tl.appendChild(tt);
           if (b.company) { var cp = document.createElement('span'); cp.className = 'wecom-corp'; cp.textContent = '@' + b.company; tl.appendChild(cp); }
           var bp = document.createElement('span'); bp.className = 'mini-pill danger'; bp.textContent = '黑名单'; tl.appendChild(bp);
           bd.appendChild(tl);
           if (b.alias) {
-            var bsub = document.createElement('div'); bsub.className = 'row-sub'; bsub.textContent = '微信号：' + b.alias; bd.appendChild(bsub);
+            var bsub = document.createElement('div'); bsub.className = 'row-sub';
+            appendHighlightedText(bsub, '微信号：' + b.alias, q);
+            bd.appendChild(bsub);
           }
           row.appendChild(bd);
           row.appendChild(makeChevron());
           row.addEventListener('click', function () { openContactProfile(b.id); });
           bl.appendChild(row);
         });
-        frag.appendChild(bl);
+        resWrap.appendChild(bl);
       }
 
-      if (oHits.length) {
+      if (oHits.length && (activeF === 'all' || activeF === 'oa')) {
         var oh = document.createElement('div'); oh.className = 'search-group-hd'; oh.textContent = '公众号 (' + oHits.length + ')';
-        frag.appendChild(oh);
-        var ol = document.createElement('div'); ol.className = 'wx-list';
+        resWrap.appendChild(oh);
+        var ol = document.createElement('div'); ol.className = 'card-box';
         oHits.slice(0, 30).forEach(function (o) {
           var row = document.createElement('button'); row.className = 'wx-row no-index'; row.type = 'button';
           row.appendChild(makeAvatar(o.avatarUrl, o.nameRendered || o.name, o.id));
           var bd = document.createElement('div'); bd.className = 'row-body';
-          var tt = document.createElement('div'); tt.className = 'row-title'; tt.textContent = o.nameRendered || o.name;
+          var tt = document.createElement('div'); tt.className = 'row-title';
+          appendHighlightedText(tt, o.nameRendered || o.name, q);
           bd.appendChild(tt);
           row.appendChild(bd);
           var cBtn = document.createElement('span'); cBtn.className = 'quick-chat-btn'; cBtn.textContent = o.hasChat ? '打开聊天' : '发起聊天';
@@ -2882,60 +3243,74 @@
           row.addEventListener('click', function () { openTelegramChat(o.id, o.name); });
           ol.appendChild(row);
         });
-        frag.appendChild(ol);
+        resWrap.appendChild(ol);
       }
 
+      frag.appendChild(resWrap);
       buildAzRail([]);
       return frag;
     }
 
-    // 1. Official WeChat colorful top menu entries
-    var menu = document.createElement('div');
-    menu.className = 'wx-list';
-    var entries = [
-      {kind: 'requests', title: '新的朋友', badge: state.counts.pendingRequests || 0, count: 0, onClick: openRequestsView},
-      {kind: 'chats_only', title: '仅聊天的朋友', badge: 0, count: state.counts.chatsOnly || 0, onClick: function () { state.chatsOnlyQuery = ''; navigateTo('chats_only'); }},
-      {kind: 'groups', title: '群聊', badge: 0, count: state.counts.groups || 0, onClick: function () {
-        state.groupQuery = '';
-        state.groupTab = (!state.summaryGroups && (state.counts.savedGroups || 0) > 0) ? 'saved' : 'all';
-        navigateTo('groups');
-      }},
-      {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }},
-      {kind: 'oa', title: '公众号', badge: 0, count: state.counts.oa || 0, onClick: function () { state.oaQuery = ''; navigateTo('oa'); }},
-      {kind: 'wecom', title: '企业微信联系人', badge: 0, count: state.counts.wecom || 0, onClick: function () { state.wecomQuery = ''; navigateTo('wecom'); }},
-      {kind: 'blocked', title: '黑名单', badge: 0, count: state.counts.blocked || 0, onClick: function () { state.blockedQuery = ''; navigateTo('blocked'); }}
+    // 1. Two grouped inset cards using official WeChat colorful icons
+    var hasAz = !!(state.friends.length || state.wecom.some(function (w) { return w.starred; }));
+    var dirWrap = document.createElement('div');
+    dirWrap.className = hasAz ? 'main-dir-inner has-az' : 'main-dir-inner';
+
+    var menuGroups = [
+      [
+        {kind: 'requests', title: '新的朋友', badge: state.counts.pendingRequests || 0, count: 0, onClick: openRequestsView},
+        {kind: 'groups', title: '群聊', badge: 0, count: state.counts.groups || 0, onClick: function () {
+          state.groupQuery = '';
+          state.groupTab = (!state.summaryGroups && (state.counts.savedGroups || 0) > 0) ? 'saved' : 'all';
+          navigateTo('groups');
+        }},
+        {kind: 'labels', title: '标签', badge: 0, count: state.counts.labels || 0, onClick: function () { state.labelQuery = ''; navigateTo('labels'); }}
+      ],
+      [
+        {kind: 'wecom', title: '企业微信联系人', badge: 0, count: state.counts.wecom || 0, onClick: function () { state.wecomQuery = ''; navigateTo('wecom'); }},
+        {kind: 'oa', title: '公众号', badge: 0, count: state.counts.oa || 0, onClick: function () { state.oaQuery = ''; navigateTo('oa'); }},
+        {kind: 'chats_only', title: '仅聊天的朋友', badge: 0, count: state.counts.chatsOnly || 0, onClick: function () { state.chatsOnlyQuery = ''; navigateTo('chats_only'); }},
+        {kind: 'blocked', title: '黑名单', badge: 0, count: state.counts.blocked || 0, onClick: function () { state.blockedQuery = ''; navigateTo('blocked'); }}
+      ]
     ];
 
-    entries.forEach(function (ent) {
-      if (ent.show === false) return;
-      var row = document.createElement('button');
-      row.className = 'wx-row';
-      row.type = 'button';
-      row.appendChild(makeFnIcon(ent.kind));
-      var bd = document.createElement('div'); bd.className = 'row-body';
-      var tt = document.createElement('div'); tt.className = 'row-title'; tt.textContent = ent.title;
-      bd.appendChild(tt);
-      row.appendChild(bd);
-      var rt = document.createElement('div'); rt.className = 'row-right';
-      if (ent.badge > 0) {
-        var dot = document.createElement('span'); dot.className = 'badge-dot';
-        dot.textContent = ent.badge > 99 ? '99+' : String(ent.badge);
-        rt.appendChild(dot);
-      } else if (ent.count > 0) {
-        var cnt = document.createElement('span'); cnt.className = 'row-count'; cnt.textContent = String(ent.count);
-        rt.appendChild(cnt);
-      }
-      row.appendChild(rt);
-      row.addEventListener('click', ent.onClick);
-      menu.appendChild(row);
+    menuGroups.forEach(function (groupEntries) {
+      var card = document.createElement('div');
+      card.className = 'menu-group-card';
+      groupEntries.forEach(function (ent) {
+        if (ent.show === false) return;
+        var row = document.createElement('button');
+        row.className = 'wx-row';
+        row.type = 'button';
+        row.appendChild(makeFnIcon(ent.kind));
+        var bd = document.createElement('div'); bd.className = 'row-body';
+        var tt = document.createElement('div'); tt.className = 'row-title'; tt.textContent = ent.title;
+        bd.appendChild(tt);
+        row.appendChild(bd);
+        var rt = document.createElement('div'); rt.className = 'row-right';
+        if (ent.badge > 0) {
+          var dot = document.createElement('span'); dot.className = 'badge-dot';
+          dot.textContent = ent.badge > 99 ? '99+' : String(ent.badge);
+          rt.appendChild(dot);
+        } else if (ent.count > 0) {
+          var cnt = document.createElement('span'); cnt.className = 'row-count'; cnt.textContent = String(ent.count);
+          rt.appendChild(cnt);
+        }
+        rt.appendChild(makeChevron());
+        row.appendChild(rt);
+        row.addEventListener('click', ent.onClick);
+        card.appendChild(row);
+      });
+      dirWrap.appendChild(card);
     });
-    frag.appendChild(menu);
 
     // 1b. Starred Friends section (pinned at top, matching official WeChat)
     var starredList = [];
     state.friends.forEach(function (f) { if (f.starred) starredList.push(f); });
     state.wecom.forEach(function (w) { if (w.starred) starredList.push(w); });
     if (starredList.length) {
+      var starSection = document.createElement('section');
+      starSection.className = 'az-section';
       var starHd = document.createElement('div');
       starHd.className = 'sec-hd';
       starHd.id = 'az-sec-star';
@@ -2945,7 +3320,7 @@
       starLabel.appendChild(makeStarSvg(17, 1.45));
       starLabel.appendChild(document.createTextNode('星标朋友'));
       starHd.appendChild(starLabel);
-      frag.appendChild(starHd);
+      starSection.appendChild(starHd);
 
       var starSec = document.createElement('div');
       starSec.className = 'wx-list';
@@ -2971,7 +3346,8 @@
         row.addEventListener('click', function () { openContactProfile(f.id); });
         starSec.appendChild(row);
       });
-      frag.appendChild(starSec);
+      starSection.appendChild(starSec);
+      dirWrap.appendChild(starSection);
     }
 
     // 2. A-Z Grouped Friend List (lazy per-section hydration + chunked rAF batching for large lists)
@@ -3012,7 +3388,7 @@
       var empty = document.createElement('div');
       empty.className = 'empty-hint';
       empty.textContent = '暂未缓存微信好友，可点击下方按钮从微信同步全部通讯录。';
-      frag.appendChild(empty);
+      dirWrap.appendChild(empty);
     } else {
       var useLazy = state.friends.length > MAIN_LAZY_THRESHOLD;
       var gen = hostRenderGen;
@@ -3035,12 +3411,14 @@
 
       letters.forEach(function (lt) {
         var items = groupsByLetter[lt];
+        var secWrap = document.createElement('section');
+        secWrap.className = 'az-section';
         var sh = document.createElement('div');
         sh.className = 'sec-hd';
         sh.id = 'az-sec-' + (lt === '#' ? 'hash' : lt);
         sh.setAttribute('data-az-sec', lt);
         sh.textContent = lt;
-        frag.appendChild(sh);
+        secWrap.appendChild(sh);
         cachedAzHeaders.push(sh);
 
         var secList = document.createElement('div');
@@ -3050,7 +3428,8 @@
           var directFrag = document.createDocumentFragment();
           for (var i = 0; i < items.length; i++) directFrag.appendChild(makeFriendRow(items[i]));
           secList.appendChild(directFrag);
-          frag.appendChild(secList);
+          secWrap.appendChild(secList);
+          dirWrap.appendChild(secWrap);
           return;
         }
 
@@ -3090,7 +3469,8 @@
             requestAnimationFrame(hydrateSection);
           }
         }
-        frag.appendChild(secList);
+        secWrap.appendChild(secList);
+        dirWrap.appendChild(secWrap);
       });
     }
 
@@ -3107,7 +3487,8 @@
     syncBtn.appendChild(document.createTextNode(state.busySync ? '正在从微信同步…' : '从微信同步通讯录'));
     syncBtn.addEventListener('click', syncFromWeChat);
     foot.appendChild(syncBtn);
-    frag.appendChild(foot);
+    dirWrap.appendChild(foot);
+    frag.appendChild(dirWrap);
 
     buildAzRail(starredList.length ? ['☆'].concat(letters) : letters);
     return frag;
@@ -3145,6 +3526,7 @@
     sw.className = 'main-search-wrap';
     var sb = makeSearchBox(state.mainQuery, '搜索好友、拼音首字母、群聊或标签', false, function (val) {
       state.mainQuery = val;
+      if (!val.trim()) state.searchFilter = 'all';
       refreshMainContentHost();
     }, null, 90);
     sw.appendChild(sb.box);
@@ -3223,7 +3605,7 @@
         }
         rm.appendChild(top);
         if (r.messageRendered || r.message) {
-          var mg = document.createElement('div'); mg.className = 'req-msg'; mg.textContent = r.messageRendered || r.message;
+          var mg = document.createElement('div'); mg.className = 'req-quote'; mg.textContent = r.messageRendered || r.message;
           rm.appendChild(mg);
         }
         if (r.history && r.history.length) {
@@ -3499,6 +3881,7 @@
       var parts = [];
       if (g.memberCount) parts.push(g.memberCount + ' 人');
       if (g.savedToContacts && state.groupTab !== 'saved') parts.push('已存通讯录');
+      if (g.muted) parts.push('免打扰');
       if (g.folded && state.groupTab !== 'folded') parts.push('已折叠');
       if (parts.length) {
         var sub = document.createElement('div'); sub.className = 'row-sub'; sub.textContent = parts.join(' · ');
@@ -3555,14 +3938,14 @@
         var bSaved = document.createElement('button');
         bSaved.className = 'seg-btn' + (state.groupTab === 'saved' ? ' active' : '');
         bSaved.type = 'button';
-        bSaved.textContent = (showFoldedTab ? '已存通讯录 (' : '保存到通讯录 (') + (state.counts.savedGroups || 0) + ')';
+        bSaved.textContent = (showFoldedTab ? '已存 (' : '已存通讯录 (') + (state.counts.savedGroups || 0) + ')';
         bSaved.addEventListener('click', function () { state.groupTab = 'saved'; render(); });
         seg.appendChild(bSaved);
       }
       var bAll = document.createElement('button');
       bAll.className = 'seg-btn' + (state.groupTab === 'all' ? ' active' : '');
       bAll.type = 'button';
-      bAll.textContent = '全部群聊 (' + state.groups.length + ')';
+      bAll.textContent = (showFoldedTab ? '全部 (' : '全部群聊 (') + state.groups.length + ')';
       bAll.addEventListener('click', function () { state.groupTab = 'all'; render(); });
       seg.appendChild(bAll);
       if (showFoldedTab) {
@@ -3600,28 +3983,30 @@
     if (!sh) return;
     sh.textContent = '';
     var selIds = Object.keys(state.newGroupSelected);
-    if (!selIds.length) return;
-    var strip = document.createElement('div'); strip.className = 'selected-strip';
-    var shd = document.createElement('div'); shd.className = 'strip-hd';
-    var sc = document.createElement('span'); sc.textContent = '已选 ' + selIds.length + ' / ' + PICK_MAX + ' 人（至少 2 人）';
-    var cl = document.createElement('button'); cl.className = 'nav-text-btn'; cl.style.fontSize = '12.5px'; cl.style.color = 'var(--sub)';
-    cl.type = 'button'; cl.textContent = '清空';
-    cl.addEventListener('click', function () {
-      state.newGroupSelected = {};
-      var listEl = document.getElementById('newGroupListHost');
-      if (listEl) {
-        var chks = listEl.querySelectorAll('.chk-circle.on');
-        for (var i = 0; i < chks.length; i++) setCheckCircleState(chks[i], false);
-      }
-      syncNewGroupSelectedStrip();
-    });
-    shd.appendChild(sc); shd.appendChild(cl); strip.appendChild(shd);
-
-    var pills = document.createElement('div'); pills.className = 'selected-pills';
+    var clrBtn = document.getElementById('newGroupClearBtn');
+    if (clrBtn) clrBtn.hidden = !selIds.length;
+    if (!selIds.length) {
+      var empty = document.createElement('span');
+      empty.className = 'dock-empty';
+      empty.textContent = '请选择至少 2 位好友（最多 ' + PICK_MAX + ' 人）';
+      sh.appendChild(empty);
+      return;
+    }
     selIds.forEach(function (uid) {
-      var sp = document.createElement('button'); sp.className = 'sel-pill'; sp.type = 'button';
-      sp.textContent = (state.newGroupSelected[uid] || uid) + ' ×';
-      sp.addEventListener('click', function () {
+      var f = findFriendById(uid);
+      var name = state.newGroupSelected[uid] || (f && (f.nameRendered || f.name)) || uid;
+      var chip = document.createElement('button');
+      chip.className = 'dock-av-chip';
+      chip.type = 'button';
+      chip.title = name;
+      chip.setAttribute('aria-label', '移除 ' + name);
+      chip.appendChild(makeAvatar(f && f.avatarUrl, name, uid));
+      var x = document.createElement('span');
+      x.className = 'dock-av-x';
+      x.textContent = '×';
+      chip.appendChild(x);
+      chip.addEventListener('click', function () {
+        haptic('light');
         delete state.newGroupSelected[uid];
         var listEl = document.getElementById('newGroupListHost');
         if (listEl) {
@@ -3635,10 +4020,9 @@
         }
         syncNewGroupSelectedStrip();
       });
-      pills.appendChild(sp);
+      sh.appendChild(chip);
     });
-    strip.appendChild(pills);
-    sh.appendChild(strip);
+    sh.scrollLeft = sh.scrollWidth;
   }
 
   function syncNewGroupSelectedStrip() {
@@ -3698,16 +4082,27 @@
 
   function renderNewGroupView() {
     var frag = document.createDocumentFragment();
-    var done = document.createElement('button');
-    done.id = 'newGroupDoneBtn';
-    done.className = 'nav-done-btn';
-    done.type = 'button';
-    done.textContent = '完成';
-    done.disabled = Object.keys(state.newGroupSelected).length < 2;
-    done.addEventListener('click', submitCreateGroup);
-    frag.appendChild(makeSubbar('发起群聊', done, false));
+    var selCount = Object.keys(state.newGroupSelected).length;
+    var clrBtn = document.createElement('button');
+    clrBtn.id = 'newGroupClearBtn';
+    clrBtn.className = 'nav-text-btn';
+    clrBtn.style.color = 'var(--sub)';
+    clrBtn.style.fontSize = '14px';
+    clrBtn.type = 'button';
+    clrBtn.textContent = '清空';
+    clrBtn.hidden = !selCount;
+    clrBtn.addEventListener('click', function () {
+      state.newGroupSelected = {};
+      var listEl = document.getElementById('newGroupListHost');
+      if (listEl) {
+        var chks = listEl.querySelectorAll('.chk-circle.on');
+        for (var i = 0; i < chks.length; i++) setCheckCircleState(chks[i], false);
+      }
+      syncNewGroupSelectedStrip();
+    });
+    frag.appendChild(makeSubbar('发起群聊', clrBtn, true));
 
-    var body = document.createElement('div'); body.className = 'sub-body';
+    var body = document.createElement('div'); body.className = 'sub-body has-dock';
     var nameBox = document.createElement('div'); nameBox.className = 'wx-input-box'; nameBox.style.marginBottom = '10px';
     var nameInp = document.createElement('input'); nameInp.className = 'wx-input'; nameInp.type = 'text';
     nameInp.placeholder = '群聊名称（选填，不填则由微信自动命名）'; nameInp.maxLength = 120;
@@ -3722,13 +4117,26 @@
     }, null, 90);
     body.appendChild(sb.box);
 
-    var selHost = document.createElement('div'); selHost.id = 'newGroupSelectedHost';
-    populateNewGroupSelectedStrip(selHost);
-    body.appendChild(selHost);
     var listHost = document.createElement('div'); listHost.id = 'newGroupListHost';
     listHost.appendChild(buildNewGroupListHost());
     body.appendChild(listHost);
     frag.appendChild(body);
+
+    var dock = document.createElement('div'); dock.className = 'picker-dock';
+    var dockInner = document.createElement('div'); dockInner.className = 'picker-dock-inner';
+    var selHost = document.createElement('div'); selHost.id = 'newGroupSelectedHost'; selHost.className = 'dock-avatars';
+    populateNewGroupSelectedStrip(selHost);
+    var done = document.createElement('button');
+    done.id = 'newGroupDoneBtn';
+    done.className = 'nav-done-btn dock-cta';
+    done.type = 'button';
+    done.textContent = selCount > 0 ? ('完成(' + selCount + ')') : '完成';
+    done.disabled = selCount < 2 || state.busyAction;
+    done.addEventListener('click', submitCreateGroup);
+    dockInner.appendChild(selHost);
+    dockInner.appendChild(done);
+    dock.appendChild(dockInner);
+    frag.appendChild(dock);
     return frag;
   }
 
@@ -3862,7 +4270,52 @@
     return n;
   }
 
+  function populateLabelMembersDock(sh) {
+    if (!sh) return;
+    sh.textContent = '';
+    var selIds = Object.keys(state.labelMemberSelected).filter(function (u) { return !!state.labelMemberSelected[u]; });
+    if (!selIds.length) {
+      var empty = document.createElement('span');
+      empty.className = 'dock-empty';
+      empty.textContent = '已选 0 位成员';
+      sh.appendChild(empty);
+      return;
+    }
+    selIds.forEach(function (uid) {
+      var f = findFriendById(uid);
+      var name = (f && (f.nameRendered || f.name)) || uid;
+      var chip = document.createElement('button');
+      chip.className = 'dock-av-chip';
+      chip.type = 'button';
+      chip.title = name;
+      chip.setAttribute('aria-label', '移除 ' + name);
+      chip.appendChild(makeAvatar(f && f.avatarUrl, name, uid));
+      var x = document.createElement('span');
+      x.className = 'dock-av-x';
+      x.textContent = '×';
+      chip.appendChild(x);
+      chip.addEventListener('click', function () {
+        haptic('light');
+        delete state.labelMemberSelected[uid];
+        var listEl = document.getElementById('labelMembersHost');
+        if (listEl) {
+          var chks = listEl.querySelectorAll('[data-pick-uid]');
+          for (var i = 0; i < chks.length; i++) {
+            if (chks[i].getAttribute('data-pick-uid') === uid) {
+              setCheckCircleState(chks[i], false);
+              break;
+            }
+          }
+        }
+        syncLabelMembersDoneBtn();
+      });
+      sh.appendChild(chip);
+    });
+    sh.scrollLeft = sh.scrollWidth;
+  }
+
   function syncLabelMembersDoneBtn() {
+    populateLabelMembersDock(document.getElementById('labelMembersSelectedHost'));
     var diff = countLabelMemberChanges();
     var btn = document.getElementById('labelMembersDoneBtn');
     if (btn) {
@@ -3885,6 +4338,7 @@
       var on = !!state.labelMemberSelected[f.id];
       var row = document.createElement('button'); row.className = 'person-row'; row.type = 'button';
       var chk = document.createElement('span');
+      chk.setAttribute('data-pick-uid', f.id);
       setCheckCircleState(chk, on);
       row.appendChild(chk);
       row.appendChild(makeAvatar(f.avatarUrl, f.nameRendered || f.name, f.id));
@@ -3917,15 +4371,9 @@
 
   function renderLabelMembersView() {
     var frag = document.createDocumentFragment();
-    var done = document.createElement('button');
-    done.id = 'labelMembersDoneBtn';
-    done.className = 'nav-done-btn'; done.type = 'button';
-    done.textContent = '保存';
-    done.disabled = countLabelMemberChanges() === 0;
-    done.addEventListener('click', saveLabelMembers);
-    frag.appendChild(makeSubbar('选择标签成员', done, false));
+    frag.appendChild(makeSubbar('选择标签成员', null, true));
 
-    var body = document.createElement('div'); body.className = 'sub-body';
+    var body = document.createElement('div'); body.className = 'sub-body has-dock';
     var sb = makeSearchBox(state.labelMemberQuery, '搜索好友', true, function (v) {
       state.labelMemberQuery = v;
       refreshLabelMembersHost();
@@ -3935,6 +4383,22 @@
     host.appendChild(buildLabelMembersHost());
     body.appendChild(host);
     frag.appendChild(body);
+
+    var diff = countLabelMemberChanges();
+    var dock = document.createElement('div'); dock.className = 'picker-dock';
+    var dockInner = document.createElement('div'); dockInner.className = 'picker-dock-inner';
+    var selHost = document.createElement('div'); selHost.id = 'labelMembersSelectedHost'; selHost.className = 'dock-avatars';
+    populateLabelMembersDock(selHost);
+    var done = document.createElement('button');
+    done.id = 'labelMembersDoneBtn';
+    done.className = 'nav-done-btn dock-cta'; done.type = 'button';
+    done.textContent = diff > 0 ? ('保存(' + diff + ')') : '保存';
+    done.disabled = diff === 0 || state.busyAction;
+    done.addEventListener('click', saveLabelMembers);
+    dockInner.appendChild(selHost);
+    dockInner.appendChild(done);
+    dock.appendChild(dockInner);
+    frag.appendChild(dock);
     return frag;
   }
 
@@ -4106,8 +4570,7 @@
   // Root render
   function render() {
     resetLazyState();
-    var sheetViews = {chats_only: 1, groups: 1, new_group: 1, labels: 1, label_detail: 1, label_members: 1, oa: 1, wecom: 1, blocked: 1};
-    var isSheet = !state.loading && !state.error && !!sheetViews[state.view];
+    var isSheet = false;
     var showNativeBack = !state.loading && !state.error && state.view !== 'main';
     document.body.classList.toggle('view-sheet', isSheet);
     syncTgChrome(isSheet, showNativeBack);
@@ -4115,10 +4578,7 @@
     mainEl.textContent = '';
     if (state.loading) {
       azRail.hidden = true;
-      var ld = document.createElement('div'); ld.className = 'state-box';
-      var sp = document.createElement('div'); sp.className = 'spinner';
-      ld.appendChild(sp); ld.appendChild(document.createTextNode('正在加载微信通讯录…'));
-      mainEl.appendChild(ld);
+      mainEl.appendChild(buildDirectorySkeleton());
       return;
     }
     if (state.error) {
@@ -4168,10 +4628,8 @@
 
   window.addEventListener('pageshow', function (ev) {
     if (ev.persisted) {
-      var sheetViews = {chats_only: 1, groups: 1, new_group: 1, labels: 1, label_detail: 1, label_members: 1, oa: 1, wecom: 1, blocked: 1};
-      var isSheet = !state.loading && !state.error && !!sheetViews[state.view];
       var showBack = !state.loading && !state.error && state.view !== 'main';
-      syncTgChrome(isSheet, showBack, true);
+      syncTgChrome(false, showBack, true);
       if (!state.loading) loadDirectory(true);
     }
   });
