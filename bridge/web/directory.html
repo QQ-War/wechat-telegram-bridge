@@ -2144,6 +2144,7 @@
     }
     try {
       var previewSeen = false;
+      var pollingStarted = false;
       var deadline = Date.now() + DIRECTORY_LOAD_TIMEOUT_MS;
       var noPreviewDelay = 500;
       var data = null;
@@ -2151,9 +2152,10 @@
         var remaining = deadline - Date.now();
         if (remaining <= 0) throw new Error('加载通讯录超时，请点击提示重试');
         data = await apiCall(
-          {action: 'get', progressive: true, poll: previewSeen},
+          {action: 'get', progressive: true, poll: pollingStarted},
           Math.min(DIRECTORY_REQUEST_TIMEOUT_MS, remaining)
         );
+        pollingStarted = true;
         if (!data.pending) break;
         if (Array.isArray(data.friends)) {
           previewSeen = true;
