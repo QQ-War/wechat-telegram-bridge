@@ -2183,6 +2183,7 @@
       applyDirState(data);
       state.loading = false;
       state.error = '';
+      if (data.stale) showToast('微信资料暂时不可用，当前显示缓存通讯录');
       var nextSig = dirStateSignature();
       var unchanged = wasRendered && !prevRenderedPartial && prevRenderedSig && nextSig === prevRenderedSig;
       if (!unchanged && (!hadCache || modalMask.hidden)) {

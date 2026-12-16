@@ -1313,12 +1313,15 @@ class DirectoryWebMixin:
 
         job = self._directory_job
         if job is not None and job.done() and not polling:
-            if (
-                job.cancelled()
-                or job.exception() is not None
-                or self._directory_dirty
-                or self._directory_cache is None
-                or (now - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL
+            # Keep failed jobs until the common completion path can serve their
+            # last preview/cache instead of immediately starting another fetch.
+            if job.cancelled() or (
+                job.exception() is None
+                and (
+                    self._directory_dirty
+                    or self._directory_cache is None
+                    or (now - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL
+                )
             ):
                 self._directory_job = None
                 job = None
@@ -1349,8 +1352,24 @@ class DirectoryWebMixin:
         if job.done():
             if self._directory_job is job:
                 self._directory_job = None
+            try:
+                snap = job.result()
+            except WeChatError as e:
+                preview = self._directory_preview
+                if preview is None and self._directory_cache is not None:
+                    preview = self._directory_cache[0]
                 self._directory_preview = None
-            return self._materialize_directory_state(job.result(), eid, ticket)
+                if e.code not in _DIRECTORY_TRANSIENT_PREWARM_CODES or preview is None:
+                    raise
+                self._note_directory_prewarm_transient_error(e.code)
+                self._directory_cache = (preview, time.monotonic())
+                log.info("Directory refresh deferred (%s); serving cached snapshot", e.code)
+                return {
+                    **self._materialize_directory_state(preview, eid, ticket),
+                    "stale": True,
+                }
+            self._directory_preview = None
+            return self._materialize_directory_state(snap, eid, ticket)
 
         if not polling:
             if self._directory_preview is None:
