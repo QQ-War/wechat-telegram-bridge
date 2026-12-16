@@ -2277,6 +2277,185 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             migrated.close()
 
+    def test_moments_comment_composer_sync_focus_and_scroll_alignment(self):
+        import re
+        import shutil
+        import subprocess
+        from bridge.web import load_text
+
+        html_src = load_text("moments.html")
+        self.assertIn("syncComposerViewport", html_src)
+        self.assertIn("alignComposerTarget", html_src)
+        self.assertIn("viewport_changed", html_src)
+        self.assertIn("composerInput.focus({preventScroll: true})", html_src)
+        self.assertNotIn("setTimeout(function () { try { composerInput.focus(); } catch (e) {} }", html_src)
+
+        m_js = re.search(r"<script[^>]*>(.*)</script>", html_src, re.S)
+        self.assertIsNotNone(m_js)
+        full_js = m_js.group(1).replace("__CFG__", "{}")
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        m_comp = re.search(
+            r"(  var composerAlignTimers = \[\];.*?  function onMomentComment\(post, replyTo, anchorEl\) \{.*?\n  \})",
+            full_js,
+            re.S,
+        )
+        self.assertIsNotNone(m_comp)
+
+        harness = r"""
+const assert = require('assert');
+let scrollY = 1200;
+let layoutH = 760;
+let baseDocH = 5000;
+let focusCalls = [];
+let blurCalls = 0;
+let closePopCalls = 0;
+let padBottomPx = 0;
+let vv = { offsetTop: 0, offsetLeft: 0, height: 760, width: 390, _l: {}, addEventListener(k, fn) { (this._l[k] = this._l[k] || []).push(fn); } };
+let winListeners = {};
+
+const window = {
+  innerHeight: 760,
+  visualViewport: vv,
+  addEventListener(k, fn) { (winListeners[k] = winListeners[k] || []).push(fn); },
+  scrollTo(_x, y) {
+    const maxY = Math.max(0, (baseDocH + padBottomPx) - layoutH);
+    scrollY = Math.max(0, Math.min(maxY, y));
+  }
+};
+const document = {
+  documentElement: {
+    get clientHeight() { return layoutH; },
+    get scrollHeight() { return baseDocH + padBottomPx; }
+  }
+};
+function scrollTopNow() { return scrollY; }
+function requestAnimationFrame(fn) { return setTimeout(fn, 0); }
+function cancelAnimationFrame(id) { clearTimeout(id); }
+function newClientKey(p) { return p + '-1'; }
+function closePop() { closePopCalls++; }
+
+const classes = new Set();
+const composerMask = {
+  hidden: true,
+  style: {},
+  classList: {
+    toggle(c, on) { if (on) classes.add(c); else classes.delete(c); },
+    remove(c) { classes.delete(c); },
+    contains(c) { return classes.has(c); }
+  }
+};
+const composerBar = {
+  height: 52,
+  getBoundingClientRect() {
+    const top = Math.max(0, Math.round(vv.offsetTop)) + Math.round(vv.height) - this.height;
+    return { top, bottom: top + this.height, height: this.height };
+  }
+};
+const composerInput = {
+  value: '',
+  placeholder: '',
+  style: {},
+  get offsetHeight() { return 36; },
+  focus(opts) { focusCalls.push({ hiddenAtFocus: composerMask.hidden, opts }); },
+  blur() { blurCalls++; }
+};
+const composerSend = { disabled: true, textContent: '发送' };
+const navbar = { getBoundingClientRect() { return { bottom: 46 }; } };
+const appShell = {
+  style: {
+    set paddingBottom(v) { padBottomPx = parseInt(v, 10) || 0; },
+    get paddingBottom() { return padBottomPx ? padBottomPx + 'px' : ''; }
+  }
+};
+const postDocBottom = { p1: 1900, p2: 1520, last: 4960 };
+function makeEl(docBottom) {
+  return {
+    isConnected: true,
+    getBoundingClientRect() { return { bottom: docBottom - scrollY, top: docBottom - 400 - scrollY }; }
+  };
+}
+const feedEl = {
+  querySelector(sel) {
+    const m = /data-post-id="([^"]+)"/.exec(sel);
+    return m && postDocBottom[m[1]] ? makeEl(postDocBottom[m[1]]) : null;
+  }
+};
+let composerCtx = null;
+""" + m_comp.group(1) + r"""
+
+// 1) Clicking comment focuses synchronously BEFORE any timer fires, with composerMask already visible
+onMomentComment({ id: 'p1' }, null, makeEl(postDocBottom.p1));
+assert.strictEqual(focusCalls.length, 1, 'focus must run synchronously inside click gesture');
+assert.strictEqual(focusCalls[0].hiddenAtFocus, false, 'composerMask must be visible before focus()');
+assert.deepStrictEqual(focusCalls[0].opts, { preventScroll: true });
+assert.strictEqual(closePopCalls, 1);
+
+// 2) Simulate iOS keyboard opening (viewport shrinks to 440) AND WKWebView jumping scrollY +650px down
+layoutH = 440;
+window.innerHeight = 440;
+vv.height = 440;
+scrollY = 1850; // post p1 (docBottom=1900) jumped up near top, other posts shown
+onComposerViewportChange();
+// barRect.top = 440 - 52 = 388, gap = 6 -> desiredBottom = 382 -> targetY = 1900 - 382 = 1518
+assert.strictEqual(scrollY, 1518, 'must recover from WKWebView jump and align post bottom right above composer bar');
+assert.strictEqual(postDocBottom.p1 - scrollY, 382);
+
+// 3) Simulate another involuntary WKWebView scroll jump during guard window -> corrected back
+scrollY = 2100;
+alignComposerTarget();
+assert.strictEqual(scrollY, 1518);
+
+// 4) Safari Mode 2: window.innerHeight stays 760 while visualViewport shrinks to 440 with offsetTop=40
+closeComposer();
+assert.strictEqual(blurCalls, 1);
+assert.strictEqual(composerMask.hidden, true);
+assert.strictEqual(padBottomPx, 0);
+
+layoutH = 760;
+window.innerHeight = 760;
+vv.height = 760;
+vv.offsetTop = 0;
+scrollY = 1200;
+onMomentComment({ id: 'p2' }, null, makeEl(postDocBottom.p2)); // p2 bottom at 320px (already above bar!)
+vv.height = 440;
+vv.offsetTop = 40;
+scrollY = 1900; // WKWebView jump
+onComposerViewportChange();
+assert.strictEqual(composerMask.style.top, '40px');
+assert.strictEqual(composerMask.style.height, '440px');
+assert.strictEqual(composerMask.classList.contains('kb-open'), true);
+assert.strictEqual(scrollY, 1200, 'post already above bar stays at openedScrollY instead of jumping away');
+
+// 5) Replying to a specific comment on the very last post adds temporary bottom padding and cleans up on close
+closeComposer();
+vv.height = 760;
+vv.offsetTop = 0;
+layoutH = 760;
+window.innerHeight = 760;
+scrollY = 4240; // already at maxScroll (5000 - 760)
+onMomentComment({ id: 'last' }, { id: 'c1', name: '小王' }, makeEl(postDocBottom.last));
+vv.height = 440; // keyboard covers bottom in Mode 2 (layoutH still 760)
+onComposerViewportChange();
+// barRect.top = 388, reply gap = 10 -> desiredBottom = 378 -> targetY = 4960 - 378 = 4582 (> 4240)
+assert.strictEqual(scrollY, 4582, 'last post scrolls above keyboard using temporary bottom padding');
+assert.ok(padBottomPx > 0, 'temporary bottom padding applied');
+closeComposer();
+assert.strictEqual(padBottomPx, 0, 'temporary bottom padding cleaned up on close');
+assert.strictEqual(composerMask.style.height, '');
+process.exit(0);
+"""
+        res = subprocess.run(
+            [node, "-e", harness],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

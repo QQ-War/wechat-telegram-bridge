@@ -1328,6 +1328,9 @@
     max-width: 640px;
     margin: 0 auto;
   }
+  .composer-mask.kb-open .composer-bar {
+    padding-bottom: 8px;
+  }
   .composer-input {
     flex: 1 1 auto;
     min-height: 36px;
@@ -1338,7 +1341,7 @@
     background: var(--bg);
     color: var(--fg);
     font: inherit;
-    font-size: 15px;
+    font-size: 16px;
     line-height: 1.35;
     resize: none;
     outline: none;
@@ -2465,6 +2468,7 @@
     openExternalUrl(u);
   }
 
+  var appShell = document.querySelector('.app-shell');
   var navbar = document.getElementById('navbar');
   var navTitle = document.getElementById('navTitle');
   var backBtn = document.getElementById('backBtn');
@@ -4090,27 +4094,32 @@
     var prevWv = window.Telegram.WebView.receiveEvent;
     window.Telegram.WebView.receiveEvent = function (eventType, eventData) {
       if (eventType === 'back_button_pressed') fire();
+      if (eventType === 'viewport_changed') onComposerViewportChange();
       if (typeof prevWv === 'function') prevWv(eventType, eventData);
     };
     window.TelegramGameProxy = window.TelegramGameProxy || {};
     var prevProxy = window.TelegramGameProxy.receiveEvent;
     window.TelegramGameProxy.receiveEvent = function (eventType, eventData) {
       if (eventType === 'back_button_pressed') fire();
+      if (eventType === 'viewport_changed') onComposerViewportChange();
       if (typeof prevProxy === 'function') prevProxy(eventType, eventData);
     };
     var prevGlobal = window.TelegramGameProxy_receiveEvent;
     window.TelegramGameProxy_receiveEvent = function (eventType, eventData) {
       if (eventType === 'back_button_pressed') fire();
+      if (eventType === 'viewport_changed') onComposerViewportChange();
       if (typeof prevGlobal === 'function') prevGlobal(eventType, eventData);
     };
     window.addEventListener('message', function (ev) {
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (d && d.eventType === 'back_button_pressed') fire();
+        if (d && d.eventType === 'viewport_changed') onComposerViewportChange();
       } catch (e) {}
     });
     if (window.Telegram.WebApp && window.Telegram.WebApp.onEvent) {
       try { window.Telegram.WebApp.onEvent('backButtonClicked', fire); } catch (e) {}
+      try { window.Telegram.WebApp.onEvent('viewportChanged', onComposerViewportChange); } catch (e) {}
     }
   })(handleMomentsBack);
 
@@ -4410,8 +4419,161 @@
     }
   }
 
+  var composerAlignTimers = [];
+  var composerAlignRaf = 0;
+  var composerScrollRaf = 0;
+  var composerGuardUntil = 0;
+  var composerAligning = false;
+  var composerUserScrolling = false;
+  var composerExtraPad = 0;
+  var composerMaskTouchY = 0;
+  var composerMaskDragged = false;
+
+  function clearComposerTimers() {
+    while (composerAlignTimers.length) clearTimeout(composerAlignTimers.pop());
+    if (composerAlignRaf) {
+      cancelAnimationFrame(composerAlignRaf);
+      composerAlignRaf = 0;
+    }
+    if (composerScrollRaf) {
+      cancelAnimationFrame(composerScrollRaf);
+      composerScrollRaf = 0;
+    }
+  }
+
+  function resetComposerMaskStyle() {
+    composerMask.style.top = '';
+    composerMask.style.left = '';
+    composerMask.style.width = '';
+    composerMask.style.height = '';
+    composerMask.style.bottom = '';
+    composerMask.style.right = '';
+    composerMask.classList.remove('kb-open');
+  }
+
+  function syncComposerViewport() {
+    if (composerMask.hidden) return;
+    var vv = window.visualViewport;
+    if (vv && vv.height > 0 && vv.width > 0) {
+      composerMask.style.top = Math.max(0, Math.round(vv.offsetTop)) + 'px';
+      composerMask.style.left = Math.max(0, Math.round(vv.offsetLeft)) + 'px';
+      composerMask.style.height = Math.round(vv.height) + 'px';
+      composerMask.style.width = Math.round(vv.width) + 'px';
+      composerMask.style.bottom = 'auto';
+      composerMask.style.right = 'auto';
+      composerMask.classList.toggle('kb-open', (window.innerHeight - vv.height) > 80);
+    } else {
+      resetComposerMaskStyle();
+    }
+  }
+
+  function getComposerAnchorEl() {
+    if (!composerCtx) return null;
+    if (composerCtx.anchorEl && composerCtx.anchorEl.isConnected) return composerCtx.anchorEl;
+    if (composerCtx.post && composerCtx.post.id) {
+      return feedEl.querySelector('article[data-post-id="' + composerCtx.post.id + '"]');
+    }
+    return null;
+  }
+
+  function alignComposerTarget() {
+    if (!composerCtx || composerMask.hidden) return;
+    syncComposerViewport();
+    var anchor = getComposerAnchorEl();
+    if (!anchor) return;
+    var barRect = composerBar.getBoundingClientRect();
+    if (!barRect || barRect.height <= 0) return;
+
+    var curY = scrollTopNow();
+    var anchorDocBottom = anchor.getBoundingClientRect().bottom + curY;
+    var vvTop = (window.visualViewport && window.visualViewport.offsetTop) || 0;
+    var visTop = Math.max(navbar ? navbar.getBoundingClientRect().bottom : 46, vvTop);
+    var gap = composerCtx.replyTo ? 10 : 6;
+    var desiredBottom = barRect.top - gap;
+    var minYToClearBar = anchorDocBottom - desiredBottom;
+    var maxYToStayBelowNav = anchorDocBottom - (visTop + 44);
+
+    var targetY = composerCtx.openedScrollY;
+    if (minYToClearBar > targetY) targetY = minYToClearBar;
+    if (targetY > maxYToStayBelowNav && maxYToStayBelowNav >= 0) {
+      targetY = Math.max(0, minYToClearBar);
+    }
+    targetY = Math.max(0, Math.round(targetY));
+
+    var layoutH = document.documentElement.clientHeight || window.innerHeight || 0;
+    var curMaxScroll = Math.max(0, document.documentElement.scrollHeight - layoutH);
+    if (targetY > curMaxScroll && appShell) {
+      composerExtraPad += Math.ceil(targetY - curMaxScroll + 24);
+      appShell.style.paddingBottom = composerExtraPad + 'px';
+    }
+
+    if (Math.abs(targetY - curY) > 1) {
+      composerAligning = true;
+      window.scrollTo(0, targetY);
+      composerAligning = false;
+    }
+  }
+
+  function scheduleComposerAlign(guardMs) {
+    if (!composerCtx || composerMask.hidden) return;
+    clearComposerTimers();
+    composerGuardUntil = Math.max(composerGuardUntil, Date.now() + (guardMs || 900));
+    composerAlignRaf = requestAnimationFrame(function () {
+      composerAlignRaf = 0;
+      if (!composerUserScrolling) alignComposerTarget();
+    });
+    [60, 160, 300, 480, 650].forEach(function (delay) {
+      composerAlignTimers.push(setTimeout(function () {
+        if (!composerUserScrolling) alignComposerTarget();
+      }, delay));
+    });
+  }
+
+  function onComposerViewportChange() {
+    if (!composerCtx || composerMask.hidden) return;
+    syncComposerViewport();
+    if (composerUserScrolling) return;
+    composerGuardUntil = Math.max(composerGuardUntil, Date.now() + 450);
+    alignComposerTarget();
+    if (!composerAlignRaf) {
+      composerAlignRaf = requestAnimationFrame(function () {
+        composerAlignRaf = 0;
+        if (!composerUserScrolling) alignComposerTarget();
+      });
+    }
+  }
+
+  function onComposerWindowScroll() {
+    if (!composerCtx || composerMask.hidden || composerAligning || composerUserScrolling) return;
+    if (Date.now() > composerGuardUntil) return;
+    if (composerScrollRaf) return;
+    composerScrollRaf = requestAnimationFrame(function () {
+      composerScrollRaf = 0;
+      if (!composerCtx || composerMask.hidden || composerUserScrolling) return;
+      if (Date.now() > composerGuardUntil) return;
+      alignComposerTarget();
+    });
+  }
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', onComposerViewportChange);
+    window.visualViewport.addEventListener('scroll', onComposerViewportChange);
+  }
+  window.addEventListener('resize', onComposerViewportChange);
+  window.addEventListener('scroll', onComposerWindowScroll, {passive: true});
+
   function closeComposer() {
+    clearComposerTimers();
+    composerGuardUntil = 0;
+    composerUserScrolling = false;
+    composerMaskDragged = false;
+    try { composerInput.blur(); } catch (e) {}
     composerMask.hidden = true;
+    resetComposerMaskStyle();
+    if (composerExtraPad && appShell) {
+      composerExtraPad = 0;
+      appShell.style.paddingBottom = '';
+    }
     composerInput.value = '';
     composerInput.style.height = '';
     composerSend.disabled = true;
@@ -4419,12 +4581,20 @@
     composerCtx = null;
   }
 
-  function onMomentComment(post, replyTo) {
-    closePop();
+  function onMomentComment(post, replyTo, anchorEl) {
     if (!post || !post.id) return;
+    clearComposerTimers();
+    composerUserScrolling = false;
+    composerMaskDragged = false;
+    var openedScrollY = scrollTopNow();
+    var targetEl = (anchorEl && anchorEl.isConnected)
+      ? anchorEl
+      : feedEl.querySelector('article[data-post-id="' + post.id + '"]');
     composerCtx = {
       post: post,
       replyTo: replyTo || null,
+      anchorEl: targetEl,
+      openedScrollY: openedScrollY,
       key: newClientKey('mcm'),
       sending: false
     };
@@ -4436,7 +4606,16 @@
     composerSend.disabled = true;
     composerSend.textContent = '发送';
     composerMask.hidden = false;
-    setTimeout(function () { try { composerInput.focus(); } catch (e) {} }, 30);
+    syncComposerViewport();
+    // Synchronous layout flush + focus inside the click gesture so iOS WKWebView opens the keyboard immediately.
+    void composerInput.offsetHeight;
+    try {
+      composerInput.focus({preventScroll: true});
+    } catch (e) {
+      try { composerInput.focus(); } catch (e2) {}
+    }
+    closePop();
+    scheduleComposerAlign(900);
   }
 
   async function submitComposer() {
@@ -4466,10 +4645,19 @@
     }
   }
 
+  composerInput.addEventListener('focus', function () {
+    if (!composerCtx || composerMask.hidden) return;
+    composerUserScrolling = false;
+    scheduleComposerAlign(900);
+  });
   composerInput.addEventListener('input', function () {
+    var prevH = composerInput.offsetHeight;
     composerInput.style.height = 'auto';
     composerInput.style.height = Math.min(108, composerInput.scrollHeight) + 'px';
     composerSend.disabled = !composerInput.value.trim() || !!(composerCtx && composerCtx.sending);
+    if (composerInput.offsetHeight !== prevH && !composerUserScrolling) {
+      alignComposerTarget();
+    }
   });
   composerInput.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && !e.shiftKey) {
@@ -4478,7 +4666,36 @@
     }
   });
   composerSend.addEventListener('click', submitComposer);
+  composerMask.addEventListener('touchstart', function (e) {
+    if (e.target === composerMask && e.touches && e.touches.length === 1) {
+      composerMaskTouchY = e.touches[0].clientY;
+      composerMaskDragged = false;
+    }
+  }, {passive: true});
+  composerMask.addEventListener('touchmove', function (e) {
+    if (e.target === composerMask && e.touches && e.touches.length === 1) {
+      if (Math.abs(e.touches[0].clientY - composerMaskTouchY) > 8) {
+        composerMaskDragged = true;
+        composerUserScrolling = true;
+      }
+    }
+  }, {passive: true});
+  composerMask.addEventListener('touchend', function () {
+    if (composerMaskDragged) {
+      setTimeout(function () { composerMaskDragged = false; }, 0);
+    }
+  }, {passive: true});
+  composerMask.addEventListener('touchcancel', function () {
+    composerMaskDragged = false;
+  }, {passive: true});
+  composerMask.addEventListener('wheel', function () {
+    if (composerCtx && !composerMask.hidden) composerUserScrolling = true;
+  }, {passive: true});
   composerMask.addEventListener('click', function (e) {
+    if (composerMaskDragged) {
+      composerMaskDragged = false;
+      return;
+    }
     if (e.target === composerMask && !(composerCtx && composerCtx.sending)) closeComposer();
   });
   composerBar.addEventListener('click', function (e) { e.stopPropagation(); });
@@ -6179,7 +6396,7 @@
     actComment.appendChild(document.createTextNode('评论'));
     actComment.addEventListener('click', function (e) {
       e.stopPropagation();
-      onMomentComment(post);
+      onMomentComment(post, null, art);
     });
     pop.appendChild(actComment);
 
@@ -6279,11 +6496,12 @@
             crow.appendChild(sb);
           }
           if (canTap) {
-            crow.addEventListener('click', function () {
+            crow.addEventListener('click', function (e) {
               if (cm.canDelete) {
                 openDeleteSheet(post, cm);
               } else {
-                onMomentComment(post, cm);
+                e.stopPropagation();
+                onMomentComment(post, cm, crow);
               }
             });
           }
@@ -6686,7 +6904,7 @@
   // Auto-load next page when scrolling near bottom
   if ('IntersectionObserver' in window) {
     var io = new IntersectionObserver(function (entries) {
-      if (!entries[0] || !entries[0].isIntersecting || loading) return;
+      if (!entries[0] || !entries[0].isIntersecting || loading || !composerMask.hidden) return;
       if (state.mode === 'notices' && state.noticesNext) {
         loadNotices({reset: false});
       } else if (state.mode !== 'single' && state.mode !== 'notices' && state.next) {
