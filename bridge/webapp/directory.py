@@ -36,6 +36,7 @@ _ALPHA_RE = re.compile(r"[A-Za-z]")
 _LABEL_BATCH_MAX = 50
 _DIRECTORY_CACHE_TTL = 300.0
 _DIRECTORY_CACHE_SOFT_TTL = 60.0
+_DIRECTORY_SNAPSHOT_MAX_STALE = 7 * 24 * 60 * 60
 
 # GB2312 Level-1 Hanzi pinyin boundaries (3,755 most common simplified characters, strictly pinyin-ordered).
 _GBK_PINYIN_BOUNDS: tuple[tuple[int, str], ...] = (
@@ -952,7 +953,7 @@ class DirectoryWebMixin:
                     if raw:
                         owner, saved_at, snap = json.loads(raw)
                         age = time.time() - saved_at
-                        if owner == identity and 0 <= age < 3600:
+                        if owner == identity and 0 <= age < _DIRECTORY_SNAPSHOT_MAX_STALE:
                             # Contact and group events can invalidate RAM many times per minute.
                             if age < 120:
                                 return self._materialize_directory_state(snap, eid, ticket)
