@@ -24,7 +24,7 @@ from bridge import cards, core, stickers, tghtml
 from bridge.webapp import make_handoff_ticket, verify_handoff_ticket
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
 from bridge.store import Store
-from bridge.wechat import APP, APP_QUOTE, IMAGE, LOCATION, STICKER, TEXT, Media
+from bridge.wechat import APP, APP_QUOTE, LOCATION, VOICE, Media
 from tests.fakes import FakeBot, FakeDaemon, FakeForumBot, FakeUser, _FakeCallsSocket, _init_data
 
 
@@ -681,6 +681,263 @@ class CardsAndConfigPhase1Tests(unittest.TestCase):
             asyncio.run(fetcher.close())
         self.assertEqual(len(created_kw), 1)
         self.assertIs(created_kw[0].get("trust_env"), False)
+
+
+class CoreDbOptimizationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.daemon = FakeDaemon()
+        self.daemon.add_thread("wxid_bob", "Bob")
+        cfg = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
+            BridgeConfig(mode="groups", create_interval_seconds=0, sync_avatar=False),
+            Path(self.tmp.name) / "config.toml",
+        )
+        self.b = core.Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        await self.b.wx.resolve_account()
+        self.b.bot_me = SimpleNamespace(username="mybot", id=1)
+        self.b.owner_id = 999
+        self.b.store.link("wxid_bob", -500, "Bob")
+
+    async def asyncTearDown(self):
+        await self.b.close()
+        self.tmp.cleanup()
+
+    def test_store_indexes_rowid_gap_pruning_migrate_chat_and_link_title(self):
+        s = self.b.store
+        # 1) EXPLAIN QUERY PLAN verifies new indexes are used
+        plan_fwd = " ".join(
+            str(r[3]) for r in s.db.execute(
+                "EXPLAIN QUERY PLAN UPDATE tg_fwd_index SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
+                ("m1", "wxid_bob", "srv1"),
+            ).fetchall()
+        )
+        self.assertIn("tg_fwd_index_server", plan_fwd)
+
+        plan_del = " ".join(
+            str(r[3]) for r in s.db.execute(
+                "EXPLAIN QUERY PLAN SELECT tg_chat, wx_thread, wx_msg, wx_server FROM msgmap "
+                "WHERE side=? AND tg_msg=? AND tg_chat < 0 AND tg_chat > -1000000000000",
+                ("user", 42),
+            ).fetchall()
+        )
+        self.assertIn("msgmap_side_tg_msg", plan_del)
+
+        # 2) index_tg_forward ON CONFLICT DO UPDATE preserves rowid across edits
+        s.index_tg_forward(
+            -500, "bot", 10, tg_date=1700000000, sender_kind="bot",
+            text_hash="h1", wx_thread="wxid_bob", wx_msg="m1", wx_server="srv1",
+        )
+        rid1 = s.db.execute(
+            "SELECT rowid FROM tg_fwd_index WHERE tg_chat=-500 AND side='bot' AND tg_msg=10"
+        ).fetchone()[0]
+        s.index_tg_forward(
+            -500, "bot", 10, tg_date=1700000000, sender_kind="bot",
+            text_hash="h2", wx_thread="wxid_bob", wx_msg=None, wx_server=None,
+        )
+        rid2, h2, m2, srv2 = s.db.execute(
+            "SELECT rowid, text_hash, wx_msg, wx_server FROM tg_fwd_index "
+            "WHERE tg_chat=-500 AND side='bot' AND tg_msg=10"
+        ).fetchone()
+        self.assertEqual(rid1, rid2)
+        self.assertEqual((h2, m2, srv2), ("h2", "m1", "srv1"))
+
+        # 3) _table_may_exceed / _prune_table skip watermark avoids repeated scans across rowid gaps
+        s.db.execute(
+            "INSERT INTO tg_fwd_index(rowid, tg_chat, side, tg_msg, tg_date, sender_kind, media_uid, text_hash, wx_thread) "
+            "VALUES(10000, -500, 'bot', 999, 1700000001, 'bot', '', 'hx', 'wxid_bob')"
+        )
+        # Only 2 rows exist, but rowid span is 9999 >= keep(10)
+        self.assertTrue(s._table_may_exceed("tg_fwd_index", 10))
+        self.assertEqual(s._prune_table("tg_fwd_index", 10), 0)
+        # Skip watermark recorded -> subsequent checks return False in O(1) without scanning!
+        self.assertFalse(s._table_may_exceed("tg_fwd_index", 10))
+        # Explicit smaller keep overrides skip immediately
+        self.assertTrue(s._table_may_exceed("tg_fwd_index", 1))
+        self.assertEqual(s._prune_table("tg_fwd_index", 1), 1)
+        self.assertEqual(s.db.execute("SELECT COUNT(*) FROM tg_fwd_index").fetchone()[0], 1)
+
+        # 4) migrate_chat updates moment_notices.tg_chat too
+        s.save_moment_notice("n1", "mom1", "c1", -500, 77, "Bob liked")
+        s.migrate_chat(-500, -100500)
+        self.assertEqual(s.get_moment_notice("n1")["tg_chat"], -100500)
+
+        # 5) O(1) _link_title matches _link_rows in both groups and topics modes
+        self.assertEqual(self.b._link_title("wxid_bob"), "Bob")
+        self.assertEqual(self.b._link_title("wxid_unknown"), "")
+        s.link_topic("gh_news", -100999, 12, "News OA")
+        self.b.oa_forum_chat = -100999
+        self.assertEqual(self.b._link_title("gh_news"), "News OA")
+
+    async def test_event_loop_media_downloads_never_starve_text_events(self):
+        self.b.store.set("cursor", "0")
+        self.b._event_concurrency = 2
+        self.b._media_dl_sem = core._YieldingSemaphore(1)
+
+        dl_started = asyncio.Event()
+        dl_release = asyncio.Event()
+        text_done = asyncio.Event()
+        same_chat_after_done = asyncio.Event()
+        order: list[str] = []
+        dl_entered = 0
+
+        async def fake_handle(ev: dict):
+            nonlocal dl_entered
+            mid = ev["data"]["messageId"]
+            order.append(f"start:{mid}")
+            if mid.startswith("media"):
+                async with self.b._media_dl_slot():
+                    dl_entered += 1
+                    if dl_entered == 1:
+                        dl_started.set()
+                    await dl_release.wait()
+            elif mid == "text_other":
+                text_done.set()
+            elif mid == "text_same":
+                same_chat_after_done.set()
+            order.append(f"end:{mid}")
+
+        self.b.handle_event = fake_handle
+
+        async def fake_stream(after: str):
+            if after == "0":
+                # 3 media events across 3 chats exceed _event_concurrency(2) and _media_dl_sem(1)
+                yield {"cursor": "1", "kind": "message.committed", "data": {"messageId": "media1", "threadId": "t1"}}
+                yield {"cursor": "2", "kind": "message.committed", "data": {"messageId": "media2", "threadId": "t2"}}
+                yield {"cursor": "3", "kind": "message.committed", "data": {"messageId": "media3", "threadId": "t3"}}
+                # Same-chat message behind media1 must wait in FIFO order
+                yield {"cursor": "4", "kind": "message.committed", "data": {"messageId": "text_same", "threadId": "t1"}}
+                # Text on another chat must NOT starve behind media1..3
+                yield {"cursor": "5", "kind": "message.committed", "data": {"messageId": "text_other", "threadId": "t4"}}
+                await same_chat_after_done.wait()
+            await asyncio.sleep(60)
+
+        self.b.wx.stream = fake_stream
+        self.b._ack = mock.AsyncMock()
+
+        task = asyncio.create_task(self.b.event_loop())
+        try:
+            await asyncio.wait_for(dl_started.wait(), timeout=2.0)
+            # text_other must finish immediately even while media1..3 are all blocked!
+            await asyncio.wait_for(text_done.wait(), timeout=1.0)
+            self.assertNotIn("start:text_same", order)
+            # Cursor must NOT advance past 0 while media1..3 are still pending
+            self.assertEqual(self.b.store.get("cursor"), "0")
+
+            dl_release.set()
+            await asyncio.wait_for(same_chat_after_done.wait(), timeout=2.0)
+            await asyncio.sleep(0.03)
+            self.assertEqual(self.b.store.get("cursor"), "5")
+            self.assertLess(order.index("end:media1"), order.index("start:text_same"))
+            self.assertLess(order.index("end:text_other"), order.index("end:media1"))
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+    async def test_event_loop_recovers_from_malformed_sse_value_error(self):
+        self.b.store.set("cursor", "10")
+        attempts = 0
+        done = asyncio.Event()
+        orig_sleep = asyncio.sleep
+
+        async def fake_stream(_after: str):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise ValueError("Expecting value: line 1 column 1 (char 0)")
+            yield {"cursor": "11", "kind": "message.committed", "data": {"messageId": "ok1", "threadId": "wxid_bob"}}
+            await done.wait()
+            await orig_sleep(60)
+
+        async def fake_handle(_ev: dict):
+            done.set()
+
+        self.b.wx.stream = fake_stream
+        self.b.handle_event = fake_handle
+        self.b._ack = mock.AsyncMock()
+
+        async def fast_sleep(_delay: float):
+            await orig_sleep(0)
+
+        with mock.patch("bridge.core.asyncio.sleep", side_effect=fast_sleep):
+            task = asyncio.create_task(self.b.event_loop())
+            try:
+                await asyncio.wait_for(done.wait(), timeout=2.0)
+                await orig_sleep(0.02)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertEqual(attempts, 2)
+        self.assertEqual(self.b.store.get("cursor"), "11")
+
+    async def test_voice_updated_indexes_tg_forward_metadata(self):
+        self.daemon.add_message("v_retry", "wxid_bob", "", type_=VOICE, server="8801")
+        self.b.store.map_message(-500, "bot", 101, "wxid_bob", "v_retry", "8801")
+        self.b._failed_voice_msgs["v_retry"] = "media_not_ready"
+
+        async def fake_dl(_msg, _cap, **_kw):
+            return Media(b"OggS" + b"\x00" * 32, "audio/ogg", "voice.ogg")
+
+        self.b.wx.download_media = fake_dl
+        await self.b.on_wx_message_updated({"messageId": "v_retry", "threadId": "wxid_bob"})
+
+        self.assertEqual(len(self.b.bot.sent), 1)
+        sent_msg = self.b.bot.sent[0]
+        row = self.b.store.db.execute(
+            "SELECT wx_thread, wx_msg, wx_server FROM tg_fwd_index WHERE tg_chat=-500 AND side='bot' AND tg_msg=?",
+            (sent_msg.id,),
+        ).fetchone()
+        self.assertEqual(row, ("wxid_bob", "v_retry", "8801"))
+
+    async def test_deferred_outgoing_wakes_immediately_and_cleans_up_keys(self):
+        self.b.pending_sends["wxid_bob"] += 1
+        self.assertEqual(self.b.pending_sends["wxid_bob"], 1)
+        msg = {
+            "id": "m_out1", "threadId": "wxid_bob", "serverId": "srv_out1",
+            "direction": "outgoing", "type": 1, "body": "hi",
+        }
+        self.b.store.add_sent("wxid_bob", "srv_out1")
+        t0 = time.monotonic()
+        task = asyncio.create_task(self.b._deferred_outgoing(msg, "live"))
+        await asyncio.sleep(0.01)
+        self.assertFalse(task.done())
+        self.b.pending_sends["wxid_bob"] -= 1
+        await asyncio.wait_for(task, timeout=0.2)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.25)
+        self.assertNotIn("wxid_bob", self.b.pending_sends)
+        self.assertEqual(self.b.pending_sends._events, {})
+
+    async def test_chat_history_forward_parses_only_once(self):
+        self.b.web_app = SimpleNamespace(
+            history_link=lambda hid: f"https://example.com/h/{hid}",
+            stop=mock.AsyncMock(),
+        )
+        xml = (
+            "<msg><appmsg><title>群聊的聊天记录</title><type>19</type>"
+            "<recorditem><![CDATA[<recordinfo><title>群聊的聊天记录</title>"
+            "<datalist count='1'><dataitem datatype='1'><sourcename>Bob</sourcename>"
+            "<datadesc>hello</datadesc></dataitem></datalist></recordinfo>]]></recorditem>"
+            "</appmsg></msg>"
+        )
+        msg = {
+            "id": "m_hist1", "threadId": "wxid_bob", "serverId": "9001",
+            "direction": "incoming", "type": APP, "appMessageType": 19,
+            "rawXml": xml, "body": "",
+        }
+        thread = {"id": "wxid_bob", "kind": "direct", "displayName": "Bob"}
+        with mock.patch.object(self.b, "_parse_chat_history", wraps=self.b._parse_chat_history) as spy_parse, \
+             mock.patch.object(cards, "render_chat_history_card", return_value=b"\x89PNG\r\n\x1a\n" + b"0" * 32):
+            await self.b.forward_to_tg(-500, thread, msg)
+        self.assertEqual(spy_parse.call_count, 1)
 
 
 if __name__ == "__main__":

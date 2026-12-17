@@ -98,6 +98,7 @@ CREATE INDEX IF NOT EXISTS red_packets_server ON red_packets (wx_thread, wx_serv
 CREATE INDEX IF NOT EXISTS msgmap_wx_msg ON msgmap (wx_msg);
 CREATE INDEX IF NOT EXISTS msgmap_wx_server ON msgmap (wx_thread, wx_server);
 CREATE INDEX IF NOT EXISTS msgmap_chat_thread ON msgmap (tg_chat, wx_thread, tg_msg);
+CREATE INDEX IF NOT EXISTS msgmap_side_tg_msg ON msgmap (side, tg_msg);
 -- Metadata index for matching Telegram native Forward messages back to their source WeChat message.
 CREATE TABLE IF NOT EXISTS tg_fwd_index (
     tg_chat     INTEGER NOT NULL,
@@ -114,6 +115,7 @@ CREATE TABLE IF NOT EXISTS tg_fwd_index (
 );
 CREATE INDEX IF NOT EXISTS tg_fwd_index_date ON tg_fwd_index (tg_date, sender_kind);
 CREATE INDEX IF NOT EXISTS tg_fwd_index_media ON tg_fwd_index (media_uid, tg_date);
+CREATE INDEX IF NOT EXISTS tg_fwd_index_server ON tg_fwd_index (wx_thread, wx_server);
 -- Delivered Moments interaction notifications (agent-wechat >= 4.4.0 `moment_notice.committed` / `.removed`).
 CREATE TABLE IF NOT EXISTS moment_notices (
     notice_id  TEXT PRIMARY KEY,
@@ -139,7 +141,9 @@ class Store:
                  prune_interval: int = PRUNE_EVERY_WRITES):
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA cache_size=-1024")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA cache_size=-4096")
         self.db.execute("PRAGMA journal_size_limit=4194304")
         self.db.execute("PRAGMA temp_store=FILE")
         self.db.executescript(SCHEMA)
@@ -161,6 +165,9 @@ class Store:
         self._max_moment_notices = max(0, int(max_moment_notices))
         self._prune_interval = max(0, int(prune_interval))
         self._write_count = 0
+        # Per-table skip watermark: table -> (checked_max_rowid, checked_row_count)
+        # Prevents historical rowid gaps from causing repeated full-table OFFSET scans.
+        self._prune_skip: dict[str, tuple[int, int]] = {}
 
     def close(self) -> None:
         if self._closed:
@@ -191,7 +198,19 @@ class Store:
         if keep <= 0:
             return False
         bounds = self.db.execute(f"SELECT MIN(rowid), MAX(rowid) FROM {table}").fetchone()
-        return bool(bounds and bounds[0] is not None and bounds[1] - bounds[0] >= keep)
+        if not bounds or bounds[0] is None:
+            self._prune_skip.pop(table, None)
+            return False
+        min_id, max_id = int(bounds[0]), int(bounds[1])
+        if max_id - min_id < keep:
+            self._prune_skip.pop(table, None)
+            return False
+        skip = self._prune_skip.get(table)
+        if skip is not None:
+            checked_max_id, checked_count = skip
+            if checked_count + max(0, max_id - checked_max_id) <= keep:
+                return False
+        return True
 
     def _prune_table(self, table: str, keep: int) -> int:
         if not self._table_may_exceed(table, keep):
@@ -201,9 +220,17 @@ class Store:
             (keep - 1,),
         ).fetchone()
         if not row:
+            cnt_row = self.db.execute(f"SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM {table}").fetchone()
+            actual_count = int(cnt_row[0]) if cnt_row else 0
+            max_id = int(cnt_row[1]) if cnt_row else 0
+            self._prune_skip[table] = (max_id, actual_count)
             return 0
         cur = self.db.execute(f"DELETE FROM {table} WHERE rowid < ?", (row[0],))
-        return max(0, cur.rowcount)
+        deleted = max(0, cur.rowcount)
+        max_row = self.db.execute(f"SELECT COALESCE(MAX(rowid), 0) FROM {table}").fetchone()
+        max_id = int(max_row[0]) if max_row else 0
+        self._prune_skip[table] = (max_id, keep)
+        return deleted
 
     def prune(self, *, max_sent: int | None = None, max_msgmap: int | None = None,
               max_articles: int | None = None, max_histories: int | None = None,
@@ -270,6 +297,7 @@ class Store:
             self.db.execute("UPDATE topics SET tg_chat=? WHERE tg_chat=?", (new_chat, old_chat))
             self.db.execute("UPDATE msgmap SET tg_chat=? WHERE tg_chat=?", (new_chat, old_chat))
             self.db.execute("UPDATE tg_fwd_index SET tg_chat=? WHERE tg_chat=?", (new_chat, old_chat))
+            self.db.execute("UPDATE moment_notices SET tg_chat=? WHERE tg_chat=?", (new_chat, old_chat))
 
     def linked_chats(self) -> set[int]:
         return {r[0] for r in self.db.execute("SELECT tg_chat FROM threads")}
@@ -281,6 +309,10 @@ class Store:
 
     def update_title(self, wx_thread: str, title: str) -> None:
         self.db.execute("UPDATE threads SET title=? WHERE wx_thread=?", (title, wx_thread))
+
+    def thread_title(self, wx_thread: str) -> str | None:
+        row = self.db.execute("SELECT COALESCE(title, '') FROM threads WHERE wx_thread=?", (wx_thread,)).fetchone()
+        return row[0] if row else None
 
     # --- forum topics -----------------------------------------------------
     def topic_for_thread(self, wx_thread: str) -> tuple[int, int] | None:
@@ -320,6 +352,42 @@ class Store:
 
     def update_topic_title(self, wx_thread: str, title: str) -> None:
         self.db.execute("UPDATE topics SET title=? WHERE wx_thread=?", (title, wx_thread))
+
+    def topic_title(self, wx_thread: str) -> str | None:
+        row = self.db.execute("SELECT COALESCE(title, '') FROM topics WHERE wx_thread=?", (wx_thread,)).fetchone()
+        return row[0] if row else None
+
+    def link_title(
+        self,
+        wx_thread: str,
+        *,
+        topics: bool,
+        forum_chat: int | None = None,
+        oa_forum_chat: int | None = None,
+        is_official_account: bool = False,
+    ) -> str:
+        """O(1) primary-key lookup of the stored Telegram title for a WeChat thread."""
+        active_forums: set[int] = set()
+        if topics and forum_chat:
+            active_forums.add(forum_chat)
+        if oa_forum_chat:
+            active_forums.add(oa_forum_chat)
+        if active_forums or topics:
+            row = self.db.execute(
+                "SELECT tg_chat, tg_topic, COALESCE(title, '') FROM topics WHERE wx_thread=?",
+                (wx_thread,),
+            ).fetchone()
+            if row:
+                tg_chat, tg_topic, title = row
+                if tg_topic > 0 and tg_chat in active_forums:
+                    return title
+                if topics and tg_topic == 0 and tg_chat not in active_forums:
+                    return title
+        if not topics and not (oa_forum_chat and is_official_account):
+            title = self.thread_title(wx_thread)
+            if title is not None:
+                return title
+        return ""
 
     def forget_messages(self, tg_chat: int, wx_thread: str) -> None:
         """Drop message mappings of a thread in a chat (its topic was deleted: those messages are gone)."""
@@ -454,15 +522,16 @@ class Store:
         if not self.db.execute("SELECT 1 FROM sent WHERE wx_thread=? AND wx_server=?",
                                (wx_thread, wx_server)).fetchone():
             return False
-        self.db.execute("UPDATE msgmap SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
-                        (wx_msg, wx_thread, wx_server))
-        self.db.execute("UPDATE tg_fwd_index SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
-                        (wx_msg, wx_thread, wx_server))
-        if wx_msg:
-            self.db.execute(
-                "UPDATE OR IGNORE chat_histories SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg LIKE 'srv:%'",
-                (wx_msg, wx_thread, wx_server),
-            )
+        with self._tx():
+            self.db.execute("UPDATE msgmap SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
+                            (wx_msg, wx_thread, wx_server))
+            self.db.execute("UPDATE tg_fwd_index SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg IS NULL",
+                            (wx_msg, wx_thread, wx_server))
+            if wx_msg:
+                self.db.execute(
+                    "UPDATE OR IGNORE chat_histories SET wx_msg=? WHERE wx_thread=? AND wx_server=? AND wx_msg LIKE 'srv:%'",
+                    (wx_msg, wx_thread, wx_server),
+                )
         return True
 
     def index_tg_forward(
@@ -483,9 +552,15 @@ class Store:
         if tg_date <= 0 or not (media_uid or text_hash):
             return
         self.db.execute(
-            "INSERT OR REPLACE INTO tg_fwd_index("
+            "INSERT INTO tg_fwd_index("
             "tg_chat, side, tg_msg, tg_date, sender_kind, media_uid, text_hash, wx_thread, wx_msg, wx_server"
-            ") VALUES(?,?,?,?,?,?,?,?,?,?)",
+            ") VALUES(?,?,?,?,?,?,?,?,?,?) "
+            "ON CONFLICT(tg_chat, side, tg_msg) DO UPDATE SET "
+            "tg_date=excluded.tg_date, sender_kind=excluded.sender_kind, "
+            "media_uid=excluded.media_uid, text_hash=excluded.text_hash, "
+            "wx_thread=excluded.wx_thread, "
+            "wx_msg=COALESCE(excluded.wx_msg, wx_msg), "
+            "wx_server=COALESCE(excluded.wx_server, wx_server)",
             (
                 tg_chat, side, tg_msg, int(tg_date), sender_kind,
                 media_uid or "", text_hash or "", wx_thread,

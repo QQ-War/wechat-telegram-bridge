@@ -1,6 +1,7 @@
 """Lightweight memory-trimming helpers for long-running Linux containers."""
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import gc
 import sys
@@ -10,6 +11,7 @@ from typing import Any
 
 _TRIM_LOCK = threading.Lock()
 _LAST_TRIM: float | None = None
+_TRIM_IN_FLIGHT = False
 _MALLOC_TRIM: Any = None
 _LIBC_CHECKED = False
 
@@ -43,12 +45,72 @@ def trim_memory(*, collect: bool = True) -> bool:
         return False
 
 
-def maybe_trim_memory(*, min_interval: float = 15.0, collect: bool = True) -> bool:
-    """Rate-limited `trim_memory()` safe to call from worker threads or the event loop."""
-    global _LAST_TRIM
+def _claim_trim_slot(*, min_interval: float) -> bool:
+    global _LAST_TRIM, _TRIM_IN_FLIGHT
     now = time.monotonic()
     with _TRIM_LOCK:
+        if _TRIM_IN_FLIGHT:
+            return False
         if _LAST_TRIM is not None and min_interval > 0 and now - _LAST_TRIM < min_interval:
             return False
         _LAST_TRIM = now
-    return trim_memory(collect=collect)
+        _TRIM_IN_FLIGHT = True
+        return True
+
+
+def _release_trim_slot() -> None:
+    global _TRIM_IN_FLIGHT
+    with _TRIM_LOCK:
+        _TRIM_IN_FLIGHT = False
+
+
+def _run_claimed_trim(*, collect: bool) -> bool:
+    try:
+        return trim_memory(collect=collect)
+    finally:
+        _release_trim_slot()
+
+
+def maybe_trim_memory(*, min_interval: float = 15.0, collect: bool = True) -> bool:
+    """Rate-limited `trim_memory()` safe to call synchronously from worker threads."""
+    if not _claim_trim_slot(min_interval=min_interval):
+        return False
+    return _run_claimed_trim(collect=collect)
+
+
+async def maybe_trim_memory_async(*, min_interval: float = 15.0, collect: bool = True) -> bool:
+    """Rate-limited `trim_memory()` offloaded to the loop's default executor so it never stalls the event loop."""
+    if not _claim_trim_slot(min_interval=min_interval):
+        return False
+    loop = asyncio.get_running_loop()
+    try:
+        fut = loop.run_in_executor(None, lambda: _run_claimed_trim(collect=collect))
+    except BaseException:
+        _release_trim_slot()
+        raise
+    return await fut
+
+
+def _consume_trim_future(fut: asyncio.Future) -> None:
+    if not fut.cancelled():
+        try:
+            fut.exception()
+        except Exception:
+            pass
+
+
+def schedule_trim_memory(*, min_interval: float = 15.0, collect: bool = True) -> bool:
+    """Schedule a rate-limited `trim_memory()` on the loop's default executor without blocking the caller."""
+    if not _claim_trim_slot(min_interval=min_interval):
+        return False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_claimed_trim(collect=collect)
+    try:
+        fut = loop.run_in_executor(None, lambda: _run_claimed_trim(collect=collect))
+    except Exception:
+        _release_trim_slot()
+        return False
+    fut.add_done_callback(_consume_trim_future)
+    return True

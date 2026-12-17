@@ -2573,6 +2573,225 @@ class TxBacklogTrimTests(unittest.TestCase):
         self.assertGreater(sess.tx_trimmed_samples, 0)
 
 
+class CallsLoopHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.daemon = FakeDaemon()
+        self.daemon.add_thread("wxid_alice", "Alice")
+        cfg = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
+            BridgeConfig(mode="groups", create_interval_seconds=0, sync_avatar=False),
+            Path(self.tmp.name) / "config.toml",
+        )
+        self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        await self.b.wx.resolve_account()
+        self.b.bot_me = SimpleNamespace(username="mybot", id=1)
+        self.b.owner_id = 999
+
+    async def asyncTearDown(self):
+        await self.b.close()
+        self.tmp.cleanup()
+
+    async def test_calls_loop_backoff_does_not_reset_on_immediate_drop(self):
+        from unittest import mock
+
+        sleeps: list[float] = []
+        connects = 0
+        stop = asyncio.Event()
+
+        class ImmediateDropSock(_FakeCallsSocket):
+            def __init__(self, emit_event: bool = False):
+                super().__init__()
+                self._emit_event = emit_event
+
+            async def events(self):
+                if self._emit_event:
+                    yield {"type": "call.error", "code": "noop"}
+                return
+
+        async def fake_calls_socket():
+            nonlocal connects
+            connects += 1
+            # Connects 1 & 2 drop immediately after hello; connect 3 receives a post-hello event
+            return ImmediateDropSock(emit_event=(connects == 3)), {"type": "hello", "clientId": f"c{connects}"}
+
+        orig_sleep = asyncio.sleep
+
+        async def capture_sleep(delay: float):
+            sleeps.append(delay)
+            if len(sleeps) >= 3:
+                stop.set()
+            await orig_sleep(0)
+
+        self.b.wx.calls_socket = fake_calls_socket
+        with mock.patch("bridge.calls.asyncio.sleep", side_effect=capture_sleep), \
+             mock.patch("bridge.calls.random.uniform", return_value=0.1):
+            task = asyncio.create_task(self.b.calls_loop())
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=2.0)
+            finally:
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        # Drop 1: 1.0 + 0.1; Drop 2 (immediate, no post-hello): 2.0 + 0.1 (NOT reset!); Drop 3 (post-hello): reset to 1.0 + 0.1
+        self.assertAlmostEqual(sleeps[0], 1.1, places=3)
+        self.assertAlmostEqual(sleeps[1], 2.1, places=3)
+        self.assertAlmostEqual(sleeps[2], 1.1, places=3)
+
+    async def test_calls_loop_does_not_block_on_slow_ensure_chat(self):
+        from unittest import mock
+
+        class PushableCallsSock(_FakeCallsSocket):
+            def __init__(self):
+                super().__init__()
+                self._q: asyncio.Queue[dict | None] = asyncio.Queue()
+
+            def push(self, ev: dict) -> None:
+                self._q.put_nowait(ev)
+
+            async def events(self):
+                while True:
+                    ev = await self._q.get()
+                    if ev is None:
+                        return
+                    yield ev
+
+        sock = PushableCallsSock()
+        ensure_entered = asyncio.Event()
+        ensure_release = asyncio.Event()
+        track_seen = asyncio.Event()
+        tracks_received: list[dict] = []
+
+        async def slow_ensure_chat(thread: dict):
+            ensure_entered.set()
+            await ensure_release.wait()
+            self.b.store.link(thread["id"], -700, thread.get("displayName") or thread["id"])
+            return -700
+
+        async def on_track(ev: dict):
+            tracks_received.append(ev)
+            track_seen.set()
+
+        self.b.ensure_chat = slow_ensure_chat
+        self.b.web_app = SimpleNamespace(
+            on_track_event=on_track,
+            on_entry_changed=mock.AsyncMock(),
+            can_answer=lambda _e: False,
+            has_session=lambda _cid: False,
+            stop=mock.AsyncMock(),
+        )
+
+        async def fake_calls_socket():
+            return sock, {"type": "hello", "clientId": "c-slow"}
+
+        self.b.wx.calls_socket = fake_calls_socket
+        loop_task = asyncio.create_task(self.b.calls_loop())
+        try:
+            await asyncio.sleep(0.02)
+            # 1) Incoming offer triggers slow ensure_chat
+            sock.push({
+                "type": "call.offered",
+                "offer": {"callId": "slow-c1", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+            })
+            await asyncio.wait_for(ensure_entered.wait(), timeout=1.0)
+
+            # 2) While ensure_chat is blocked, track.* and call.state(ended) MUST still be processed immediately!
+            sock.push({"type": "track.added", "callId": "other-call", "track": {"trackId": 9}})
+            await asyncio.wait_for(track_seen.wait(), timeout=1.0)
+            self.assertEqual(len(tracks_received), 1)
+
+            sock.push({
+                "type": "call.state",
+                "call": {
+                    "callId": "slow-c1", "revision": 2, "kind": "direct", "callType": "voice",
+                    "direction": "incoming", "state": "ended",
+                },
+            })
+            for _ in range(50):
+                if self.b._active_calls.get("slow-c1", {}).get("terminal"):
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(self.b._active_calls["slow-c1"]["terminal"])
+
+            # 3) Release ensure_chat -> card is sent with final ended status (no stale ringing button)
+            ensure_release.set()
+            for _ in range(50):
+                if self.b.bot.sent:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertEqual(len(self.b.bot.sent), 1)
+            self.assertIn("已结束", self.b.bot.sent[0].text)
+            self.assertIsNone(self.b.bot.sent[0].kwargs.get("buttons"))
+        finally:
+            loop_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await loop_task
+
+    async def test_dial_requests_eviction_cancels_expire_task_and_marks_not_live(self):
+        from unittest import mock
+
+        self.b.web_app = SimpleNamespace(
+            can_dial=lambda _conf, video=False: False,
+            link=lambda tok: f"https://example.com/{tok}",
+            token_for_dial=lambda req, video=False: req["dial_id"],
+            stop=mock.AsyncMock(),
+        )
+        old_tasks: list[asyncio.Task] = []
+        old_reqs: list[dict] = []
+        for i in range(51):
+            t = asyncio.create_task(asyncio.sleep(60))
+            req = {
+                "dial_id": f"old-{i}",
+                "kind": "direct",
+                "call_type": "voice",
+                "contact_id": "wxid_alice",
+                "thread_id": "wxid_alice",
+                "name": "Alice",
+                "chat_id": -500,
+                "msg_id": i + 1,
+                "status_text": "ready",
+                "live": True,
+                "dialing": False,
+                "call_id": None,
+                "expire_task": t,
+            }
+            self.b._dial_requests[req["dial_id"]] = req
+            old_reqs.append(req)
+            old_tasks.append(t)
+
+        new_req = {
+            "dial_id": "new-52",
+            "kind": "direct",
+            "call_type": "voice",
+            "contact_id": "wxid_alice",
+            "thread_id": "wxid_alice",
+            "name": "Alice",
+            "chat_id": -500,
+            "msg_id": None,
+            "status_text": "ready",
+            "live": True,
+            "dialing": False,
+            "call_id": None,
+            "expire_task": None,
+        }
+        await self.b._post_dial_request(new_req, None)
+        await asyncio.sleep(0)
+        self.assertNotIn("old-0", self.b._dial_requests)
+        self.assertFalse(old_reqs[0]["live"])
+        self.assertTrue(old_tasks[0].cancelled())
+        self.assertIsNone(old_reqs[0]["expire_task"])
+        for t in old_tasks[1:]:
+            t.cancel()
+        await asyncio.gather(*old_tasks, return_exceptions=True)
+
+
 class CallDialToneTests(unittest.TestCase):
     def test_v45_call_html_soft_ripple_dial_tone_synthesis_and_policy(self):
         import re

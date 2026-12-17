@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import secrets
 import time
+from contextvars import ContextVar
 
 import httpx
 from telethon import Button, errors
@@ -57,6 +59,34 @@ _UNCONNECTED_CALL_OUTCOMES = _OUTGOING_ONLY_CALL_OUTCOMES | _INCOMING_ONLY_CALL_
 # ("unknown"), e.g. WeChat's "通话中断" bubble after hanging up via agent-wechat; a recently ended
 # connected call card should absorb those instead of forwarding a duplicate message.
 _CONNECTED_CALL_OUTCOMES = frozenset({"connected", "ended", "unknown", ""})
+_CALL_BACKOFF_RESET_UPTIME = 5.0
+_UNSET = object()
+_DEFER_CALL_CARD: ContextVar[bool] = ContextVar("bridge_defer_call_card", default=False)
+
+
+def _call_event_key(event: dict) -> str | None:
+    """Ordering key for a calls WebSocket frame; None means wait for pending offer registrations."""
+    etype = event.get("type") or ""
+    if etype in ("track.added", "track.updated", "track.removed"):
+        return f"track:{event.get('callId') or ''}"
+    if etype == "call.offered":
+        offer = event.get("offer")
+        cid = offer.get("callId") if isinstance(offer, dict) else ""
+        return f"call:{cid or ''}"
+    if etype == "call.pending":
+        offer = event.get("offer")
+        if isinstance(offer, dict) and offer.get("callId"):
+            return f"call:{offer['callId']}"
+        return None
+    if etype == "call.state":
+        call = event.get("call")
+        cid = call.get("callId") if isinstance(call, dict) else ""
+        return f"call:{cid or ''}"
+    if etype in ("call.control", "call.peer_status", "call.invitation_result", "participant.updated"):
+        return f"call:{event.get('callId') or ''}"
+    if etype == "conference.invitations":
+        return "conf:invitations"
+    return "misc"
 
 
 def _webapp():
@@ -68,22 +98,76 @@ def _webapp():
 class CallsMixin:
     """Mixin on Bridge handling WeChat incoming/outgoing calls and group conference calls."""
 
+    async def _run_calls_session(self, sock, hello: dict) -> bool:
+        """Process one calls WebSocket session without blocking frame reads on slow chat creation."""
+        received_post_hello = False
+        key_tail: dict[str, asyncio.Task] = {}
+        in_flight: set[asyncio.Task] = set()
+
+        async def _handle_deferred(ev: dict) -> None:
+            tok = _DEFER_CALL_CARD.set(True)
+            try:
+                await self.handle_call_event(ev)
+            finally:
+                _DEFER_CALL_CARD.reset(tok)
+
+        async def _run_ev(
+            key: str | None,
+            ev: dict,
+            wait_tasks: tuple[asyncio.Task, ...],
+        ) -> None:
+            try:
+                for prev in wait_tasks:
+                    if not prev.done():
+                        await prev
+                await _handle_deferred(ev)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Failed to handle WeChat call event %s", ev.get("type"))
+            finally:
+                if key is not None and key_tail.get(key) is asyncio.current_task():
+                    key_tail.pop(key, None)
+
+        try:
+            await _handle_deferred(hello)
+            async for ev in sock.events():
+                received_post_hello = True
+                key = _call_event_key(ev)
+                if key is None:
+                    waits = tuple(t for k, t in list(key_tail.items()) if k.startswith("call:") and not t.done())
+                else:
+                    prev = key_tail.get(key)
+                    waits = (prev,) if (prev is not None and not prev.done()) else ()
+                task = asyncio.create_task(_run_ev(key, ev, waits))
+                if key is not None:
+                    key_tail[key] = task
+                in_flight.add(task)
+                task.add_done_callback(in_flight.discard)
+            if in_flight:
+                await asyncio.gather(*list(in_flight), return_exceptions=True)
+            return received_post_hello
+        except asyncio.CancelledError:
+            pending = [t for t in list(in_flight) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            raise
+
     async def calls_loop(self) -> None:
         backoff = 1.0
         warned_disabled = False
         while True:
             sock = None
+            connected_at: float | None = None
+            received_post_hello = False
             try:
                 sock, hello = await self.wx.calls_socket()
                 self._calls_sock = sock
-                backoff = 1.0
+                connected_at = time.monotonic()
                 warned_disabled = False
-                await self.handle_call_event(hello)
-                async for ev in sock.events():
-                    try:
-                        await self.handle_call_event(ev)
-                    except Exception:
-                        log.exception("Failed to handle WeChat call event %s", ev.get("type"))
+                received_post_hello = await self._run_calls_session(sock, hello)
                 log.warning("Calls WebSocket ended; reconnecting")
             except WeChatError as e:
                 if e.status in (403, 404, 501) or e.code in (
@@ -106,7 +190,12 @@ class CallsMixin:
                     if self._calls_sock is sock:
                         self._calls_sock = None
                     await sock.close()
-            await asyncio.sleep(backoff)
+            if received_post_hello or (
+                connected_at is not None and time.monotonic() - connected_at >= _CALL_BACKOFF_RESET_UPTIME
+            ):
+                backoff = 1.0
+            delay = backoff + random.uniform(0.0, min(1.0, backoff * 0.25))
+            await asyncio.sleep(delay)
             backoff = min(backoff * 2, 60.0)
 
     async def handle_call_event(self, event: dict) -> None:
@@ -198,8 +287,11 @@ class CallsMixin:
             caller_name = await self._sender_name({"threadId": thread_id, "senderId": caller_id})
         return thread, caller_name or caller_id
 
-    async def _send_call_tg_msg(self, thread: dict, text: str, buttons=None) -> tuple[int, int] | None:
-        chat = await self.ensure_chat(thread)
+    async def _send_call_tg_msg(
+        self, thread: dict, text: str, buttons=None, *, chat: int | None | object = _UNSET,
+    ) -> tuple[int, int] | None:
+        if chat is _UNSET:
+            chat = await self.ensure_chat(thread)
         if chat is None:
             if getattr(self, "bot_only", False) and not getattr(self, "topics", False) and self.owner_id:
                 sent = await self._rich_call_msg(self.bot.send_message, self.owner_id, text, buttons=buttons,
@@ -661,6 +753,18 @@ class CallsMixin:
         self._call_tokens[token] = call_id
         return entry
 
+    async def _deliver_call_card(self, entry: dict, thread: dict) -> None:
+        chat = await self.ensure_chat(thread)
+        text, buttons = self._render_call(entry)
+        res = await self._send_call_tg_msg(thread, text, buttons=buttons, chat=chat)
+        if not res:
+            return
+        async with entry.setdefault("_msg_lock", asyncio.Lock()):
+            entry["chat_id"], entry["msg_id"] = res
+            entry["_last_render"] = self._render_key(text, buttons)
+        # In case call state updated while ensure_chat or send_message was in flight:
+        await self._sync_call_msg(entry)
+
     async def _on_call_offer(self, offer: dict, *, stage: str) -> None:
         call_id = offer.get("callId")
         if not call_id:
@@ -693,14 +797,10 @@ class CallsMixin:
             revision=offer.get("revision", 0),
             phase=offer.get("phase"),
         )
-        text, buttons = self._render_call(entry)
-        res = await self._send_call_tg_msg(thread, text, buttons=buttons)
-        if not res:
-            return
-        entry["chat_id"], entry["msg_id"] = res
-        entry["_last_render"] = self._render_key(text, buttons)
-        # In case call state updated while ensure_chat was creating the group:
-        await self._sync_call_msg(entry)
+        if _DEFER_CALL_CARD.get():
+            self._spawn_bg(self._deliver_call_card(entry, thread))
+        else:
+            await self._deliver_call_card(entry, thread)
 
     async def _replay_orphan_call_state(self, call_id: str) -> None:
         """A call we just claimed may have reported its state before we knew about it."""
@@ -818,6 +918,27 @@ class CallsMixin:
             return text, [[Button.url("📞 加入", web.link(web.token_for_invite(inv)))]]
         return text, None
 
+    async def _deliver_conf_invite_card(self, inv_id: str, entry: dict, thread: dict) -> None:
+        chat = await self.ensure_chat(thread)
+        if not entry["live"]:
+            return
+        text, buttons = self._render_invite(entry)
+        res = await self._send_call_tg_msg(thread, text, buttons=buttons, chat=chat)
+        if not res:
+            if self._conf_invites.get(inv_id) is entry:
+                self._conf_invites.pop(inv_id, None)
+            return
+        entry["chat_id"], entry["msg_id"] = res
+        if not entry["live"] and not entry.get("joined_call"):
+            final_text, _ = self._render_invite(entry)
+            try:
+                await self.bot.edit_message(entry["chat_id"], entry["msg_id"], final_text, buttons=None,
+                                            parse_mode="html", link_preview=False)
+            except errors.MessageNotModifiedError:
+                pass
+            except Exception as e:
+                log.info("Could not update conference invitation %s: %s", inv_id, e)
+
     async def _on_conf_invitations(self, invitations: list[dict]) -> None:
         current = {inv.get("invitationId"): inv for inv in invitations if inv.get("invitationId")}
         for inv_id in list(self._conf_invites):
@@ -830,6 +951,8 @@ class CallsMixin:
             old["status_text"] = "⚪ 邀请已结束或已过期"
             if self.web_app is not None:
                 await self.web_app.on_invite_changed(old)
+            if not old.get("chat_id") or not old.get("msg_id"):
+                continue
             text, _ = self._render_invite(old)
             try:
                 await self.bot.edit_message(old["chat_id"], old["msg_id"], text, buttons=None,
@@ -865,11 +988,11 @@ class CallsMixin:
                 "chat_id": None,
                 "msg_id": None,
             }
-            text, buttons = self._render_invite(entry)
-            res = await self._send_call_tg_msg(thread, text, buttons=buttons)
-            if res:
-                entry["chat_id"], entry["msg_id"] = res
-                self._conf_invites[inv_id] = entry
+            self._conf_invites[inv_id] = entry
+            if _DEFER_CALL_CARD.get():
+                self._spawn_bg(self._deliver_conf_invite_card(inv_id, entry, thread))
+            else:
+                await self._deliver_conf_invite_card(inv_id, entry, thread)
 
     async def _on_call_reject_callback(self, event, token: str) -> None:
         if event.sender_id != self.owner_id:
@@ -1186,7 +1309,12 @@ class CallsMixin:
 
     async def _post_dial_request(self, req: dict, reply_to: int | None) -> None:
         while len(self._dial_requests) > 50:
-            self._dial_requests.pop(next(iter(self._dial_requests)))
+            evicted = self._dial_requests.pop(next(iter(self._dial_requests)))
+            evicted["live"] = False
+            evicted_task = evicted.get("expire_task")
+            evicted["expire_task"] = None
+            if evicted_task is not None and not evicted_task.done() and evicted_task is not asyncio.current_task():
+                evicted_task.cancel()
         text, buttons = self._render_dial(req)
         sent = await self.bot.send_message(req["chat_id"], text, parse_mode="html", buttons=buttons,
                                            link_preview=False, reply_to=reply_to)

@@ -2,14 +2,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import io
 import logging
 import os
+import random
 import secrets
 import shutil
 import tempfile
 import time
 from collections import OrderedDict, defaultdict
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -117,7 +121,7 @@ from .groups import GROUP_COMMANDS, GroupsMixin
 from .labels import LabelsMixin
 from .login import LoginMixin
 from .media_groups import MediaGroupsMixin
-from .mem import maybe_trim_memory
+from .mem import schedule_trim_memory
 from .moments import MomentsMixin
 from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
 from .store import Store
@@ -169,8 +173,156 @@ CARD_CACHE_IDLE_SECONDS = 600.0
 TRIM_MEDIA_BYTES = 1 * 1024 * 1024
 EVENT_CONCURRENCY = 8
 WX_MEDIA_DOWNLOAD_CONCURRENCY = 3
+WX_MEDIA_UPLOAD_CONCURRENCY = 4
 CONTACT_NAME_TTL = 600.0  # seconds a contact's remark/nickname is reused before reading it again
 _UNSET = object()
+
+
+class _EventSlot:
+    __slots__ = ("sem", "held", "yield_depth")
+
+    def __init__(self, sem: asyncio.Semaphore, *, held: bool = True) -> None:
+        self.sem = sem
+        self.held = held
+        self.yield_depth = 0
+
+
+_CURRENT_EVENT_SLOT: ContextVar[_EventSlot | None] = ContextVar("bridge_event_slot", default=None)
+
+
+@contextlib.asynccontextmanager
+async def _yield_event_slot():
+    """Temporarily release the current event_loop global concurrency slot while doing slow I/O."""
+    slot = _CURRENT_EVENT_SLOT.get()
+    if slot is None:
+        yield
+        return
+    if slot.yield_depth == 0 and slot.held:
+        slot.held = False
+        slot.sem.release()
+    slot.yield_depth += 1
+    cancelled = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        cancelled = True
+        raise
+    finally:
+        slot.yield_depth -= 1
+        if slot.yield_depth == 0 and not slot.held and not cancelled:
+            await slot.sem.acquire()
+            slot.held = True
+
+
+class _YieldingSemaphore:
+    """Async semaphore that yields the event_loop slot while waiting or held so media never starves text."""
+
+    def __init__(self, value: int) -> None:
+        self._sem = asyncio.Semaphore(value)
+
+    def locked(self) -> bool:
+        return self._sem.locked()
+
+    async def __aenter__(self) -> _YieldingSemaphore:
+        slot = _CURRENT_EVENT_SLOT.get()
+        entered_yield = False
+        if slot is not None:
+            if slot.yield_depth == 0 and slot.held:
+                slot.held = False
+                slot.sem.release()
+            slot.yield_depth += 1
+            entered_yield = True
+        try:
+            await self._sem.acquire()
+        except BaseException as exc:
+            if entered_yield and slot is not None:
+                slot.yield_depth -= 1
+                if slot.yield_depth == 0 and not slot.held and not isinstance(exc, asyncio.CancelledError):
+                    await slot.sem.acquire()
+                    slot.held = True
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        self._sem.release()
+        slot = _CURRENT_EVENT_SLOT.get()
+        if slot is not None and slot.yield_depth > 0:
+            slot.yield_depth -= 1
+            if slot.yield_depth == 0 and not slot.held and exc_type is not asyncio.CancelledError:
+                await slot.sem.acquire()
+                slot.held = True
+
+
+class _PendingSends(dict[str, int]):
+    """Per-thread in-flight Telegram->WeChat send counter with immediate zero-count wakeup events."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._events: dict[str, list] = {}  # key -> [asyncio.Event, waiter_count]
+
+    def __missing__(self, key: str) -> int:
+        return 0
+
+    def _wake(self, key: str) -> None:
+        entry = self._events.pop(key, None)
+        if entry is not None:
+            entry[0].set()
+
+    def __setitem__(self, key: str, value: int) -> None:
+        if value <= 0:
+            super().pop(key, None)
+            self._wake(key)
+            return
+        super().__setitem__(key, value)
+
+    def __delitem__(self, key: str) -> None:
+        super().__delitem__(key)
+        self._wake(key)
+
+    def pop(self, key: str, *args):
+        res = super().pop(key, *args)
+        self._wake(key)
+        return res
+
+    def clear(self) -> None:
+        keys = list(self._events)
+        super().clear()
+        for k in keys:
+            self._wake(k)
+
+    async def wait_clear(self, key: str, *, timeout: float = 300.0) -> bool:
+        """Wait until `key` has no in-flight sends; wakes immediately when its count hits 0."""
+        deadline = time.monotonic() + timeout
+        while self.get(key, 0) > 0:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            entry = self._events.get(key)
+            if entry is None:
+                entry = [asyncio.Event(), 0]
+                self._events[key] = entry
+            ev = entry[0]
+            entry[1] += 1
+            try:
+                await asyncio.wait_for(ev.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                return self.get(key, 0) <= 0
+            finally:
+                entry[1] -= 1
+                if entry[1] <= 0 and self._events.get(key) is entry:
+                    self._events.pop(key, None)
+        return True
+
+
+def _read_file_bytes(path: str) -> bytes:
+    with open(path, "rb") as fp:
+        return fp.read()
+
+
+async def _read_media_bytes(media: Media) -> bytes:
+    if media.path is not None:
+        return await asyncio.to_thread(media.read)
+    return media.read()
 
 # agent-wechat v4.4.0 (#1160): only missed incoming calls count as unread in WeChat;
 # already-handled call records (answered/declined elsewhere, ended with duration, etc.) stay silent.
@@ -314,15 +466,17 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         else:
             self.bot = bot_client
         self.max_media = cfg.bridge.max_media_mb * 1024 * 1024
-        self.pending_sends: dict[str, int] = defaultdict(int)  # wx thread -> in-flight sends from Telegram
+        self.pending_sends: _PendingSends = _PendingSends()  # wx thread -> in-flight sends from Telegram
+        self._deferred_outgoing_timeout: float = 300.0
         self.create_lock = asyncio.Lock()
         self.last_create = 0.0
-        self.names: dict[tuple[str, str], str] = {}
+        self.names: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._names_syncing = False  # a /syncnames is running
         self._remark_poll = 1.5  # seconds between checks that a /remark change was saved
         self._names_quiet_until = 0.0  # until then (monotonic) contact updates don't rename: after /syncnames
         self._tg_time_ok = True  # Telegram accepted <tg-time> date entities (False after a refusal)
-        self._contact_name_cache: dict[str, tuple[str, str, float]] = {}  # wx id -> (remark, nickname, at)
+        self._contact_name_cache: OrderedDict[str, tuple[str, str, float]] = OrderedDict()  # wx id -> (remark, nick, at)
+        self._contact_name_inflight: dict[str, asyncio.Future[tuple[str, str]]] = {}
         self.started = time.time()
         self.forwarded = 0
         # Pairing bot-side and user-side ids of the same bridged message (see store.msgmap):
@@ -404,7 +558,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._notice_tasks: set[asyncio.Task] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._event_concurrency: int = EVENT_CONCURRENCY
-        self._media_dl_sem = asyncio.Semaphore(WX_MEDIA_DOWNLOAD_CONCURRENCY)
+        self._media_dl_sem: _YieldingSemaphore | asyncio.Semaphore = _YieldingSemaphore(WX_MEDIA_DOWNLOAD_CONCURRENCY)
+        self._media_ul_sem: _YieldingSemaphore | asyncio.Semaphore = _YieldingSemaphore(WX_MEDIA_UPLOAD_CONCURRENCY)
         self._failed_voice_msgs: dict[str, str] = {}  # wx_msg_id -> last failure reason (bounded)
         self._card_cache_handle: asyncio.TimerHandle | None = None
         self._card_cache_idle_seconds: float = CARD_CACHE_IDLE_SECONDS
@@ -634,13 +789,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 enrich_history_items_from_sources(parsed.items, sources)
         return parsed
 
-    def _history_buttons(self, msg: dict, parsed=None) -> list | None:
-        url = self._history_link(msg)
-        if not url:
+    def _history_buttons(self, msg: dict, parsed=None, *, url: str | None | object = _UNSET) -> list | None:
+        resolved_url = self._history_link(msg) if url is _UNSET else url
+        if not resolved_url:
             return None
         p = parsed if parsed is not None else self._parse_chat_history(msg)
         label = f"📜 查看聊天记录（{len(p.items)} 条）" if p.items else "📜 查看聊天记录"
-        return [[Button.url(label, url)]]
+        return [[Button.url(label, resolved_url)]]
 
     async def wechat_side(self) -> None:
         await self.ensure_wechat()
@@ -762,7 +917,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             if not t.cancelled():
                 exc = t.exception()
                 if exc is not None:
-                    log.debug("Background task failed: %s", exc)
+                    log.warning("Background task failed: %s", exc, exc_info=exc)
 
         task.add_done_callback(_done)
         return task
@@ -829,6 +984,118 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     # ======================================================================
     # WeChat -> Telegram
     # ======================================================================
+    @contextlib.asynccontextmanager
+    async def _media_dl_slot(self):
+        async with _yield_event_slot():
+            async with self._media_dl_sem:
+                yield
+
+    @contextlib.asynccontextmanager
+    async def _media_ul_slot(self):
+        async with _yield_event_slot():
+            async with self._media_ul_sem:
+                yield
+
+    async def _run_event_stream_session(self, cursor: str | None, backoff: float) -> tuple[str | None, bool]:
+        """Run one SSE event-stream session; returns (latest_cursor, saw_event)."""
+        concurrency = max(1, int(self._event_concurrency))
+        global_sem = asyncio.Semaphore(concurrency)
+        in_flight_sem = asyncio.Semaphore(concurrency * 4)
+        key_tail: dict[str, asyncio.Task] = {}
+        in_flight: set[asyncio.Task] = set()
+        cursors_by_seq: dict[int, str | None] = {}
+        done_seqs: set[int] = set()
+        next_seq = 0
+        next_commit_seq = 1
+        saw_event = False
+
+        def _commit_completed(seq: int) -> None:
+            nonlocal cursor, next_commit_seq
+            done_seqs.add(seq)
+            advanced: str | None = None
+            while next_commit_seq in done_seqs:
+                done_seqs.remove(next_commit_seq)
+                ev_cur = cursors_by_seq.pop(next_commit_seq, None)
+                if ev_cur:
+                    advanced = ev_cur
+                next_commit_seq += 1
+            if advanced:
+                cursor = advanced
+                self.store.set("cursor", cursor)
+                self._spawn_bg(self._ack(cursor))
+
+        async def _run_event(seq: int, key: str, ev: dict, prev: asyncio.Task | None) -> None:
+            completed = False
+            try:
+                if prev is not None:
+                    await prev
+                await global_sem.acquire()
+                slot = _EventSlot(global_sem, held=True)
+                token = _CURRENT_EVENT_SLOT.set(slot)
+                try:
+                    await self.handle_event(ev)
+                finally:
+                    _CURRENT_EVENT_SLOT.reset(token)
+                    if slot.held:
+                        slot.held = False
+                        global_sem.release()
+                completed = True
+            finally:
+                if key_tail.get(key) is asyncio.current_task():
+                    key_tail.pop(key, None)
+                in_flight_sem.release()
+                if completed:
+                    _commit_completed(seq)
+
+        async def _drain_in_flight() -> None:
+            if in_flight:
+                await asyncio.gather(*list(in_flight), return_exceptions=True)
+
+        async def _cancel_in_flight() -> None:
+            pending = [t for t in list(in_flight) if not t.done()]
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+        try:
+            if cursor is None:
+                cursor = await self.wx.latest_cursor()
+                self.store.set("cursor", cursor)
+                log.info("First start: skipping old history, listening from event cursor %s", cursor)
+            async for event in self.wx.stream(cursor):
+                saw_event = True
+                await in_flight_sem.acquire()
+                next_seq += 1
+                seq = next_seq
+                ev_cursor = str(event["cursor"]) if event.get("cursor") else None
+                cursors_by_seq[seq] = ev_cursor
+                key = _event_session_key(event)
+                prev = key_tail.get(key)
+                task = asyncio.create_task(_run_event(seq, key, event, prev))
+                key_tail[key] = task
+                in_flight.add(task)
+                task.add_done_callback(in_flight.discard)
+            await _drain_in_flight()
+            log.warning("Event stream ended; reconnecting")
+        except asyncio.CancelledError:
+            await _cancel_in_flight()
+            raise
+        except CursorExpired:
+            await _drain_in_flight()
+            try:
+                cursor = await self.wx.latest_cursor()
+                self.store.set("cursor", cursor)
+                log.warning("Event cursor expired on the daemon; some events were skipped. Resuming at %s", cursor)
+            except (httpx.HTTPError, WeChatError, ValueError, OSError) as e:
+                cursor = None
+                log.warning("Event cursor expired and newest cursor lookup failed (%s); retrying in %.0fs",
+                            e, backoff)
+        except (httpx.HTTPError, WeChatError, ValueError, OSError) as e:
+            await _drain_in_flight()
+            log.warning("Event stream error: %s; retrying in %.0fs", e, backoff)
+        return cursor, saw_event
+
     async def event_loop(self) -> None:
         cursor = self.store.get("cursor")
         if self.store.get("since") is None:
@@ -838,95 +1105,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self.since = float(self.store.get("since"))
         backoff = 1.0
         while True:
-            concurrency = max(1, int(self._event_concurrency))
-            global_sem = asyncio.Semaphore(concurrency)
-            in_flight_sem = asyncio.Semaphore(concurrency * 4)
-            key_tail: dict[str, asyncio.Task] = {}
-            in_flight: set[asyncio.Task] = set()
-            cursors_by_seq: dict[int, str | None] = {}
-            done_seqs: set[int] = set()
-            next_seq = 0
-            next_commit_seq = 1
-
-            def _commit_completed(seq: int) -> None:
-                nonlocal cursor, next_commit_seq
-                done_seqs.add(seq)
-                advanced: str | None = None
-                while next_commit_seq in done_seqs:
-                    done_seqs.remove(next_commit_seq)
-                    ev_cur = cursors_by_seq.pop(next_commit_seq, None)
-                    if ev_cur:
-                        advanced = ev_cur
-                    next_commit_seq += 1
-                if advanced:
-                    cursor = advanced
-                    self.store.set("cursor", cursor)
-                    self._spawn_bg(self._ack(cursor))
-
-            async def _run_event(seq: int, key: str, ev: dict, prev: asyncio.Task | None) -> None:
-                completed = False
-                try:
-                    if prev is not None:
-                        await prev
-                    async with global_sem:
-                        await self.handle_event(ev)
-                    completed = True
-                finally:
-                    if key_tail.get(key) is asyncio.current_task():
-                        key_tail.pop(key, None)
-                    in_flight_sem.release()
-                    if completed:
-                        _commit_completed(seq)
-
-            async def _drain_in_flight() -> None:
-                if in_flight:
-                    await asyncio.gather(*list(in_flight), return_exceptions=True)
-
-            async def _cancel_in_flight() -> None:
-                pending = [t for t in list(in_flight) if not t.done()]
-                for t in pending:
-                    t.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-            try:
-                if cursor is None:
-                    cursor = await self.wx.latest_cursor()
-                    self.store.set("cursor", cursor)
-                    log.info("First start: skipping old history, listening from event cursor %s", cursor)
-                async for event in self.wx.stream(cursor):
-                    backoff = 1.0
-                    await in_flight_sem.acquire()
-                    next_seq += 1
-                    seq = next_seq
-                    ev_cursor = str(event["cursor"]) if event.get("cursor") else None
-                    cursors_by_seq[seq] = ev_cursor
-                    key = _event_session_key(event)
-                    prev = key_tail.get(key)
-                    task = asyncio.create_task(_run_event(seq, key, event, prev))
-                    key_tail[key] = task
-                    in_flight.add(task)
-                    task.add_done_callback(in_flight.discard)
-                await _drain_in_flight()
-                log.warning("Event stream ended; reconnecting")
-            except asyncio.CancelledError:
-                await _cancel_in_flight()
-                raise
-            except CursorExpired:
-                await _drain_in_flight()
-                try:
-                    cursor = await self.wx.latest_cursor()
-                    self.store.set("cursor", cursor)
-                    log.warning("Event cursor expired on the daemon; some events were skipped. Resuming at %s", cursor)
-                except (httpx.HTTPError, WeChatError) as e:
-                    cursor = None
-                    log.warning("Event cursor expired and newest cursor lookup failed (%s); retrying in %.0fs",
-                                e, backoff)
-            except (httpx.HTTPError, WeChatError) as e:
-                await _drain_in_flight()
-                log.warning("Event stream error: %s; retrying in %.0fs", e, backoff)
-            await asyncio.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            cursor, saw_event = await self._run_event_stream_session(cursor, backoff)
+            if saw_event:
+                backoff = 1.0
+            delay = backoff + random.uniform(0.0, min(1.0, backoff * 0.25))
+            await asyncio.sleep(delay)
+            backoff = min(backoff * 2, 60.0)
 
     async def _ack(self, cursor: str) -> None:
         try:
@@ -1135,10 +1319,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     ) -> None:
         """Wait until in-flight Telegram sends for this chat settle, then decide whether msg is an echo."""
         tid = msg["threadId"]
-        for _ in range(600):
-            if not self.pending_sends.get(tid):
-                break
-            await asyncio.sleep(0.5)
+        await self.pending_sends.wait_clear(tid, timeout=self._deferred_outgoing_timeout)
         if msg.get("serverId") and self.store.claim_echo(tid, msg["serverId"], msg["id"]):
             return
         if (
@@ -1638,7 +1819,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         return rows
 
     def _link_title(self, tid: str) -> str:
-        return next((title for wx, title, _ in self._link_rows() if wx == tid), "")
+        return self.store.link_title(
+            tid,
+            topics=self.topics,
+            forum_chat=self.forum_chat,
+            oa_forum_chat=self.oa_forum_chat,
+            is_official_account=_is_official_account(tid),
+        )
 
     async def _drop_dead_dest(self, chat: int, thread: dict, e: Exception) -> bool:
         """After a failed send: forget a destination that is gone. True = create a new one and retry."""
@@ -1914,27 +2101,58 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
     # --- names ------------------------------------------------------------
     async def _contact_names(self, wx_id: str, *, fresh: bool = False) -> tuple[str, str]:
-        """(remark, nickname) from the contact record itself, "" when unknown; cached for a while."""
+        """(remark, nickname) from the contact record itself, "" when unknown; cached with LRU + singleflight."""
         if not wx_id or is_group_id(wx_id):
             return "", ""
-        now = time.monotonic()
-        hit = self._contact_name_cache.get(wx_id)
-        if hit and not fresh and now - hit[2] < CONTACT_NAME_TTL:
-            return hit[0], hit[1]
-        try:
-            c = await self.wx.contact(wx_id)
-            remark, nick = str(c.get("remark") or "").strip(), str(c.get("nickname") or "").strip()
-        except WeChatError:
-            remark, nick = (hit[0], hit[1]) if hit else ("", "")
-        self._contact_name_cache[wx_id] = (remark, nick, now)
-        while len(self._contact_name_cache) > 2000:
-            self._contact_name_cache.pop(next(iter(self._contact_name_cache)))
-        return remark, nick
+        while True:
+            now = time.monotonic()
+            hit = self._contact_name_cache.get(wx_id)
+            if hit and not fresh and now - hit[2] < CONTACT_NAME_TTL:
+                self._contact_name_cache.move_to_end(wx_id)
+                return hit[0], hit[1]
+            if not fresh and (inflight := self._contact_name_inflight.get(wx_id)) is not None:
+                try:
+                    return await asyncio.shield(inflight)
+                except asyncio.CancelledError:
+                    if inflight.cancelled():
+                        continue
+                    raise
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[tuple[str, str]] = loop.create_future()
+            self._contact_name_inflight[wx_id] = fut
+            try:
+                try:
+                    c = await self.wx.contact(wx_id)
+                    remark, nick = str(c.get("remark") or "").strip(), str(c.get("nickname") or "").strip()
+                except WeChatError:
+                    remark, nick = (hit[0], hit[1]) if hit else ("", "")
+                self._contact_name_cache[wx_id] = (remark, nick, time.monotonic())
+                self._contact_name_cache.move_to_end(wx_id)
+                while len(self._contact_name_cache) > 2000:
+                    self._contact_name_cache.popitem(last=False)
+                if not fut.done():
+                    fut.set_result((remark, nick))
+                return remark, nick
+            except asyncio.CancelledError:
+                if not fut.done():
+                    fut.cancel()
+                raise
+            except BaseException as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+                    fut.exception()
+                raise
+            finally:
+                if self._contact_name_inflight.get(wx_id) is fut:
+                    self._contact_name_inflight.pop(wx_id, None)
 
     def _known_remark(self, wx_id: str) -> str:
         """A remark already read for this contact, without asking agent-wechat (for long member lists)."""
         hit = self._contact_name_cache.get(wx_id)
-        return hit[0] if hit else ""
+        if hit:
+            self._contact_name_cache.move_to_end(wx_id)
+            return hit[0]
+        return ""
 
     def _forget_names(self, wx_id: str) -> None:
         """A contact's or group's names changed: drop what is cached about them."""
@@ -1971,6 +2189,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return ""
         key = (msg["threadId"], sid)
         if key in self.names:
+            self.names.move_to_end(key)
             return self.names[key]
         name = sid
         remark, nick = await self._contact_names(sid)
@@ -1990,8 +2209,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if name == sid:
             name = nick or sid
         self.names[key] = name
+        self.names.move_to_end(key)
         while len(self.names) > NAMES_CACHE_MAX:
-            self.names.pop(next(iter(self.names)))
+            self.names.popitem(last=False)
         return name
 
 
@@ -2001,11 +2221,15 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if self._self_wxid and wx_id == self._self_wxid:
             return "我"
         if thread_id and (cached := self.names.get((thread_id, wx_id))) and cached != wx_id:
+            self.names.move_to_end((thread_id, wx_id))
             return cached
         if remark := self._known_remark(wx_id):
             return remark
         hit = self._contact_name_cache.get(wx_id)
-        return hit[1] if hit and hit[1] != wx_id else ""
+        if hit:
+            self._contact_name_cache.move_to_end(wx_id)
+            return hit[1] if hit[1] != wx_id else ""
+        return ""
 
     async def _warm_summary_names(self, msg: dict) -> None:
         summary = msg.get("summary")
@@ -2337,7 +2561,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
         proxy = self.cfg.bridge.article_proxy
         if art.media_kind == "video" and art.video_urls:
-            async with self._media_dl_sem:
+            async with self._media_dl_slot():
                 vid = await xhs.download_video(art.video_urls, dl_cap, proxy=proxy)
             if vid is None:
                 log.info("Xiaohongshu video download failed or exceeded limit for %s; falling back to card", url)
@@ -2353,7 +2577,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
         if art.media_kind == "images" and art.image_urls:
             img_cap = min(dl_cap, xhs.MAX_IMAGE_BYTES) if dl_cap > 0 else xhs.MAX_IMAGE_BYTES
-            async with self._media_dl_sem:
+            async with self._media_dl_slot():
                 imgs = await xhs.download_images(
                     art.image_urls, limit=xhs.MAX_DIRECT_IMAGES, max_bytes=img_cap, proxy=proxy,
                 )
@@ -2381,6 +2605,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         channels_video_err = ""
         channels_cover: bytes | None = None
         xhs_direct: dict | None = None
+        parsed_hist = None
+        history_url: str | None | object = _UNSET
         wx_dl_s = 0.0
         t = msg.get("type")
         is_sticker = is_sticker_message(msg)
@@ -2395,7 +2621,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 has_ffmpeg = stickers.find_ffmpeg() is not None
                 raw_wxgf = is_sticker and has_ffmpeg
                 eff_cap = self.max_media if is_sticker else dl_cap
-                async with self._media_dl_sem:
+                async with self._media_dl_slot():
                     media = await self.wx.download_media(
                         msg, eff_cap, raw_wxgf=raw_wxgf,
                         preview_only=((is_sticker or t == IMAGE) and not has_ffmpeg),
@@ -2413,7 +2639,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         elif is_channels:
             t_dl0 = time.monotonic()
             try:
-                async with self._media_dl_sem:
+                async with self._media_dl_slot():
                     media = await self.wx.download_channels_video(msg, dl_cap)
             except WeChatError as e:
                 media = e.code
@@ -2462,7 +2688,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             avatar_bytes: bytes | None = None
             if summary.get("avatarAvailable") is True:
                 t_dl0 = time.monotonic()
-                async with self._media_dl_sem:
+                async with self._media_dl_slot():
                     avatar_bytes = await self.wx.card_avatar(msg["id"])
                 wx_dl_s = time.monotonic() - t_dl0
             card_cid = str(
@@ -2506,19 +2732,20 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             t == APP
             and msg.get("appMessageType") in (APP_FORWARDED, APP_BIG_XML)
             and self.cfg.bridge.link_card_images
-            and self._history_link(msg)
         ):
-            parsed_hist = self._parse_chat_history(msg)
-            if not parsed_hist.unavailable:
-                card_png = await asyncio.to_thread(
-                    cards.render_chat_history_card,
-                    title=replace_wx_emojis(parsed_hist.title),
-                    preview_lines=parsed_hist.preview_lines(max_items=4),
-                    item_count=len(parsed_hist.items),
-                )
-                self._schedule_card_cache_clear()
-                if card_png:
-                    media = Media(card_png, "image/png", "chat-history-card.png")
+            history_url = self._history_link(msg)
+            if history_url:
+                parsed_hist = self._parse_chat_history(msg)
+                if not parsed_hist.unavailable:
+                    card_png = await asyncio.to_thread(
+                        cards.render_chat_history_card,
+                        title=replace_wx_emojis(parsed_hist.title),
+                        preview_lines=parsed_hist.preview_lines(max_items=4),
+                        item_count=len(parsed_hist.items),
+                    )
+                    self._schedule_card_cache_clear()
+                    if card_png:
+                        media = Media(card_png, "image/png", "chat-history-card.png")
         elif is_red_packet_message(msg) and self.cfg.bridge.link_card_images:
             media = await self._render_red_packet_card_media(msg)
         elif is_transfer_message(msg) and self.cfg.bridge.link_card_images:
@@ -2542,10 +2769,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         )
         media_size = media.size if isinstance(media, Media) else xhs_imgs_size
         media_name = media.filename if isinstance(media, Media) else ("xhs-album" if xhs_imgs_size else "")
-        should_trim = (
-            (isinstance(media, Media) and (media.path is not None or media_size >= TRIM_MEDIA_BYTES or is_sticker))
+        heavy_media = (
+            (isinstance(media, Media) and (media.path is not None or media_size >= TRIM_MEDIA_BYTES))
             or xhs_imgs_size >= TRIM_MEDIA_BYTES
         )
+        should_trim = heavy_media or (isinstance(media, Media) and is_sticker)
         t_tg0 = time.monotonic()
         sent_as_user = False
         try:
@@ -2572,13 +2800,27 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             else:
                 sent = []
             if not sent_as_user:
-                sent = await self._send_tg(
-                    chat, thread, header, prefix, msg, media, reply_to, silent,
-                    channels_video_err=channels_video_err,
-                    channels_cover=channels_cover,
-                    xhs_direct=xhs_direct,
-                    voice_meta=voice_meta,
-                )
+                if heavy_media:
+                    async with self._media_ul_slot():
+                        sent = await self._send_tg(
+                            chat, thread, header, prefix, msg, media, reply_to, silent,
+                            channels_video_err=channels_video_err,
+                            channels_cover=channels_cover,
+                            xhs_direct=xhs_direct,
+                            voice_meta=voice_meta,
+                            parsed_hist=parsed_hist,
+                            history_url=history_url,
+                        )
+                else:
+                    sent = await self._send_tg(
+                        chat, thread, header, prefix, msg, media, reply_to, silent,
+                        channels_video_err=channels_video_err,
+                        channels_cover=channels_cover,
+                        xhs_direct=xhs_direct,
+                        voice_meta=voice_meta,
+                        parsed_hist=parsed_hist,
+                        history_url=history_url,
+                    )
         finally:
             if isinstance(media, Media):
                 media.close()  # large downloads were streamed to a temp file
@@ -2588,7 +2830,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             media = None
             xhs_direct = None
             if should_trim:
-                maybe_trim_memory()
+                schedule_trim_memory()
         tg_send_s = time.monotonic() - t_tg0
         if media_size >= tgtransfer.LOG_MEDIA_MIN_BYTES:
             log.info(
@@ -2596,21 +2838,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 media_name, tgtransfer.format_mib(media_size), wx_dl_s + tg_send_s,
                 wx_dl_s, tgtransfer.format_rate(media_size, wx_dl_s), tg_send_s,
             )
-        for m in sent:
-            if sent_as_user:
-                self.store.map_message(chat, "user", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
-                self._index_tg_fwd_msg(
-                    chat, "user", m, msg["threadId"], msg["id"], msg.get("serverId"), sender_kind="user",
-                )
-            else:
-                self.store.map_message(chat, "bot", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
-                if chat < -1000000000000:
-                    self.store.map_message(chat, "user", m.id, msg["threadId"], msg["id"], msg.get("serverId"))
-                self._index_tg_fwd_msg(
-                    chat, "bot", m, msg["threadId"], msg["id"], msg.get("serverId"), sender_kind="bot",
-                )
-                if not self.bot_only:
-                    self._pair(chat, _fingerprint(m), bot=(msg["threadId"], msg["id"], msg.get("serverId")))
+        self._record_bridged_tg_msgs(
+            chat, sent, msg["threadId"], msg["id"], msg.get("serverId"), sent_as_user=sent_as_user,
+        )
         if t == VOICE:
             if voice_failed_reason and sent:
                 self._note_failed_voice(msg["id"], voice_failed_reason)
@@ -2619,6 +2849,37 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if sent:
             self.forwarded += 1
         return bool(sent)
+
+    def _record_bridged_tg_msgs(
+        self,
+        chat_id: int,
+        sent: list,
+        thread_id: str,
+        wx_msg: str | None,
+        wx_server: str | None,
+        *,
+        sent_as_user: bool = False,
+        pair: bool = True,
+    ) -> None:
+        """Persist msgmap + native-forward index + user/bot pairing for Telegram messages in one transaction."""
+        if not sent:
+            return
+        with self.store._tx():
+            for m in sent:
+                if sent_as_user:
+                    self.store.map_message(chat_id, "user", m.id, thread_id, wx_msg, wx_server)
+                    self._index_tg_fwd_msg(
+                        chat_id, "user", m, thread_id, wx_msg, wx_server, sender_kind="user",
+                    )
+                else:
+                    self.store.map_message(chat_id, "bot", m.id, thread_id, wx_msg, wx_server)
+                    if chat_id < -1000000000000:
+                        self.store.map_message(chat_id, "user", m.id, thread_id, wx_msg, wx_server)
+                    self._index_tg_fwd_msg(
+                        chat_id, "bot", m, thread_id, wx_msg, wx_server, sender_kind="bot",
+                    )
+                    if pair and not self.bot_only:
+                        self._pair(chat_id, _fingerprint(m), bot=(thread_id, wx_msg, wx_server))
 
     def _schedule_card_cache_clear(self) -> None:
         if self._card_cache_handle is not None:
@@ -2634,7 +2895,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         def _clear() -> None:
             self._card_cache_handle = None
             cards.clear_caches()
-            maybe_trim_memory(min_interval=0.0)
+            schedule_trim_memory(min_interval=0.0)
 
         self._card_cache_handle = loop.call_later(self._card_cache_idle_seconds, _clear)
 
@@ -2678,20 +2939,21 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     else:
                         user_id, fwd_snap = user, user_fwd
                         wx = payload
-                    self.store.map_message(chat, "user", user_id, *wx)
-                    if fwd_snap is not None:
-                        u_date, u_media, u_text = fwd_snap
-                        if u_date > 0 and (u_media or u_text):
-                            self.store.index_tg_forward(
-                                chat, "user", int(user_id),
-                                tg_date=u_date,
-                                sender_kind="bot",
-                                media_uid=u_media,
-                                text_hash=u_text,
-                                wx_thread=wx[0],
-                                wx_msg=wx[1],
-                                wx_server=wx[2],
-                            )
+                    with self.store._tx():
+                        self.store.map_message(chat, "user", user_id, *wx)
+                        if fwd_snap is not None:
+                            u_date, u_media, u_text = fwd_snap
+                            if u_date > 0 and (u_media or u_text):
+                                self.store.index_tg_forward(
+                                    chat, "user", int(user_id),
+                                    tg_date=u_date,
+                                    sender_kind="bot",
+                                    media_uid=u_media,
+                                    text_hash=u_text,
+                                    wx_thread=wx[0],
+                                    wx_msg=wx[1],
+                                    wx_server=wx[2],
+                                )
                     return
         entry_payload = bot if bot else ((user, user_fwd) if user_fwd is not None else user)
         mine[chat].append((fp, entry_payload, now))
@@ -2812,7 +3074,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                        *, channels_video_err: str = "",
                        channels_cover: bytes | None = None,
                        xhs_direct: dict | None = None,
-                       voice_meta: tuple[int, bytes] | None = None) -> list:
+                       voice_meta: tuple[int, bytes] | None = None,
+                       parsed_hist=None,
+                       history_url: str | None | object = _UNSET) -> list:
         async def go(chat_id: int) -> list:
             out = []
             extra_media: list[Media] = []
@@ -2833,8 +3097,15 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 rp_buttons = await self._red_packet_buttons(msg) if is_red_packet else None
                 is_channels = t == APP and msg.get("appMessageType") == APP_CHANNELS
                 is_chat_history = t == APP and msg.get("appMessageType") in (APP_FORWARDED, APP_BIG_XML)
-                parsed_hist = self._parse_chat_history(msg) if is_chat_history else None
-                hist_buttons = self._history_buttons(msg, parsed_hist) if is_chat_history else None
+                hist_url = (
+                    (self._history_link(msg) if history_url is _UNSET else history_url)
+                    if is_chat_history else None
+                )
+                hist_parsed = (
+                    (parsed_hist if parsed_hist is not None else self._parse_chat_history(msg))
+                    if is_chat_history else None
+                )
+                hist_buttons = self._history_buttons(msg, hist_parsed, url=hist_url) if is_chat_history else None
                 link, link_app_type, _ = _msg_link(msg)
                 is_link = link is not None
                 link_note = f"{_fmt_wx_text(link['note'])}\n" if (link and link.get("note")) else ""
@@ -2992,7 +3263,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                                 src = cards.identify_link_source(link, link_app_type)
                                 btn_label = src.button_label
                             elif is_chat_history:
-                                url = self._history_link(msg) or ""
+                                url = hist_url or ""
                                 btn_label = buttons[0][0].text if buttons and buttons[0] else "📜 查看聊天记录"
                             elif is_contact_card and buttons and buttons[0]:
                                 b0 = buttons[0][0]
@@ -3030,7 +3301,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 sticker = None
                 wxgf_still_err: str | None = None
                 if is_sticker and isinstance(send_media, Media):
-                    raw_sticker = send_media.read()
+                    raw_sticker = await _read_media_bytes(send_media)
                     sticker = await stickers.run_in_media_executor(
                         stickers.from_wechat_sticker, raw_sticker, send_media.mime
                     )
@@ -3040,8 +3311,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         if isinstance(still, Media) and still.mime != "image/x-wxgf":
                             extra_media.append(still)
                             send_media = still
+                            still_bytes = await _read_media_bytes(send_media)
                             sticker = await stickers.run_in_media_executor(
-                                stickers.from_wechat_sticker, send_media.read(), send_media.mime
+                                stickers.from_wechat_sticker, still_bytes, send_media.mime
                             )
                         else:
                             if isinstance(still, Media):
@@ -3060,7 +3332,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     if not ffmpeg:
                         send_media = "wxgf_decoder_unavailable"
                     else:
-                        raw_wxgf = send_media.read()
+                        raw_wxgf = await _read_media_bytes(send_media)
                         stem = (
                             send_media.filename.rsplit(".", 1)[0]
                             if "." in send_media.filename
@@ -3389,13 +3661,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     buttons = self._card_buttons(link, link_app_type)
                     text = header + prefix + link_note + _link_body(link, link_app_type, inline_url=not buttons)
                     parts = _chunks(text)
-                elif is_chat_history and parsed_hist is not None:
+                elif is_chat_history and hist_parsed is not None:
                     buttons = hist_buttons
                     if buttons:
-                        text = header + prefix + format_chat_history_compact(parsed_hist)
+                        text = header + prefix + format_chat_history_compact(hist_parsed)
                         parts = _chunks(text)
                     else:
-                        parts = format_chat_history_chunks(parsed_hist, header=header, prefix=prefix)
+                        parts = format_chat_history_chunks(hist_parsed, header=header, prefix=prefix)
                 else:
                     buttons = card_buttons or gn_buttons or tx_buttons or rp_buttons
                     text = header + prefix + self._body(msg) + channels_err_note
@@ -3421,8 +3693,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     out.clear()
                     if is_link:
                         fallback_parts = _chunks(header + prefix + link_note + _link_body(link, link_app_type, inline_url=True))
-                    elif is_chat_history and parsed_hist is not None:
-                        fallback_parts = format_chat_history_chunks(parsed_hist, header=header, prefix=prefix)
+                    elif is_chat_history and hist_parsed is not None:
+                        fallback_parts = format_chat_history_chunks(hist_parsed, header=header, prefix=prefix)
                     else:
                         fallback_parts = parts
                     fallback_parts = [p for p in fallback_parts if tghtml.has_renderable_text(p)]
@@ -3542,7 +3814,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         is_chat_history = t == APP and msg.get("appMessageType") in (APP_FORWARDED, APP_BIG_XML)
         if is_chat_history:
             parsed_hist = self._parse_chat_history(msg)
-            hist_buttons = self._history_buttons(msg, parsed_hist)
+            history_url = self._history_link(msg)
+            hist_buttons = self._history_buttons(msg, parsed_hist, url=history_url)
             if hist_buttons and not parsed_hist.unavailable and self.cfg.bridge.link_card_images:
                 card_png = await asyncio.to_thread(
                     cards.render_chat_history_card,
@@ -3556,6 +3829,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     try:
                         sent_cards = await self._send_tg(
                             chat_id, thread, header, prefix, msg, card_media, reply_to, True,
+                            parsed_hist=parsed_hist,
+                            history_url=history_url,
                         )
                     finally:
                         card_media.close()
@@ -3566,15 +3841,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             log.info("Could not delete stale chat-history stub %s/%s: %s", chat_id, msg_ids, e)
                         else:
                             self.store.unmap_messages(chat_id, msg_ids)
-                        for m in sent_cards:
-                            self.store.map_message(chat_id, "bot", m.id, thread_id, msg["id"], msg.get("serverId"))
-                            if chat_id < -1000000000000:
-                                self.store.map_message(chat_id, "user", m.id, thread_id, msg["id"], msg.get("serverId"))
-                            self._index_tg_fwd_msg(
-                                chat_id, "bot", m, thread_id, msg["id"], msg.get("serverId"), sender_kind="bot",
-                            )
-                            if not self.bot_only:
-                                self._pair(chat_id, _fingerprint(m), bot=(thread_id, msg["id"], msg.get("serverId")))
+                        self._record_bridged_tg_msgs(chat_id, sent_cards, thread_id, msg["id"], msg.get("serverId"))
                         return
             parts = (
                 _chunks(header + prefix + format_chat_history_compact(parsed_hist))
@@ -3598,7 +3865,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 message_id, msg.get("type"), msg.get("appMessageType"),
             )
             return
-        for idx, (msg_id, part) in enumerate(zip(msg_ids, parts)):
+        for idx, (msg_id, part) in enumerate(zip(msg_ids, parts, strict=False)):
             is_last_existing = idx == min(len(msg_ids), len(parts)) - 1 and len(parts) <= len(msg_ids)
             kw_edit = {"parse_mode": "html", "link_preview": False}
             if update_buttons and is_last_existing:
@@ -3631,12 +3898,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             except Exception as e:
                 log.info("Could not send overflow chunk for updated WeChat %s: %s", message_id, e)
                 break
-            self.store.map_message(chat_id, "bot", sent.id, thread_id, msg["id"], msg.get("serverId"))
-            if chat_id < -1000000000000:
-                self.store.map_message(chat_id, "user", sent.id, thread_id, msg["id"], msg.get("serverId"))
-            self._index_tg_fwd_msg(
-                chat_id, "bot", sent, thread_id, msg["id"], msg.get("serverId"), sender_kind="bot",
-            )
+            self._record_bridged_tg_msgs(chat_id, [sent], thread_id, msg["id"], msg.get("serverId"), pair=False)
 
     async def _on_wx_voice_updated(self, msg: dict, data: dict) -> None:
         """Retry a voice message that failed on message.committed when agent-wechat later finalizes it."""
@@ -3655,7 +3917,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         chat_id, msg_ids = hit
         try:
-            async with self._media_dl_sem:
+            async with self._media_dl_slot():
                 media: Media | str = await self.wx.download_media(msg, self._wx_to_tg_max_media)
         except WeChatError as e:
             media = e.code
@@ -3685,14 +3947,21 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         sent: list = []
         try:
             media, voice_meta = await self._convert_voice_media(media)
-            sent = await self._send_tg(
-                chat_id, thread, header, prefix, msg, media, reply_to, silent,
-                voice_meta=voice_meta,
-            )
+            if should_trim:
+                async with self._media_ul_slot():
+                    sent = await self._send_tg(
+                        chat_id, thread, header, prefix, msg, media, reply_to, silent,
+                        voice_meta=voice_meta,
+                    )
+            else:
+                sent = await self._send_tg(
+                    chat_id, thread, header, prefix, msg, media, reply_to, silent,
+                    voice_meta=voice_meta,
+                )
         finally:
             media.close()
             if should_trim:
-                maybe_trim_memory()
+                schedule_trim_memory()
         if not sent:
             return
         try:
@@ -3701,12 +3970,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             log.info("Could not delete stale voice placeholder %s/%s: %s", chat_id, msg_ids, e)
         else:
             self.store.unmap_messages(chat_id, msg_ids)
-        for m in sent:
-            self.store.map_message(chat_id, "bot", m.id, thread_id, msg["id"], msg.get("serverId"))
-            if chat_id < -1000000000000:
-                self.store.map_message(chat_id, "user", m.id, thread_id, msg["id"], msg.get("serverId"))
-            if not self.bot_only:
-                self._pair(chat_id, _fingerprint(m), bot=(thread_id, msg["id"], msg.get("serverId")))
+        self._record_bridged_tg_msgs(chat_id, sent, thread_id, msg["id"], msg.get("serverId"))
 
     async def on_wx_recall(self, data: dict) -> None:
         tid = data.get("threadId") or ""
@@ -4098,7 +4362,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             media.close()
                         media = None
                         if should_trim:
-                            maybe_trim_memory()
+                            schedule_trim_memory()
                     t_wx = time.monotonic() - t_wx0
                     if media_size >= tgtransfer.LOG_MEDIA_MIN_BYTES:
                         log.info(
@@ -4211,31 +4475,32 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             ids = res.get("messageIds") or []
             local = ids[0] if ids else res.get("messageId") or local
         local = Store._norm_id(local)
-        if server:
-            self.store.add_sent(thread_id, server)
-        # One Telegram message may become two WeChat sends (media + caption); quotes point at the first.
         if server or local:
-            if self.bot_only:
-                first_map = self.store.wx_for_tg(chat_id, tg_msg, side="bot") is None
+            with self.store._tx():
+                if server:
+                    self.store.add_sent(thread_id, server)
+                # One Telegram message may become two WeChat sends (media + caption); quotes point at the first.
+                if self.bot_only:
+                    first_map = self.store.wx_for_tg(chat_id, tg_msg, side="bot") is None
+                    if first_map:
+                        self.store.map_message(chat_id, "bot", tg_msg, thread_id, local, server)
+                    if chat_id < -1000000000000 and self.store.wx_for_tg(chat_id, tg_msg, side="user") is None:
+                        self.store.map_message(chat_id, "user", tg_msg, thread_id, local, server)
+                    if first_map and tg_msg_obj is not None:
+                        self._index_tg_fwd_msg(
+                            chat_id, "bot", tg_msg_obj, thread_id, local, server, sender_kind="user",
+                        )
+                    return
+                first_map = self.store.wx_for_tg(chat_id, tg_msg) is None
                 if first_map:
-                    self.store.map_message(chat_id, "bot", tg_msg, thread_id, local, server)
-                if chat_id < -1000000000000 and self.store.wx_for_tg(chat_id, tg_msg, side="user") is None:
                     self.store.map_message(chat_id, "user", tg_msg, thread_id, local, server)
+                bot_msg = tg_msg if chat_id < -1000000000000 else self._user_to_bot_msg.get((chat_id, tg_msg))
+                if bot_msg is not None and self.store.wx_for_tg(chat_id, bot_msg, side="bot") is None:
+                    self.store.map_message(chat_id, "bot", bot_msg, thread_id, local, server)
                 if first_map and tg_msg_obj is not None:
                     self._index_tg_fwd_msg(
-                        chat_id, "bot", tg_msg_obj, thread_id, local, server, sender_kind="user",
+                        chat_id, "user", tg_msg_obj, thread_id, local, server, sender_kind="user",
                     )
-                return
-            first_map = self.store.wx_for_tg(chat_id, tg_msg) is None
-            if first_map:
-                self.store.map_message(chat_id, "user", tg_msg, thread_id, local, server)
-            bot_msg = tg_msg if chat_id < -1000000000000 else self._user_to_bot_msg.get((chat_id, tg_msg))
-            if bot_msg is not None and self.store.wx_for_tg(chat_id, bot_msg, side="bot") is None:
-                self.store.map_message(chat_id, "bot", bot_msg, thread_id, local, server)
-            if first_map and tg_msg_obj is not None:
-                self._index_tg_fwd_msg(
-                    chat_id, "user", tg_msg_obj, thread_id, local, server, sender_kind="user",
-                )
 
     async def _wxgf_still(self, msg: dict) -> Media | str:
         """agent-wechat's still JPEG/PNG preview of a wxgf attachment, or why it could not be fetched."""
@@ -4266,7 +4531,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         raw_ext = (getattr(f, "ext", None) or "").lower()
         ext = _filename_ext(raw_name) or raw_ext
         name = raw_name or f"telegram{ext}"
-        needs_bytes = bool(msg.sticker or (msg.gif and self.cfg.bridge.gif_as_sticker))
+        needs_bytes = bool(msg.sticker)
         spill_to_disk = bool(size and size > wechat.MEDIA_SPILL_BYTES and not needs_bytes)
         media_path: str | None = None
         dl_workers = 0
@@ -4338,15 +4603,31 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if msg.gif and self.cfg.bridge.gif_as_sticker:
             if mime in ("application/octet-stream", "") or not mime.startswith(("image/", "video/")):
                 mime = {".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm"}.get(ext, mime)
-            converted = await stickers.gif_to_wechat_sticker(data, mime, cache=cache)
+            try:
+                if media_path is not None:
+                    if "path" in inspect.signature(stickers.gif_to_wechat_sticker).parameters:
+                        converted = await stickers.gif_to_wechat_sticker(b"", mime, cache=cache, path=media_path)
+                    else:
+                        gif_bytes = await asyncio.to_thread(_read_file_bytes, media_path)
+                        converted = await stickers.gif_to_wechat_sticker(gif_bytes, mime, cache=cache)
+                else:
+                    converted = await stickers.gif_to_wechat_sticker(data, mime, cache=cache)
+            except BaseException:
+                if media_path is not None:
+                    shutil.rmtree(os.path.dirname(media_path), ignore_errors=True)
+                raise
             if not isinstance(converted, str):
+                if media_path is not None:
+                    shutil.rmtree(os.path.dirname(media_path), ignore_errors=True)
                 _, out = converted
                 out_mime, out_name = stickers.wechat_sticker_media_info(out)
                 return "sticker", Media(out, out_mime, out_name)
             log.info("Telegram GIF -> WeChat sticker failed (%s); falling back to %s",
                      converted, "file" if mime == "image/gif" else "video")
             if mime == "image/gif":
-                return "file", Media(data, mime, name if name.endswith(".gif") else "animation.gif")
+                return "file", Media(
+                    data, mime, name if name.endswith(".gif") else "animation.gif", path=media_path,
+                )
         if msg.video or msg.video_note or msg.gif:
             return "video", Media(data, "video/mp4", name if name.endswith(".mp4") else "video.mp4", path=media_path)
         try:

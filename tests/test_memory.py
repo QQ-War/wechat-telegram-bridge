@@ -16,13 +16,12 @@ from unittest import mock
 
 import httpx
 from PIL import Image
-from telethon import types
 
 from bridge import article as A
 from bridge import cards, core, mem, stickers
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
 from bridge.store import Store
-from bridge.wechat import Media, WeChatClient
+from bridge.wechat import Media
 
 
 class LazyImportTests(unittest.TestCase):
@@ -97,11 +96,20 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
             store = Store(Path(tmp) / "s.db")
             try:
                 cache_size = store.db.execute("PRAGMA cache_size").fetchone()[0]
+                synchronous = store.db.execute("PRAGMA synchronous").fetchone()[0]
+                busy_timeout = store.db.execute("PRAGMA busy_timeout").fetchone()[0]
                 journal_limit = store.db.execute("PRAGMA journal_size_limit").fetchone()[0]
                 temp_store = store.db.execute("PRAGMA temp_store").fetchone()[0]
-                self.assertEqual(cache_size, -1024)
+                self.assertEqual(cache_size, -4096)
+                self.assertEqual(synchronous, 1)  # NORMAL
+                self.assertEqual(busy_timeout, 5000)
                 self.assertEqual(journal_limit, 4194304)
                 self.assertEqual(temp_store, 1)
+                indexes = {
+                    r[0] for r in store.db.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+                }
+                self.assertIn("tg_fwd_index_server", indexes)
+                self.assertIn("msgmap_side_tg_msg", indexes)
             finally:
                 store.db.close()
 
@@ -306,6 +314,125 @@ class TelegramMediaSpillTests(unittest.IsolatedAsyncioTestCase):
                 b.store.db.close()
                 b.bot.session.close()
 
+    async def test_large_telegram_gif_spills_to_disk_and_supports_path_or_fallback(self):
+        gif_payload = b"GIF89a" + (b"G" * 200)
+        sticker_out = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;"
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = Config(
+                WeChatConfig(token="tok"),
+                TelegramConfig(api_id=1, api_hash="h", bot_token="1:a"),
+                BridgeConfig(mode="topics", gif_as_sticker=True),
+                Path(tmp) / "config.toml",
+            )
+            b = core.Bridge(cfg)
+            try:
+                created_dirs: list[str] = []
+
+                async def fake_download(file=None):
+                    self.assertIsInstance(file, str)
+                    created_dirs.append(os.path.dirname(file))
+                    with open(file, "wb") as fp:
+                        fp.write(gif_payload)
+                    return file
+
+                msg = SimpleNamespace(
+                    file=SimpleNamespace(size=len(gif_payload), mime_type="image/gif", ext=".gif", name="big.gif"),
+                    photo=None, sticker=None, voice=None, gif=True, video=None, video_note=None,
+                    download_media=fake_download,
+                )
+
+                # 1) When gif_to_wechat_sticker accepts `path=`, pass b"" + path= without loading into RAM
+                seen_calls: list[tuple] = []
+
+                async def fake_gif_with_path(data, mime, *, cache=None, path=None):
+                    seen_calls.append((data, mime, path))
+                    self.assertEqual(data, b"")
+                    self.assertIsNotNone(path)
+                    self.assertTrue(os.path.isfile(path))
+                    return ("gif", sticker_out)
+
+                with mock.patch("bridge.wechat.MEDIA_SPILL_BYTES", 64), \
+                     mock.patch.object(stickers, "gif_to_wechat_sticker", fake_gif_with_path):
+                    kind, media = await b._tg_media(msg)
+                self.assertEqual(kind, "sticker")
+                self.assertEqual(media.data, sticker_out)
+                self.assertEqual(len(seen_calls), 1)
+                # Temp dir cleaned up after successful conversion
+                self.assertFalse(os.path.exists(created_dirs[-1]))
+
+                # 2) When gif_to_wechat_sticker fails on image/gif, fallback Media keeps disk path (zero copy)
+                async def fake_gif_fail(data, mime, *, cache=None):
+                    self.assertEqual(data, gif_payload)
+                    return "too_large"
+
+                with mock.patch("bridge.wechat.MEDIA_SPILL_BYTES", 64), \
+                     mock.patch.object(stickers, "gif_to_wechat_sticker", fake_gif_fail):
+                    kind2, media2 = await b._tg_media(msg)
+                self.assertEqual(kind2, "file")
+                self.assertEqual(media2.data, b"")
+                self.assertIsNotNone(media2.path)
+                self.assertTrue(os.path.isfile(media2.path))
+                tmp_dir2 = os.path.dirname(media2.path)
+                media2.close()
+                self.assertFalse(os.path.exists(tmp_dir2))
+            finally:
+                await b.close()
+                b.store.db.close()
+                b.bot.session.close()
+
+    async def test_names_and_contact_cache_true_lru_and_singleflight(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = Config(
+                WeChatConfig(token="tok"),
+                TelegramConfig(api_id=1, api_hash="h", bot_token="1:a"),
+                BridgeConfig(mode="topics"),
+                Path(tmp) / "config.toml",
+            )
+            b = core.Bridge(cfg)
+            try:
+                contact_calls = 0
+                gate = asyncio.Event()
+
+                async def slow_contact(wx_id: str) -> dict:
+                    nonlocal contact_calls
+                    contact_calls += 1
+                    await gate.wait()
+                    return {"remark": f"R_{wx_id}", "nickname": f"N_{wx_id}"}
+
+                b.wx.contact = slow_contact
+
+                # Concurrent lookups for the same wx_id deduplicate to a single wx.contact call
+                t1 = asyncio.create_task(b._contact_names("wxid_same"))
+                t2 = asyncio.create_task(b._contact_names("wxid_same"))
+                await asyncio.sleep(0.01)
+                gate.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+                self.assertEqual(r1, ("R_wxid_same", "N_wxid_same"))
+                self.assertEqual(r2, ("R_wxid_same", "N_wxid_same"))
+                self.assertEqual(contact_calls, 1)
+
+                # True LRU on self.names: touching u0 keeps it alive when u3 causes eviction
+                async def fake_contact_names(wx_id, *, fresh=False):
+                    return f"R_{wx_id}", f"N_{wx_id}"
+
+                b._contact_names = fake_contact_names
+                with mock.patch.object(core, "NAMES_CACHE_MAX", 3):
+                    await b._sender_name({"threadId": "t1", "senderId": "u0"})
+                    await b._sender_name({"threadId": "t1", "senderId": "u1"})
+                    await b._sender_name({"threadId": "t1", "senderId": "u2"})
+                    # Touch u0 -> u1 becomes LRU
+                    await b._sender_name({"threadId": "t1", "senderId": "u0"})
+                    await b._sender_name({"threadId": "t1", "senderId": "u3"})
+                    self.assertIn(("t1", "u0"), b.names)
+                    self.assertNotIn(("t1", "u1"), b.names)
+                    self.assertIn(("t1", "u2"), b.names)
+                    self.assertIn(("t1", "u3"), b.names)
+            finally:
+                await b.close()
+                b.store.db.close()
+                b.bot.session.close()
+
 
 class StickerAndMemTests(unittest.TestCase):
     def test_streaming_pam_reader_handles_rgba_and_rgb_frames(self):
@@ -438,10 +565,34 @@ class StickerAndMemTests(unittest.TestCase):
         calls: list[int] = []
         with mock.patch.object(mem, "_get_malloc_trim", return_value=lambda pad: (calls.append(pad) or 1)), \
              mock.patch.object(mem, "_LAST_TRIM", None), \
+             mock.patch.object(mem, "_TRIM_IN_FLIGHT", False), \
              mock.patch.object(mem.time, "monotonic", side_effect=[12.0, 20.0]):
             self.assertTrue(mem.maybe_trim_memory(min_interval=60.0, collect=False))
             self.assertFalse(mem.maybe_trim_memory(min_interval=60.0, collect=False))
             self.assertEqual(calls, [0])
+
+    def test_mem_trim_async_runs_off_event_loop(self):
+        import threading
+
+        main_tid = threading.get_ident()
+        trim_tids: list[int] = []
+
+        def fake_malloc_trim(_pad: int) -> int:
+            trim_tids.append(threading.get_ident())
+            return 1
+
+        async def _run() -> None:
+            with mock.patch.object(mem, "_get_malloc_trim", return_value=fake_malloc_trim), \
+                 mock.patch.object(mem, "_LAST_TRIM", None), \
+                 mock.patch.object(mem, "_TRIM_IN_FLIGHT", False):
+                res1 = await mem.maybe_trim_memory_async(min_interval=60.0, collect=False)
+                res2 = await mem.maybe_trim_memory_async(min_interval=60.0, collect=False)
+                self.assertTrue(res1)
+                self.assertFalse(res2)
+
+        asyncio.run(_run())
+        self.assertEqual(len(trim_tids), 1)
+        self.assertNotEqual(trim_tids[0], main_tid)
 
 
 if __name__ == "__main__":
