@@ -31,7 +31,6 @@ from ..moments import MOMENT_ERRORS
 from ..moments import _format_location as _format_moment_location
 from ..moments import _moment_api_error
 from ..moments import _share_meta as _moment_share_meta
-from ..web import load_text
 from ..wechat import OP_OK, Media, WeChatError, is_group_id
 from .auth import (
     MOMENTS_PREFIX,
@@ -66,7 +65,7 @@ _MOMENT_UPLOAD_IMG_MAX = 25 * 1024 * 1024
 _MOMENT_UPLOAD_VID_MAX = 80 * 1024 * 1024
 _MOMENT_UPLOAD_MEM_MAX = 4 * 1024 * 1024
 _MOMENTS_MEDIA_CACHE_MAX_ITEMS = 160
-_MOMENTS_MEDIA_CACHE_MAX_BYTES = 64 * 1024 * 1024
+_MOMENTS_MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _MOMENTS_MEDIA_CACHE_ITEM_MAX_BYTES = 10 * 1024 * 1024
 _MOMENTS_VIDEO_THUMB_FALLBACK_MAX_BYTES = 16 * 1024 * 1024
 _MOMENTS_STREAM_CHUNK_BYTES = 64 * 1024
@@ -78,8 +77,9 @@ _MOMENTS_PREWARM_POSTS = 6
 _MOMENTS_PREWARM_THUMBS_MAX = 18
 _MOMENTS_PREWARM_FULL_MAX = 2
 _MOMENT_SHARE_DRAFT_TTL = 7200.0
+_MOMENT_SHARE_DRAFT_IDLE_TTL = 1800.0
 _MOMENT_SHARE_DRAFT_MAX = 200
-_MOMENT_SHARE_DRAFT_MAX_BYTES = 32 * 1024 * 1024
+_MOMENT_SHARE_DRAFT_MAX_BYTES = 12 * 1024 * 1024
 _MOMENT_SHARE_URL_MAX = 4096
 _MOMENT_SHARE_TITLE_MAX = 512
 _MOMENT_SHARE_HTML_MAX_BYTES = 512 * 1024
@@ -482,11 +482,15 @@ class MomentsWebMixin:
                 0, getattr(self, "_moments_share_draft_bytes", 0) - self._share_draft_byte_size(item),
             )
 
-    def _prune_share_drafts(self) -> None:
-        now = time.monotonic()
+    def _prune_share_drafts(
+        self, *, now: float | None = None, max_age: float = _MOMENT_SHARE_DRAFT_TTL,
+    ) -> int:
+        cur = time.monotonic() if now is None else now
+        evicted = 0
         for did, item in list(self._moments_share_drafts.items()):
-            if now - float(item.get("createdAt") or 0) > _MOMENT_SHARE_DRAFT_TTL:
+            if cur - float(item.get("createdAt") or 0) > max_age:
                 self._evict_share_draft(did)
+                evicted += 1
         total_bytes = sum(self._share_draft_byte_size(d) for d in self._moments_share_drafts.values())
         self._moments_share_draft_bytes = total_bytes
         while (
@@ -495,6 +499,8 @@ class MomentsWebMixin:
         ):
             oldest_did = next(iter(self._moments_share_drafts))
             self._evict_share_draft(oldest_did)
+            evicted += 1
+        return evicted
 
     def _get_share_draft(self, did: str) -> dict | None:
         if not did:
@@ -740,7 +746,7 @@ class MomentsWebMixin:
         if safe_eid and not init_mid and (not init_author or (self_id and init_author == self_id)):
             self._prewarm_own_hero()
         return render_miniapp_shell(
-            MOMENTS_HTML,
+            "moments.html",
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -2242,7 +2248,8 @@ class MomentsWebMixin:
             )
             if read_err is not None:
                 return read_err
-            assert raw_bytes is not None
+            if raw_bytes is None:
+                raise RuntimeError("Uploaded cover payload unexpectedly missing")
             mime = _sniff_upload_image_mime(raw_bytes)
             if mime is None:
                 return web.json_response(
@@ -2533,6 +2540,3 @@ class MomentsWebMixin:
             headers["Content-Range"] = f"bytes {start}-{end}/{total}"
             return web.Response(status=206, body=raw[start:end + 1], content_type=mime, headers=headers)
         return web.Response(status=200, body=raw, content_type=mime, headers=headers)
-
-
-MOMENTS_HTML = load_text("moments.html")

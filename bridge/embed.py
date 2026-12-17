@@ -24,7 +24,7 @@ from .article import (
     _safe_js_literal,
     normalize_url,
 )
-from .web import load_text
+from .web import load_bytes
 
 _PLAYER_TMPL_RE = re.compile(r"__(?:SRC_ATTR|SRC_JS|TITLE|NONCE)__")
 
@@ -84,7 +84,4 @@ def render_player(src: str, *, title: str, nonce: str = "") -> str:
         "__TITLE__": html.escape(title),
         "__NONCE__": html.escape(nonce, quote=True),
     }
-    return _PLAYER_TMPL_RE.sub(lambda m: values[m.group(0)], PLAYER_HTML)
-
-
-PLAYER_HTML = load_text("player.html")
+    return _PLAYER_TMPL_RE.sub(lambda m: values[m.group(0)], load_bytes("player.html").decode("utf-8"))

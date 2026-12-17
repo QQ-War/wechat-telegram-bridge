@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import logging
+import time
 from collections import OrderedDict
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -23,6 +24,8 @@ from urllib.parse import urlsplit
 from aiohttp import web
 
 from .. import article as articles
+from ..mem import schedule_trim_memory
+from ..web import clear_web_cache, web_cache_bytes
 from .auth import (
     CONTACT_PREFIX,
     DIRECTORY_PREFIX,
@@ -35,14 +38,14 @@ from .auth import (
     RED_PACKET_PREFIX,
 )
 from .calls import CallSession, CallsWebMixin
-from .contacts import ContactsWebMixin
-from .directory import DirectoryWebMixin
-from .favorites import FavoritesWebMixin
-from .groups import GroupsWebMixin
+from .contacts import _CONTACT_CACHE_TTL, ContactsWebMixin
+from .directory import _DIRECTORY_CACHE_TTL, _GROUP_META_CACHE_TTL, DirectoryWebMixin
+from .favorites import _FAV_MEDIA_CACHE_TTL, FavoritesWebMixin
+from .groups import _GROUP_CACHE_TTL, GroupsWebMixin
 from .history import HistoryWebMixin
 from .me import MeWebMixin
 from .media import WebAvatarMixin
-from .moments import MomentsWebMixin
+from .moments import _MOMENT_SHARE_DRAFT_IDLE_TTL, MomentsWebMixin
 from .reader import ReaderWebMixin
 from .red_packets import RedPacketsWebMixin
 
@@ -187,7 +190,9 @@ class WebApp(
         self._red_packet_allowed_avatars: OrderedDict[str, tuple[set[str], str]] = OrderedDict()
         # In-memory TTL caches & singleflight tasks for instant Mini App loading
         self._bg_prewarm_enabled: bool = False
+        self._bg_cache_interval: float = 300.0
         self._bg_cache_task: asyncio.Task | None = None
+        self._last_web_access_at: float = 0.0
         self._contact_cache: OrderedDict[str, tuple[dict, float]] = OrderedDict()
         self._contact_inflight: dict[str, asyncio.Task] = {}
         self._labels_cache: tuple[tuple[list[dict], bool, str], float] | None = None
@@ -208,7 +213,15 @@ class WebApp(
 
     # ------------------------------------------------------------------ HTTP lifecycle & routing
     def make_app(self) -> web.Application:
-        app = web.Application(client_max_size=64 * 1024, middlewares=[_gzip_middleware])
+        health_path = self.prefix + "/healthz"
+
+        @web.middleware
+        async def _access_middleware(request: web.Request, handler):
+            if request.path != health_path:
+                self._last_web_access_at = time.monotonic()
+            return await handler(request)
+
+        app = web.Application(client_max_size=64 * 1024, middlewares=[_access_middleware, _gzip_middleware])
         p = self.prefix
         app.router.add_get(p + "/", self._page)
         if p:
@@ -267,6 +280,7 @@ class WebApp(
         await site.start()
         self._runner = runner
         self.bound_port = next((addr[1] for addr in runner.addresses if isinstance(addr, tuple)), self.port)
+        self._ensure_bg_cache_task()
         log.info("Web App server listening on %s:%s (public URL %s)", self.host, self.port, self.base_url)
 
     async def stop(self) -> None:
@@ -316,18 +330,29 @@ class WebApp(
             self._runner = None
 
     # ------------------------------------------------------------------ background cache & invalidation
+    def _ensure_bg_cache_task(self, *, interval: float | None = None) -> None:
+        if interval is not None:
+            self._bg_cache_interval = max(30.0, float(interval))
+        if self._bg_cache_task is not None and not self._bg_cache_task.done():
+            return
+        self._bg_cache_task = asyncio.create_task(self._background_cache_loop())
+
     def start_background_cache(self, *, interval: float = 300.0) -> None:
         """Enable command-triggered prewarming and periodic background directory caching."""
         self._bg_prewarm_enabled = True
-        if self._bg_cache_task is not None and not self._bg_cache_task.done():
-            return
-        self._bg_cache_task = asyncio.create_task(self._background_cache_loop(max(30.0, float(interval))))
+        self._ensure_bg_cache_task(interval=interval)
 
-    async def _background_cache_loop(self, interval: float) -> None:
+    async def _background_cache_loop(self) -> None:
         try:
             while True:
-                await asyncio.sleep(interval)
-                if not self._is_wx_online_for_bg():
+                await asyncio.sleep(self._bg_cache_interval)
+                try:
+                    await self.prune_idle_caches()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.debug("Idle cache sweep failed", exc_info=True)
+                if not self._bg_prewarm_enabled or not self._is_wx_online_for_bg():
                     continue
                 if self._is_directory_recently_used():
                     try:
@@ -340,6 +365,89 @@ class WebApp(
                     self._prune_idle_directory_caches()
         except asyncio.CancelledError:
             return
+
+    async def prune_idle_caches(self, *, idle_seconds: float = 600.0, now: float | None = None) -> bool:
+        """Evict expired TTL cache entries, and drop heavy in-memory caches when WebApp is idle."""
+        cur = time.monotonic() if now is None else now
+        evicted = False
+
+        for uid in [k for k, v in self._avatar_cache.items() if cur >= v[2]]:
+            self._avatar_cache.pop(uid, None)
+            evicted = True
+        for uid in [k for k, exp in self._avatar_missing.items() if cur >= exp]:
+            self._avatar_missing.pop(uid, None)
+            evicted = True
+        for uid in [k for k, exp in self._openim_rooms_missing.items() if cur >= exp]:
+            self._openim_rooms_missing.pop(uid, None)
+            evicted = True
+        for key in [k for k, v in self._history_sticker_cache.items() if cur >= v[2]]:
+            old = self._history_sticker_cache.pop(key, None)
+            if old is not None:
+                self._history_sticker_cache_bytes = max(0, self._history_sticker_cache_bytes - len(old[0]))
+                evicted = True
+        for key in [k for k, v in self._moments_media_cache.items() if cur >= v[3]]:
+            old = self._moments_media_cache.pop(key, None)
+            if old is not None:
+                self._moments_media_cache_bytes = max(0, self._moments_media_cache_bytes - len(old[0]))
+                evicted = True
+        for key in [k for k, v in self._fav_media_cache.items() if (cur - v[3]) >= _FAV_MEDIA_CACHE_TTL]:
+            old = self._fav_media_cache.pop(key, None)
+            if old is not None:
+                self._fav_media_cache_bytes = max(0, self._fav_media_cache_bytes - len(old[0]))
+                evicted = True
+        for uid in [k for k, (_, ts) in self._contact_cache.items() if (cur - ts) >= _CONTACT_CACHE_TTL]:
+            self._contact_cache.pop(uid, None)
+            evicted = True
+        for gid in [k for k, (_, ts) in self._group_cache.items() if (cur - ts) >= _GROUP_CACHE_TTL]:
+            self._group_cache.pop(gid, None)
+            evicted = True
+        for gid in [k for k, (_, _, ts) in self._group_meta_cache.items() if (cur - ts) >= _GROUP_META_CACHE_TTL]:
+            self._group_meta_cache.pop(gid, None)
+            evicted = True
+        if self._directory_cache is not None and (cur - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL:
+            self._directory_cache = None
+            evicted = True
+        if self._prune_share_drafts(now=cur, max_age=_MOMENT_SHARE_DRAFT_IDLE_TTL):
+            evicted = True
+
+        active_calls = bool(self.sessions) or any(self.clients.values())
+        is_idle = (not active_calls) and (
+            self._last_web_access_at <= 0.0 or (cur - self._last_web_access_at) >= idle_seconds
+        )
+        if is_idle:
+            if self._moments_media_cache or self._moments_media_cache_bytes:
+                self._moments_media_cache.clear()
+                self._moments_media_cache_bytes = 0
+                evicted = True
+            if self._fav_media_cache or self._fav_media_cache_bytes:
+                self._fav_media_cache.clear()
+                self._fav_media_cache_bytes = 0
+                evicted = True
+            if self._history_sticker_cache or self._history_sticker_cache_bytes:
+                self._history_sticker_cache.clear()
+                self._history_sticker_cache_bytes = 0
+                evicted = True
+            for cache_obj in (
+                self._fav_note_html_cache,
+                self._fav_note_full_text,
+                self._fav_preview_cache,
+                self._avatar_cache,
+            ):
+                if cache_obj:
+                    cache_obj.clear()
+                    evicted = True
+            if web_cache_bytes() > 0:
+                evicted = True
+            clear_web_cache()
+            if await self.article_fetcher.close_if_idle(max_idle=min(300.0, idle_seconds), now=cur):
+                evicted = True
+            shrink = getattr(getattr(self.bridge, "store", None), "shrink_memory", None)
+            if callable(shrink):
+                shrink()
+
+        if evicted:
+            schedule_trim_memory()
+        return evicted
 
     def _bump_avatar_version(self, wx_id: str | None) -> None:
         if wx_id:

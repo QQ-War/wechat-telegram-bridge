@@ -23,7 +23,6 @@ from ..formatting import (
     history_items_from_sources,
     parse_chat_history,
 )
-from ..web import load_text
 from ..wechat import (
     APP,
     APP_CHANNELS,
@@ -62,7 +61,7 @@ log = logging.getLogger(__name__)
 _HISTORY_ITEM_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)*$")
 _MINUTE_ONLY_TS_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}\s+\d{1,2}:\d{2}$")
 _HISTORY_STICKER_CACHE_MAX_ITEMS = 32
-_HISTORY_STICKER_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_HISTORY_STICKER_CACHE_MAX_BYTES = 4 * 1024 * 1024
 _HISTORY_STICKER_CACHE_ITEM_MAX_BYTES = 2 * 1024 * 1024
 
 
@@ -236,7 +235,7 @@ class HistoryWebMixin:
     def _history_shell(self, hid: str, *, sig: str = "") -> web.Response:
         safe_hid = hid if _ARTICLE_ID_RE.fullmatch(hid) else ""
         return render_miniapp_shell(
-            HISTORY_HTML,
+            "history.html",
             {"base": self.prefix, "hid": safe_hid, "sig": sig},
             allow_media=True,
         )
@@ -1781,6 +1780,3 @@ class HistoryWebMixin:
             return resp
         finally:
             media.close()
-
-
-HISTORY_HTML = load_text("history.html")

@@ -2800,6 +2800,33 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
                 self.assertEqual(r2.status, 304)
                 self.assertEqual(r2.headers.get("ETag"), etag)
 
+    async def test_tightened_webapp_cache_caps_and_share_draft_idle_expiry(self):
+        from bridge.webapp import favorites as fav_mod
+        from bridge.webapp import history as hist_mod
+        from bridge.webapp import media as media_mod
+        from bridge.webapp import moments as mom_mod
+
+        self.assertEqual(mom_mod._MOMENTS_MEDIA_CACHE_MAX_BYTES, 16 * 1024 * 1024)
+        self.assertEqual(mom_mod._MOMENT_SHARE_DRAFT_MAX_BYTES, 12 * 1024 * 1024)
+        self.assertEqual(fav_mod._FAV_MEDIA_CACHE_MAX_BYTES, 8 * 1024 * 1024)
+        self.assertEqual(hist_mod._HISTORY_STICKER_CACHE_MAX_BYTES, 4 * 1024 * 1024)
+        self.assertEqual(media_mod._AVATAR_CACHE_MAX, 256)
+
+        app = self.b.web_app
+        app._moments_share_drafts.clear()
+        app._moments_share_draft_bytes = 0
+        cover = b"\xff\xd8\xff\xe0" + b"a" * 500
+        did = app.create_moments_share_draft(url="https://example.com/share", title="Share", cover_bytes=cover)
+        draft = app._moments_share_drafts[did]
+        created = draft["createdAt"]
+        self.assertIsInstance(created, float)
+        self.assertEqual(app._moments_share_draft_bytes, len(cover))
+
+        app._last_web_access_at = created + 1850.0
+        await app.prune_idle_caches(idle_seconds=600.0, now=created + 1850.0)
+        self.assertNotIn(did, app._moments_share_drafts)
+        self.assertEqual(app._moments_share_draft_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

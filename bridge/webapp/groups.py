@@ -25,7 +25,6 @@ from ..groups import (
     group_error,
     op_outcome,
 )
-from ..web import load_text
 from ..wechat import WeChatError, is_group_id, is_wecom_group_id
 from .auth import (
     GROUP_PREFIX,
@@ -113,7 +112,7 @@ class GroupsWebMixin:
         safe_eid = eid if resolved is not None else ""
         init_tab = resolved[1] if resolved is not None else ""
         return render_miniapp_shell(
-            GROUP_HTML,
+            "group.html",
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -417,7 +416,8 @@ class GroupsWebMixin:
             )
 
         resolved = self._resolve_group_entry(eid)
-        assert resolved is not None
+        if resolved is None:
+            raise RuntimeError("Group entry unexpectedly unresolved after authorization")
         room, _ = resolved
         ticket = make_stable_handoff_ticket(f"g:{eid}", self.bridge.cfg.telegram.bot_token, ticket_in)
         action = str(payload.get("action") or "get").strip()
@@ -913,6 +913,3 @@ class GroupsWebMixin:
                 "X-Content-Type-Options": "nosniff",
             },
         )
-
-
-GROUP_HTML = load_text("group.html")

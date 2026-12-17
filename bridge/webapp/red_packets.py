@@ -15,7 +15,6 @@ from ..red_packets import (
     reconcile_red_packet_uncertain,
     red_packet_api_error,
 )
-from ..web import load_text
 from ..wechat import WeChatError, is_group_id
 from .auth import (
     RED_PACKET_PREFIX,
@@ -57,7 +56,7 @@ class RedPacketsWebMixin:
         resolved = self._resolve_red_packet_entry(eid)
         safe_eid = eid if resolved is not None else ""
         return render_miniapp_shell(
-            RED_PACKET_HTML,
+            "red_packet.html",
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -169,7 +168,8 @@ class RedPacketsWebMixin:
             )
 
         resolved = self._resolve_red_packet_entry(eid)
-        assert resolved is not None
+        if resolved is None:
+            raise RuntimeError("Red packet entry unexpectedly unresolved after authorization")
         wx_msg = str(resolved.get("wx_msg") or "").strip()
         thread_id = str(resolved.get("wx_thread") or "").strip()
         if not wx_msg:
@@ -330,7 +330,10 @@ class RedPacketsWebMixin:
                     open_res = await self.bridge.wx.open_red_packet(wx_msg)
                 except Exception as e:
                     if is_pre_send_open_error(e):
-                        assert isinstance(e, WeChatError)
+                        if not isinstance(e, WeChatError):
+                            raise RuntimeError(
+                                f"Expected WeChatError for pre-send open error, got {type(e).__name__}"
+                            ) from e
                         pre_send_err = e
                     else:
                         if isinstance(e, (*_POST_SEND_TRANSPORT_ERRORS, WeChatError, httpx.HTTPError)):
@@ -369,7 +372,8 @@ class RedPacketsWebMixin:
                     headers={"Cache-Control": "no-store"},
                 )
 
-            assert open_res is not None
+            if open_res is None:
+                raise RuntimeError("Red packet open result unexpectedly missing")
             open_res, _, thread_id = await self._enrich_red_packet_meta(open_res, wx_msg, thread_id)
             self._remember_red_packet_avatars(eid, thread_id, open_res)
 
@@ -415,6 +419,3 @@ class RedPacketsWebMixin:
             return web.Response(status=404, text="not found")
         raw, content_type = got
         return cached_binary_response(request, raw, content_type, cache_control="private, max-age=300")
-
-
-RED_PACKET_HTML = load_text("red_packet.html")

@@ -8,7 +8,6 @@ import httpx
 from aiohttp import web
 
 from ..emojis import replace_wx_emojis
-from ..web import load_text
 from ..wechat import WeChatError
 from .auth import (
     ME_PREFIX,
@@ -242,7 +241,7 @@ class MeWebMixin:
         if safe_eid:
             self._prewarm_own_hero()
         return render_miniapp_shell(
-            ME_HTML,
+            "me.html",
             {"base": self.prefix, "eid": safe_eid, "sig": sig},
         )
 
@@ -374,7 +373,8 @@ class MeWebMixin:
             )
             if read_err is not None:
                 return read_err
-            assert raw is not None
+            if raw is None:
+                raise RuntimeError("Uploaded avatar payload unexpectedly missing")
             mime = _sniff_upload_image_mime(raw)
             if mime is None:
                 return web.json_response(
@@ -466,7 +466,8 @@ class MeWebMixin:
             )
             if read_err is not None:
                 return read_err
-            assert raw is not None
+            if raw is None:
+                raise RuntimeError("Uploaded cover payload unexpectedly missing")
             mime = _sniff_upload_image_mime(raw)
             if mime is None:
                 return web.json_response(
@@ -559,6 +560,3 @@ class MeWebMixin:
 
     async def _me_qr_reset(self, request: web.Request) -> web.Response:
         return await self._me_qr_response(request, reset=True)
-
-
-ME_HTML = load_text("me.html")

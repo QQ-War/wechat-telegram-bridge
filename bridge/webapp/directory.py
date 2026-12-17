@@ -19,7 +19,6 @@ from ..emojis import replace_wx_emojis
 from ..formatting import _is_official_account, _is_openim
 from ..groups import NAME_MAX_BYTES, PICK_MAX, _SYSTEM_IDS, _api_error, op_outcome
 from ..labels import validate_label_name
-from ..web import load_text
 from ..wechat import OP_OK, WeChatError, is_group_id, is_wecom_group_id
 from .auth import (
     DIRECTORY_PREFIX,
@@ -634,7 +633,7 @@ class DirectoryWebMixin:
         resolved = self._resolve_directory_entry(eid)
         safe_eid = resolved or ""
         return render_miniapp_shell(
-            DIRECTORY_HTML,
+            "directory.html",
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -1913,6 +1912,3 @@ class DirectoryWebMixin:
             status = 403 if e.status == 403 else (404 if e.status == 404 else 502)
             msg = friendly(e.code) if e.code != _api_error(e) else _api_error(e)
             return web.json_response({"error": msg}, status=status)
-
-
-DIRECTORY_HTML = load_text("directory.html")

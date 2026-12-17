@@ -374,6 +374,66 @@ class ReaderWebTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("第 2 次抓取", t3)
             self.assertEqual(calls, 2)
 
+    async def test_article_fetcher_close_if_idle_and_lazy_reader_templates(self):
+        from bridge import embed as E
+        from bridge import web as web_assets
+
+        created: list[object] = []
+
+        class FakeCurlSession:
+            def __init__(self, **kw):
+                self.closed = False
+                created.append(self)
+
+            async def close(self):
+                self.closed = True
+
+        async def fake_fetch(url, session, *, uses_curl):
+            return A.Article(url=url, title="ok")
+
+        with mock.patch.object(A, "_CurlAsyncSession", FakeCurlSession), \
+             mock.patch.object(A, "_fetch_with_session", side_effect=fake_fetch):
+            fetcher = A.ArticleFetcher(idle_timeout=0.0)
+            self.assertFalse(await fetcher.close_if_idle(max_idle=300.0))
+
+            await fetcher.fetch(NOTE_URL)
+            self.assertEqual(len(created), 1)
+            self.assertEqual(fetcher._active_requests, 0)
+            self.assertGreater(fetcher._last_used, 0.0)
+
+            # Not idle long enough -> stays open
+            self.assertFalse(await fetcher.close_if_idle(max_idle=300.0, now=fetcher._last_used + 100.0))
+            self.assertFalse(created[0].closed)
+
+            # Active request in flight -> stays open even when past max_idle
+            fetcher._active_requests = 1
+            self.assertFalse(await fetcher.close_if_idle(max_idle=300.0, now=fetcher._last_used + 400.0))
+            self.assertFalse(created[0].closed)
+            fetcher._active_requests = 0
+
+            # Idle past threshold -> closed & cleared
+            self.assertTrue(await fetcher.close_if_idle(max_idle=300.0, now=fetcher._last_used + 400.0))
+            self.assertTrue(created[0].closed)
+            self.assertIsNone(fetcher._session)
+            self.assertFalse(await fetcher.close_if_idle(max_idle=300.0, now=fetcher._last_used + 500.0))
+
+            # Next fetch lazily recreates the session
+            await fetcher.fetch(NOTE_URL)
+            self.assertEqual(len(created), 2)
+            self.assertFalse(created[1].closed)
+            await fetcher.close()
+            self.assertTrue(created[1].closed)
+
+        # Lazy template rendering works cleanly after cache clears
+        web_assets.clear_web_cache()
+        self.assertEqual(web_assets.web_cache_bytes(), 0)
+        self.assertIn("hello", A.render_page(A.Article(url=NOTE_URL, title="hello", content="<p>body</p>"), nonce="n1"))
+        self.assertIn("location.replace", A.render_redirect_page(NOTE_URL, nonce="n2"))
+        self.assertIn("player.bilibili.com", E.render_player("https://player.bilibili.com/player.html?bvid=BV1", title="v", nonce="n3"))
+        self.assertGreater(web_assets.web_cache_bytes(), 0)
+        web_assets.clear_web_cache()
+        self.assertEqual(web_assets.web_cache_bytes(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

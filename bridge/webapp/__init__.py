@@ -42,13 +42,11 @@ from .calls import (
     MEDIA_CLOSE_GRACE_SECONDS,
     MEDIA_ERRORS,
     OUTGOING_CONNECT_TIMEOUT_SECONDS,
-    PAGE_HTML,
     SILENT_MIC_PEAK_THRESHOLD,
     TX_BACKLOG_HARD_MS,
     TX_BACKLOG_SOFT_MS,
     TX_QUIET_PEAK,
     VIDEO_WS_MAX_BUFFER,
-    WORKLET_JS,
     WXV1_HEADER_STRUCT,
     WXV1_MAGIC,
     CallActionError,
@@ -57,34 +55,23 @@ from .calls import (
     decode_wxv1_frame,
     encode_wxv1_frame,
 )
-from .contacts import CONTACT_HTML
-from .directory import DIRECTORY_HTML
-from .favorites import FAVORITES_HTML
-from .groups import GROUP_HTML
-from .history import HISTORY_HTML
-from .moments import MOMENTS_HTML
 from .server import WebApp
 
 __all__ = [
     "AUDIO_CHECK_SECONDS",
     "CALL_ERRORS",
     "CONNECT_TIMEOUT_SECONDS",
-    "CONTACT_HTML",
     "CONTACT_PREFIX",
     "CallActionError",
     "CallPending",
     "CallSession",
     "DETACH_GRACE_SECONDS",
     "DIAL_REQUEST_TTL",
-    "DIRECTORY_HTML",
     "DIRECTORY_PREFIX",
     "ENDING_MEDIA_GRACE_SECONDS",
-    "FAVORITES_HTML",
     "FAVORITES_PREFIX",
-    "GROUP_HTML",
     "GROUP_PREFIX",
     "HANDOFF_TICKET_TTL",
-    "HISTORY_HTML",
     "HISTORY_PREFIX",
     "INIT_DATA_MAX_AGE",
     "INITIAL_KEYFRAME_WAIT_SECONDS",
@@ -94,17 +81,14 @@ __all__ = [
     "MAX_VIDEO_FRAME",
     "MEDIA_CLOSE_GRACE_SECONDS",
     "MEDIA_ERRORS",
-    "MOMENTS_HTML",
     "MOMENTS_PREFIX",
     "OUTGOING_CONNECT_TIMEOUT_SECONDS",
-    "PAGE_HTML",
     "READER_PREFIX",
     "SILENT_MIC_PEAK_THRESHOLD",
     "TX_BACKLOG_HARD_MS",
     "TX_BACKLOG_SOFT_MS",
     "TX_QUIET_PEAK",
     "VIDEO_WS_MAX_BUFFER",
-    "WORKLET_JS",
     "WXV1_HEADER_STRUCT",
     "WXV1_MAGIC",
     "WebApp",

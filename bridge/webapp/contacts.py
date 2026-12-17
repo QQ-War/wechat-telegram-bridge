@@ -28,7 +28,6 @@ from ..contacts import (
 from ..emojis import replace_wx_emojis
 from ..formatting import _is_official_account, _is_openim
 from ..labels import _sort_labels, validate_label_name
-from ..web import load_text
 from ..wechat import OP_OK, WeChatError, is_group_id
 from .auth import (
     CONTACT_PREFIX,
@@ -124,7 +123,7 @@ class ContactsWebMixin:
         safe_eid = eid if resolved is not None else ""
         init_tab = resolved[1] if resolved is not None else ""
         return render_miniapp_shell(
-            CONTACT_HTML,
+            "contact.html",
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -594,7 +593,8 @@ class ContactsWebMixin:
             )
 
         resolved = self._resolve_contact_entry(eid)
-        assert resolved is not None
+        if resolved is None:
+            raise RuntimeError("Contact entry unexpectedly unresolved after authorization")
         wx_id, _ = resolved
         ticket = make_stable_handoff_ticket(f"c:{eid}", self.bridge.cfg.telegram.bot_token, ticket_in)
         use_signed = should_sign_inapp_nav(init_data, sig_in, self.bridge.cfg.telegram.bot_token)
@@ -1587,6 +1587,3 @@ class ContactsWebMixin:
             return web.Response(status=404, text="not found")
         raw, content_type = got
         return cached_binary_response(request, raw, content_type, cache_control="private, max-age=300")
-
-
-CONTACT_HTML = load_text("contact.html")

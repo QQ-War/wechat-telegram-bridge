@@ -37,7 +37,6 @@ from ..favorites import (
 )
 from ..favorites import _fmt_bytes as _fmt_fav_bytes
 from ..formatting import MEDIA_REASONS
-from ..web import load_text
 from ..wechat import Media, WeChatError, is_group_id, select_streamable_video_asset
 from .auth import (
     FAVORITES_PREFIX,
@@ -79,7 +78,7 @@ _FAV_PREVIEW_CACHE_MAX = 256
 _FAV_PREVIEW_HYDRATE_MAX = 16
 _FAV_NOTE_HTML_CACHE_MAX = 64
 _FAV_MEDIA_CACHE_MAX_ITEMS = 64
-_FAV_MEDIA_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_FAV_MEDIA_CACHE_MAX_BYTES = 8 * 1024 * 1024
 _FAV_MEDIA_CACHE_ITEM_MAX_BYTES = 2 * 1024 * 1024
 _FAV_MEDIA_CACHE_TTL = 600.0
 _FAV_MEDIA_DOWNLOAD_MAX_BYTES = 250 * 1024 * 1024
@@ -176,7 +175,7 @@ class FavoritesWebMixin:
         safe_eid = eid if resolved is not None else ""
         init_fid, init_tag, init_type = resolved if resolved is not None else (None, None, "")
         return render_miniapp_shell(
-            FAVORITES_HTML,
+            "favorites.html",
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -2121,6 +2120,3 @@ class FavoritesWebMixin:
             as_download=as_download,
             cache_key=cache_key,
         )
-
-
-FAVORITES_HTML = load_text("favorites.html")

@@ -12,6 +12,8 @@ from urllib.parse import parse_qsl
 
 from aiohttp import web
 
+from ..web import load_bytes
+
 INIT_DATA_MAX_AGE = 24 * 3600
 INIT_DATA_FUTURE_SKEW = 60.0
 HANDOFF_TICKET_TTL = 1800.0
@@ -230,19 +232,26 @@ async def read_json_payload(
 
 
 def render_miniapp_shell(
-    html_template: str,
+    template: str | bytes,
     cfg: dict,
     *,
     allow_media: bool = False,
 ) -> web.Response:
-    """Render a Mini App HTML shell with per-request CSP nonce, escaped config JSON, and framing protection."""
+    """Render a Mini App HTML shell directly on UTF-8 bytes with per-request CSP nonce and escaped config JSON."""
+    if isinstance(template, bytes):
+        raw = template
+    elif "<" in template or "\n" in template:
+        raw = template.encode("utf-8")
+    else:
+        raw = load_bytes(template)
     nonce = secrets.token_urlsafe(12)
-    cfg_json = (
+    cfg_bytes = (
         json.dumps(cfg, ensure_ascii=False)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
+        .encode("utf-8")
     )
-    body = html_template.replace("__NONCE__", nonce).replace("__CFG__", cfg_json)
+    body = raw.replace(b"__NONCE__", nonce.encode("ascii")).replace(b"__CFG__", cfg_bytes)
     media_part = "media-src 'self' blob:; " if allow_media else ""
     csp = (
         "default-src 'none'; "
@@ -256,7 +265,7 @@ def render_miniapp_shell(
         f"{_MINIAPP_FRAME_ANCESTORS}"
     )
     return web.Response(
-        text=body,
+        body=body,
         content_type="text/html",
         charset="utf-8",
         headers={

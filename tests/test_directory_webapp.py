@@ -1953,6 +1953,174 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             err = await r.json()
         self.assertIn("过大", err["error"])
 
+    async def test_lazy_utf8_template_cache_bounded_and_all_shells_render(self):
+        import subprocess
+        import sys
+        from bridge import web as web_assets
+
+        # 1) Fresh import of bridge.webapp.server caches 0 HTML/JS templates at startup
+        code = (
+            "import bridge.webapp.server, bridge.web as w\n"
+            "if hasattr(w.load_text, 'cache_info'):\n"
+            "    raise SystemExit('load_text must not be permanently lru_cached')\n"
+            "if len(w._WEB_BYTES_CACHE) != 0:\n"
+            "    raise SystemExit(f'expected 0 cached templates, got {len(w._WEB_BYTES_CACHE)}')\n"
+            "if w.web_cache_bytes() != 0:\n"
+            "    raise SystemExit(f'expected 0 cached bytes, got {w.web_cache_bytes()}')\n"
+        )
+        res = subprocess.run([sys.executable, "-OO", "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+        # 2) Serving every Mini App shell + call page + worklet renders valid UTF-8 with CSP nonce & bounded byte cache
+        web_assets.clear_web_cache()
+        self.assertEqual(web_assets.web_cache_bytes(), 0)
+        paths = (
+            "/",
+            "/worklet.js",
+            "/history/12345678",
+            "/moments/feed",
+            "/favorites/all",
+            f"/contact/{FRIEND_A}",
+            f"/group/{ROOM_SAVED}",
+            "/directory/main",
+            "/red-packet/12345678",
+            "/me/self",
+        )
+        for path in paths:
+            async with self.http.get(f"{self.base}{path}") as r:
+                self.assertEqual(r.status, 200, path)
+                body = await r.text()
+                self.assertTrue(body, path)
+                if path == "/worklet.js":
+                    self.assertIn("registerProcessor", body)
+                else:
+                    csp = r.headers.get("Content-Security-Policy", "")
+                    self.assertIn("script-src 'nonce-", csp, path)
+                    self.assertNotIn("__NONCE__", body, path)
+                    self.assertNotIn("__CFG__", body, path)
+                    self.assertNotIn("__WORKLET__", body, path)
+            self.assertLessEqual(len(web_assets._WEB_BYTES_CACHE), web_assets._WEB_BYTES_CACHE_MAX_ITEMS)
+            self.assertLessEqual(web_assets.web_cache_bytes(), web_assets._WEB_BYTES_CACHE_MAX_BYTES)
+
+        self.assertGreater(web_assets.web_cache_bytes(), 0)
+        web_assets.clear_web_cache()
+        self.assertEqual(len(web_assets._WEB_BYTES_CACHE), 0)
+        self.assertEqual(web_assets.web_cache_bytes(), 0)
+
+    async def test_idle_cache_sweeper_evicts_caches_and_respects_active_calls_and_healthz(self):
+        from unittest.mock import patch
+        from bridge import web as web_assets
+        from bridge.webapp import server as srv_mod
+
+        app = self.b.web_app
+        app._last_web_access_at = 0.0
+
+        # /healthz must not refresh _last_web_access_at
+        async with self.http.get(f"{self.base}/healthz") as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(app._last_web_access_at, 0.0)
+
+        # Normal Mini App requests refresh _last_web_access_at
+        async with self.http.get(f"{self.base}/directory/main") as r:
+            self.assertEqual(r.status, 200)
+        access_ts = app._last_web_access_at
+        self.assertGreater(access_ts, 0.0)
+        self.assertGreater(web_assets.web_cache_bytes(), 0)
+
+        # Populate hot + expired entries across WebApp caches
+        app._moments_media_cache[("p1", 0, "full")] = (b"m" * 1024, "image/jpeg", '"e1"', access_ts + 1800.0)
+        app._moments_media_cache_bytes = 1024
+        app._fav_media_cache[(1, "d1", "full")] = (b"f" * 2048, "image/png", "a.png", access_ts)
+        app._fav_media_cache_bytes = 2048
+        app._history_sticker_cache["s_live"] = (b"s" * 512, "image/gif", access_ts + 600.0)
+        app._history_sticker_cache["s_old"] = (b"x" * 256, "image/gif", access_ts - 1.0)
+        app._history_sticker_cache_bytes = 768
+        app._fav_note_html_cache[(1, 1)] = {"html": "<p>ok</p>"}
+        app._fav_note_full_text[1] = (1, "note")
+        app._fav_preview_cache[(1, 1)] = {"title": "preview"}
+        app._avatar_cache["wxid_live"] = (b"a" * 64, "image/jpeg", access_ts + 600.0)
+        app._avatar_cache["wxid_old"] = (b"b" * 64, "image/jpeg", access_ts - 1.0)
+        app._avatar_missing["wxid_miss_old"] = access_ts - 1.0
+        app._contact_cache["wxid_c_old"] = ({"id": "wxid_c_old"}, access_ts - 400.0)
+        app._group_cache["g_old@chatroom"] = (({}, [], False), access_ts - 400.0)
+        app._group_meta_cache["gm_old@chatroom"] = ({"isInGroup": True}, "1", access_ts - 4000.0)
+        draft_old = app.create_moments_share_draft(
+            url="https://example.com/old", title="old", cover_bytes=b"\xff\xd8\xff\xe0" + b"1" * 100,
+        )
+        draft_fresh = app.create_moments_share_draft(
+            url="https://example.com/new", title="new", cover_bytes=b"\xff\xd8\xff\xe0" + b"2" * 100,
+        )
+        app._moments_share_drafts[draft_old]["createdAt"] = access_ts - 2000.0
+        app._moments_share_drafts[draft_fresh]["createdAt"] = access_ts
+
+        class FakeSession:
+            def __init__(self):
+                self.closed = False
+
+            async def close(self):
+                self.closed = True
+
+        fake_sess = FakeSession()
+        app.article_fetcher._session = fake_sess
+        app.article_fetcher._last_used = access_ts
+        app.article_fetcher._active_requests = 0
+
+        # 1) While active (just accessed), only expired TTL entries & expired drafts are evicted
+        with patch.object(srv_mod, "schedule_trim_memory") as trim_mock:
+            evicted = await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 10.0)
+        self.assertTrue(evicted)
+        self.assertNotIn("s_old", app._history_sticker_cache)
+        self.assertIn("s_live", app._history_sticker_cache)
+        self.assertEqual(app._history_sticker_cache_bytes, 512)
+        self.assertNotIn("wxid_old", app._avatar_cache)
+        self.assertIn("wxid_live", app._avatar_cache)
+        self.assertNotIn("wxid_miss_old", app._avatar_missing)
+        self.assertNotIn("wxid_c_old", app._contact_cache)
+        self.assertNotIn("g_old@chatroom", app._group_cache)
+        self.assertNotIn("gm_old@chatroom", app._group_meta_cache)
+        self.assertNotIn(draft_old, app._moments_share_drafts)
+        self.assertIn(draft_fresh, app._moments_share_drafts)
+        self.assertEqual(app._moments_share_draft_bytes, 104)
+        self.assertIn(("p1", 0, "full"), app._moments_media_cache)
+        self.assertFalse(fake_sess.closed)
+        self.assertGreater(web_assets.web_cache_bytes(), 0)
+        trim_mock.assert_called_once()
+
+        # 2) Active call session blocks idle cache wipe even past idle_seconds
+        app.sessions["active-call"] = object()  # type: ignore[assignment]
+        try:
+            with patch.object(srv_mod, "schedule_trim_memory"):
+                await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 700.0)
+            self.assertIn(("p1", 0, "full"), app._moments_media_cache)
+            self.assertFalse(fake_sess.closed)
+            self.assertGreater(web_assets.web_cache_bytes(), 0)
+        finally:
+            app.sessions.pop("active-call", None)
+
+        # 3) Once idle with no active calls, all heavy caches + web template bytes + idle fetcher + shrink_memory run
+        shrink_calls: list[int] = []
+        with (
+            patch.object(srv_mod, "schedule_trim_memory") as trim_idle,
+            patch.object(self.b.store, "shrink_memory", create=True, side_effect=lambda: shrink_calls.append(1)),
+        ):
+            evicted_idle = await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 700.0)
+        self.assertTrue(evicted_idle)
+        self.assertEqual(len(app._moments_media_cache), 0)
+        self.assertEqual(app._moments_media_cache_bytes, 0)
+        self.assertEqual(len(app._fav_media_cache), 0)
+        self.assertEqual(app._fav_media_cache_bytes, 0)
+        self.assertEqual(len(app._history_sticker_cache), 0)
+        self.assertEqual(app._history_sticker_cache_bytes, 0)
+        self.assertEqual(len(app._fav_note_html_cache), 0)
+        self.assertEqual(len(app._fav_note_full_text), 0)
+        self.assertEqual(len(app._fav_preview_cache), 0)
+        self.assertEqual(len(app._avatar_cache), 0)
+        self.assertEqual(web_assets.web_cache_bytes(), 0)
+        self.assertTrue(fake_sess.closed)
+        self.assertIsNone(app.article_fetcher._session)
+        self.assertEqual(shrink_calls, [1])
+        trim_idle.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

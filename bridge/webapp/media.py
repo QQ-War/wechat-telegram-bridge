@@ -19,7 +19,7 @@ from ..wechat import WeChatError, is_group_id, is_wecom_group_id
 log = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$")
-_AVATAR_CACHE_MAX = 512
+_AVATAR_CACHE_MAX = 256
 _AVATAR_CACHE_TTL = 600.0
 _OWN_AVATAR_CACHE_TTL = 3600.0
 _AVATAR_NEGATIVE_MAX = 10000

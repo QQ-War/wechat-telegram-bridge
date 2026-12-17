@@ -20,7 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from .mem import maybe_trim_memory
-from .web import load_text
+from .web import load_bytes
 
 _UNSET = object()
 _CurlAsyncSession: Any = _UNSET
@@ -132,7 +132,8 @@ class ArticleFetcher:
         self._sem: asyncio.Semaphore | None = None
         self._session: Any = None
         self._uses_curl = False
-        self._active_fetches = 0
+        self._active_requests = 0
+        self._last_used: float = 0.0
         self._idle_handle: asyncio.TimerHandle | None = None
         self._idle_close_task: asyncio.Task | None = None
 
@@ -143,7 +144,7 @@ class ArticleFetcher:
 
     def _schedule_idle_close(self) -> None:
         self._cancel_idle_close()
-        if self._idle_timeout <= 0 or self._session is None or self._active_fetches > 0:
+        if self._idle_timeout <= 0 or self._session is None or self._active_requests > 0:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -153,7 +154,7 @@ class ArticleFetcher:
 
     def _on_idle_timeout(self) -> None:
         self._idle_handle = None
-        if self._active_fetches > 0 or self._session is None:
+        if self._active_requests > 0 or self._session is None:
             return
         self._idle_close_task = asyncio.create_task(self._close_on_idle())
 
@@ -188,7 +189,8 @@ class ArticleFetcher:
 
     async def fetch(self, url: str) -> Article:
         self._cancel_idle_close()
-        self._active_fetches += 1
+        self._active_requests += 1
+        self._last_used = time.monotonic()
         try:
             if self._idle_close_task is not None and not self._idle_close_task.done():
                 await self._idle_close_task
@@ -198,9 +200,26 @@ class ArticleFetcher:
                 session, uses_curl = self._ensure_session()
                 return await _fetch_with_session(url, session, uses_curl=uses_curl)
         finally:
-            self._active_fetches -= 1
-            if self._active_fetches == 0:
+            self._active_requests -= 1
+            self._last_used = time.monotonic()
+            if self._active_requests == 0:
                 self._schedule_idle_close()
+
+    async def close_if_idle(self, max_idle: float = 300.0, *, now: float | None = None) -> bool:
+        """Close the cached curl_cffi / httpx session if idle for at least `max_idle` seconds."""
+        if self._session is None or self._active_requests > 0:
+            return False
+        cur = time.monotonic() if now is None else now
+        if self._last_used > 0.0 and (cur - self._last_used) < max_idle:
+            return False
+        self._cancel_idle_close()
+        task = self._idle_close_task
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            await task
+        if self._session is None:
+            return True
+        await self._close_session()
+        return True
 
     async def _close_session(self) -> None:
         if self._session is None:
@@ -351,7 +370,7 @@ def render_page(article: Article | None, *, error: str = "", source_url: str = "
         "__NONCE__": html.escape(nonce, quote=True),
         "__BODY__": body,
     }
-    return _READER_TMPL_RE.sub(lambda m: values[m.group(0)], READER_HTML)
+    return _READER_TMPL_RE.sub(lambda m: values[m.group(0)], load_bytes("reader.html").decode("utf-8"))
 
 
 def render_redirect_page(source_url: str, *, reason: str = "", retry_url: str = "", nonce: str = "",
@@ -373,8 +392,4 @@ def render_redirect_page(source_url: str, *, reason: str = "", retry_url: str = 
         "__OPEN__": open_btn,
         "__NONCE__": html.escape(nonce, quote=True),
     }
-    return _REDIRECT_TMPL_RE.sub(lambda m: values[m.group(0)], REDIRECT_HTML)
-
-
-READER_HTML = load_text("reader.html")
-REDIRECT_HTML = load_text("redirect.html")
+    return _REDIRECT_TMPL_RE.sub(lambda m: values[m.group(0)], load_bytes("redirect.html").decode("utf-8"))

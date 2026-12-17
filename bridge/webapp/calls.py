@@ -15,7 +15,7 @@ from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
 
-from ..web import load_text
+from ..web import load_bytes
 from ..wechat import (
     WXCM_KIND_H264,
     WXCM_KIND_H265,
@@ -1617,7 +1617,7 @@ class CallsWebMixin:
 
     async def _worklet(self, request: web.Request) -> web.Response:
         return web.Response(
-            text=WORKLET_JS,
+            body=load_bytes("worklet.js"),
             content_type="application/javascript",
             charset="utf-8",
             headers={
@@ -1629,14 +1629,16 @@ class CallsWebMixin:
 
     def _call_page_response(self) -> web.Response:
         nonce = secrets.token_urlsafe(12)
-        cfg = json.dumps({"base": self.prefix}, ensure_ascii=False)
+        cfg_bytes = json.dumps({"base": self.prefix}, ensure_ascii=False).encode("utf-8")
+        worklet_json_bytes = json.dumps(load_bytes("worklet.js").decode("utf-8")).encode("utf-8")
         html_body = (
-            PAGE_HTML.replace("__NONCE__", nonce)
-            .replace("__CFG__", cfg)
-            .replace("__WORKLET__", json.dumps(WORKLET_JS))
+            load_bytes("call.html")
+            .replace(b"__NONCE__", nonce.encode("ascii"))
+            .replace(b"__CFG__", cfg_bytes)
+            .replace(b"__WORKLET__", worklet_json_bytes)
         )
         return web.Response(
-            text=html_body,
+            body=html_body,
             content_type="text/html", charset="utf-8",
             headers={
                 "Cache-Control": "no-store",
@@ -1882,9 +1884,3 @@ async def _safe_send(ws: web.WebSocketResponse, obj: dict) -> None:
         await ws.send_json(obj)
     except (ConnectionError, RuntimeError):
         pass
-
-
-# AudioWorklet: captures the microphone, downsamples it to the call rate in 20 ms PCM16 frames, and plays every
-# receive track from its own jitter buffer (resampled to the device rate and mixed).
-WORKLET_JS = load_text("worklet.js")
-PAGE_HTML = load_text("call.html")
