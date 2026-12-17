@@ -7,7 +7,7 @@
 **基于 MTProto 协议与 Telegram Mini App 的私有化微信 ↔ Telegram 双向桥接**
 
 <p>
-  <a href="https://github.com/SpeedupMaster/wechat-telegram-bridge/releases"><img src="https://img.shields.io/badge/version-v1.16.1-07c160?style=flat-square" alt="Version v1.16.1" /></a>
+  <a href="https://github.com/SpeedupMaster/wechat-telegram-bridge/releases"><img src="https://img.shields.io/badge/version-v1.16.2-07c160?style=flat-square" alt="Version v1.16.2" /></a>
   <img src="https://img.shields.io/badge/Protocol-Telethon_MTProto-2481cc?style=flat-square" alt="Telethon MTProto" />
   <img src="https://img.shields.io/badge/Telegram-8--in--1_Mini_App-6366f1?style=flat-square" alt="Telegram Mini App" />
   <img src="https://img.shields.io/badge/Python-3.11+-3776ab?style=flat-square" alt="Python 3.11+" />
