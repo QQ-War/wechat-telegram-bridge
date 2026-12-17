@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import functools
 import inspect
 import io
 import logging
@@ -2355,7 +2356,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     async def _convert_voice_media(media: Media) -> tuple[Media, tuple[int, bytes] | None]:
         if media.mime != "audio/wav":
             return media, None
-        voice_meta = wav_voice_meta(media.data, path=media.path)
+        voice_meta = (
+            await asyncio.to_thread(wav_voice_meta, media.data, path=media.path)
+            if media.path is not None
+            else wav_voice_meta(media.data)
+        )
         ogg = await (wav_to_ogg(path=media.path) if media.path is not None else wav_to_ogg(media.data))
         if ogg:
             media.close()
@@ -3301,9 +3306,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 sticker = None
                 wxgf_still_err: str | None = None
                 if is_sticker and isinstance(send_media, Media):
+                    sticker_cache = getattr(self, "sticker_cache", None)
                     raw_sticker = await _read_media_bytes(send_media)
                     sticker = await stickers.run_in_media_executor(
-                        stickers.from_wechat_sticker, raw_sticker, send_media.mime
+                        functools.partial(stickers.from_wechat_sticker, cache=sticker_cache),
+                        raw_sticker, send_media.mime,
                     )
                     if sticker is None and send_media.mime == "image/x-wxgf":
                         # The original wxgf could not be decoded: use agent-wechat's still preview instead.
@@ -3313,7 +3320,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             send_media = still
                             still_bytes = await _read_media_bytes(send_media)
                             sticker = await stickers.run_in_media_executor(
-                                stickers.from_wechat_sticker, still_bytes, send_media.mime
+                                functools.partial(stickers.from_wechat_sticker, cache=sticker_cache),
+                                still_bytes, send_media.mime,
                             )
                         else:
                             if isinstance(still, Media):

@@ -939,6 +939,66 @@ class CoreDbOptimizationTests(unittest.IsolatedAsyncioTestCase):
             await self.b.forward_to_tg(-500, thread, msg)
         self.assertEqual(spy_parse.call_count, 1)
 
+    async def test_wx_sticker_forward_uses_bridge_sticker_cache(self):
+        import io
+        from PIL import Image
+
+        buf = io.BytesIO()
+        Image.new("RGBA", (64, 64), (20, 140, 220, 255)).save(buf, "PNG")
+        png_bytes = buf.getvalue()
+
+        async def fake_dl(_msg, _cap, **_kw):
+            return Media(png_bytes, "image/png", "sticker.png")
+
+        self.b.wx.download_media = fake_dl
+        thread = {"id": "wxid_bob", "kind": "direct", "displayName": "Bob"}
+        msg1 = {"id": "st_c1", "threadId": "wxid_bob", "serverId": "9101", "direction": "incoming", "type": 47}
+        msg2 = {"id": "st_c2", "threadId": "wxid_bob", "serverId": "9102", "direction": "incoming", "type": 47}
+
+        with mock.patch.object(
+            stickers, "wechat_image_to_tg_webp", wraps=stickers.wechat_image_to_tg_webp
+        ) as encode_spy:
+            ok1 = await self.b.forward_to_tg(-500, thread, msg1)
+            ok2 = await self.b.forward_to_tg(-500, thread, msg2)
+
+        self.assertTrue(ok1)
+        self.assertTrue(ok2)
+        self.assertEqual(len(self.b.bot.sent), 2)
+        self.assertEqual(encode_spy.call_count, 1)
+
+    async def test_convert_voice_media_offloads_disk_wav_voice_meta(self):
+        import threading
+        import wave
+
+        main_tid = threading.get_ident()
+        meta_tids: list[int] = []
+        orig_meta = core.wav_voice_meta
+
+        def spy_meta(data: bytes = b"", *, path=None):
+            meta_tids.append(threading.get_ident())
+            return orig_meta(data, path=path)
+
+        wav_dir = Path(self.tmp.name) / "wav_sub"
+        wav_dir.mkdir(exist_ok=True)
+        wav_path = wav_dir / "disk_voice.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(8000)
+            wf.writeframes(b"\x00\x10" * 8000)
+
+        media = Media(b"", "audio/wav", "disk_voice.wav", path=str(wav_path))
+        try:
+            with mock.patch.object(core, "wav_voice_meta", side_effect=spy_meta), \
+                 mock.patch.object(core, "wav_to_ogg", return_value=b"OggS" + b"\x00" * 16):
+                out_media, vmeta = await core.Bridge._convert_voice_media(media)
+            self.assertEqual(out_media.mime, "audio/ogg")
+            self.assertIsNotNone(vmeta)
+            self.assertEqual(len(meta_tids), 1)
+            self.assertNotEqual(meta_tids[0], main_tid)
+        finally:
+            media.close()
+
 
 if __name__ == "__main__":
     unittest.main()
