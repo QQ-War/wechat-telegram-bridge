@@ -60,6 +60,39 @@ class OwnProfileClientTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await wx.http.aclose()
 
+    async def test_own_cover_get_and_upload_contract(self):
+        daemon = FakeDaemon()
+        wx = WeChatClient("http://daemon", "secret-token", account=ACC, poll_initial_delay=0.0)
+        await wx.http.aclose()
+        wx.http = httpx.AsyncClient(
+            base_url="http://daemon/v1/",
+            transport=httpx.MockTransport(daemon.handler),
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        try:
+            # 404 own_cover_not_set -> None
+            self.assertIsNone(await wx.own_cover())
+
+            jpeg = b"\xff\xd8\xff\xe0" + b"cover-bytes"
+            updated = await wx.upload_own_cover(jpeg, content_type="image/jpeg", offset=-0.35)
+            self.assertTrue(updated["cover"]["available"])
+            self.assertEqual(updated["cover"]["offset"], -3500)
+            self.assertEqual(updated["cover"]["revision"], "rev-1")
+            self.assertEqual(daemon.cover_uploads, [(jpeg, "image/jpeg", "-0.35")])
+
+            got = await wx.own_cover()
+            self.assertEqual(got, (jpeg, "image/jpeg"))
+
+            # own_avatar: 404 own_avatar_not_set -> None; when set -> (bytes, mime)
+            daemon.own_avatar_missing = True
+            self.assertIsNone(await wx.own_avatar())
+            daemon.own_avatar_missing = False
+            av_png = b"\x89PNG\r\n\x1a\n" + b"own-avatar-bytes"
+            daemon.own_avatar = (av_png, "image/png")
+            self.assertEqual(await wx.own_avatar(), (av_png, "image/png"))
+        finally:
+            await wx.http.aclose()
+
 
 class SelfWxidResolutionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

@@ -107,6 +107,11 @@ class WebApp(
         self._moments_media_inflight: dict[tuple[str, int, str], asyncio.Task] = {}
         self._moments_prewarm_sem: asyncio.Semaphore = asyncio.Semaphore(4)
         self._moments_share_drafts: OrderedDict[str, dict] = OrderedDict()
+        self._own_avatar_cache: tuple[str, str, bytes, str, float] | None = None
+        self._own_avatar_inflight: dict[tuple[str, str], asyncio.Task] = {}
+        self._own_cover_cache: tuple[str, str, bytes, str, float] | None = None
+        self._own_cover_inflight: dict[tuple[str, str], asyncio.Task] = {}
+        self._own_hero_prewarm_task: asyncio.Task | None = None
         self._fav_note_summary_cache: OrderedDict[tuple[int, int], str] = OrderedDict()
         self._fav_note_full_text: OrderedDict[int, tuple[int, str]] = OrderedDict()
         self._fav_allowed_items: OrderedDict[str, dict[tuple[int, str], dict]] = OrderedDict()
@@ -163,6 +168,8 @@ class WebApp(
         app.router.add_post(p + "/moments/{eid}/upload", self._moments_upload)
         app.router.add_get(p + "/moments/{eid}/avatar/{uid}", self._moments_avatar)
         app.router.add_get(p + "/moments/{eid}/media/{pid}/{index}", self._moments_media)
+        app.router.add_get(p + "/moments/{eid}/cover", self._moments_cover)
+        app.router.add_post(p + "/moments/{eid}/cover", self._moments_set_cover)
         app.router.add_get(p + "/moments/{eid}/draft-cover/{did}", self._moments_draft_cover)
         app.router.add_get(p + "/favorites/{eid}", self._favorites_page)
         app.router.add_post(p + "/favorites/{eid}/data", self._favorites_data)
@@ -208,7 +215,12 @@ class WebApp(
             *self._contact_inflight.values(),
             *self._group_inflight.values(),
             *self._moments_media_inflight.values(),
+            *self._own_avatar_inflight.values(),
+            *self._own_cover_inflight.values(),
         ]
+        if self._own_hero_prewarm_task is not None:
+            pending.append(self._own_hero_prewarm_task)
+            self._own_hero_prewarm_task = None
         if self._bg_cache_task is not None:
             pending.append(self._bg_cache_task)
             self._bg_cache_task = None
@@ -228,6 +240,8 @@ class WebApp(
         self._contact_inflight.clear()
         self._group_inflight.clear()
         self._moments_media_inflight.clear()
+        self._own_avatar_inflight.clear()
+        self._own_cover_inflight.clear()
         await self.article_fetcher.close()
         for conns in list(self.clients.values()):
             for ws in list(conns):
@@ -263,12 +277,20 @@ class WebApp(
             return
 
     def invalidate_contact(self, wx_id: str | None = None) -> None:
+        self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         if wx_id:
             self._contact_cache.pop(wx_id, None)
+            self._avatar_cache.pop(wx_id, None)
             self._avatar_missing.pop(wx_id, None)
+            if self_id and wx_id == self_id:
+                self._own_avatar_cache = None
+                self._own_cover_cache = None
         else:
             self._contact_cache.clear()
+            self._avatar_cache.clear()
             self._avatar_missing.clear()
+            self._own_avatar_cache = None
+            self._own_cover_cache = None
         self._directory_cache = None
         self._directory_dirty = True
 
@@ -281,10 +303,12 @@ class WebApp(
         if room:
             self._group_cache.pop(room, None)
             self._group_meta_cache.pop(room, None)
+            self._avatar_cache.pop(room, None)
             self._avatar_missing.pop(room, None)
         else:
             self._group_cache.clear()
             self._group_meta_cache.clear()
+            self._avatar_cache.clear()
             self._avatar_missing.clear()
         self._directory_cache = None
         self._directory_dirty = True
@@ -313,6 +337,8 @@ class WebApp(
         self._moments_media_cache.clear()
         self._moments_media_cache_bytes = 0
         self._moments_media_kinds.clear()
+        self._own_avatar_cache = None
+        self._own_cover_cache = None
         self._fav_note_summary_cache.clear()
         self._fav_note_full_text.clear()
         self._fav_preview_cache.clear()

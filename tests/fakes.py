@@ -146,6 +146,16 @@ class FakeDaemon:
         self.profile_requests: list[dict[str, str]] = []
         self.profile_error: tuple[int, str] | Exception | None = None
         self.own_profile_override: dict | None = None
+        self.own_avatar: tuple[bytes, str] | None = None
+        self.own_avatar_missing: bool = False
+        self.own_avatar_revision: str | None = None
+        self.own_avatar_get_requests: int = 0
+        self.own_cover: tuple[bytes, str] | None = None
+        self.own_cover_offset: int = 0
+        self.own_cover_revision: str | None = None
+        self.cover_get_requests: int = 0
+        self.cover_uploads: list[tuple[bytes, str, str | None]] = []
+        self.cover_error: tuple[int, str] | None = None
         # red packets (agent-wechat >= 4.7.0)
         self.red_packet_views: dict[str, dict] = {}
         self.red_packet_details: dict[tuple[str, int, str], dict] = {}
@@ -214,6 +224,62 @@ class FakeDaemon:
             if isinstance(self.profile_error, tuple):
                 st, code = self.profile_error
                 return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            cover_avail = self.own_cover is not None
+            cover_rev = self.own_cover_revision if cover_avail else None
+            av_avail = not self.own_avatar_missing
+            av_rev = self.own_avatar_revision if av_avail else None
+            self_ct = self.contacts.get(self.self_wxid) or {}
+            payload = {
+                "accountId": ACC,
+                "username": self.self_wxid,
+                "alias": self_ct.get("alias") or "demo_self",
+                "nickname": self_ct.get("nickname") or self_ct.get("displayName") or "Demo Self",
+                "gender": "unspecified",
+                "region": {"country": "", "province": "", "city": ""},
+                "signature": self_ct.get("signature") or "",
+                "patSuffix": "",
+                "patSuffixVersion": 0,
+                "avatarAvailable": av_avail,
+                "avatarRevision": av_rev,
+                "cover": {
+                    "available": cover_avail,
+                    "objectId": "100001" if cover_avail else None,
+                    "offset": self.own_cover_offset if cover_avail else 0,
+                    "revision": cover_rev,
+                },
+                "syncedAt": "2026-12-16T22:18:57Z",
+            }
+            if isinstance(self.own_profile_override, dict):
+                payload.update(self.own_profile_override)
+            return httpx.Response(200, json=payload)
+        if rest == ["profile", "avatar"] and m == "GET":
+            self.own_avatar_get_requests += 1
+            if self.own_avatar_missing:
+                return httpx.Response(404, json={"error": {"code": "own_avatar_not_set"}})
+            if self.own_avatar is not None:
+                raw, ctype = self.own_avatar
+                return httpx.Response(200, content=raw, headers={"content-type": ctype})
+            return httpx.Response(200, content=AVATAR, headers={"content-type": "image/png"})
+        if rest == ["profile", "cover"] and m == "GET":
+            self.cover_get_requests += 1
+            if self.cover_error:
+                st, code = self.cover_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            if self.own_cover is None:
+                return httpx.Response(404, json={"error": {"code": "own_cover_not_set"}})
+            raw, ctype = self.own_cover
+            return httpx.Response(200, content=raw, headers={"content-type": ctype})
+        if rest == ["profile", "cover"] and m == "PUT":
+            raw = bytes(request.content or b"")
+            ctype = request.headers.get("content-type") or ""
+            off_raw = request.url.params.get("offset")
+            self.cover_uploads.append((raw, ctype, off_raw))
+            if self.cover_error:
+                st, code = self.cover_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            self.own_cover = (raw, ctype or "image/jpeg")
+            self.own_cover_offset = int(round(float(off_raw) * 10000)) if off_raw is not None else 0
+            self.own_cover_revision = f"rev-{len(self.cover_uploads)}"
             payload = {
                 "accountId": ACC,
                 "username": self.self_wxid,
@@ -226,7 +292,12 @@ class FakeDaemon:
                 "patSuffixVersion": 0,
                 "avatarAvailable": False,
                 "avatarRevision": None,
-                "cover": {"available": False, "objectId": None, "offset": 0, "revision": None},
+                "cover": {
+                    "available": True,
+                    "objectId": "100002",
+                    "offset": self.own_cover_offset,
+                    "revision": self.own_cover_revision,
+                },
                 "syncedAt": "2026-12-16T22:18:57Z",
             }
             if isinstance(self.own_profile_override, dict):

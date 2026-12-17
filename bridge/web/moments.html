@@ -210,32 +210,6 @@
     height: 1px;
     pointer-events: none;
   }
-  .nav-brand-pill {
-    position: absolute;
-    left: 14px;
-    bottom: 10px;
-    height: 28px;
-    padding: 0 11px 0 9px;
-    border-radius: 999px;
-    border: 0.5px solid var(--cover-pill-border);
-    background: var(--cover-pill-bg);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 2px 8px rgba(0, 0, 0, 0.18);
-    color: rgba(255, 255, 255, 0.92);
-    font-size: 12.5px;
-    font-weight: 500;
-    letter-spacing: 0.01em;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    pointer-events: none;
-    transition: opacity 0.18s var(--ease), transform 0.18s var(--ease);
-  }
-  .nav-brand-pill[hidden] { display: none; }
-  .navbar.solid .nav-brand-pill {
-    opacity: 0;
-    visibility: hidden;
-    transform: translateY(-4px);
-  }
   .nav-title {
     font-size: 16px;
     font-weight: 600;
@@ -342,6 +316,12 @@
     margin-bottom: 28px;
     user-select: none;
   }
+  .cover.has-sig {
+    margin-bottom: 24px;
+  }
+  .cover.editable {
+    cursor: pointer;
+  }
   .cover-bg {
     position: absolute;
     inset: 0;
@@ -363,6 +343,23 @@
   .cover-aura-img.ready {
     opacity: 0.78;
   }
+  .cover.has-photo .cover-aura-img {
+    opacity: 0;
+  }
+  .cover-photo {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 50% 50%;
+    opacity: 0;
+    transition: opacity 0.32s var(--ease);
+    pointer-events: none;
+  }
+  .cover-photo.ready {
+    opacity: 1;
+  }
   .cover-mesh {
     position: absolute;
     inset: 0;
@@ -372,11 +369,17 @@
       linear-gradient(180deg, rgba(12, 16, 24, 0.34) 0%, rgba(12, 16, 24, 0.14) 44%, rgba(14, 14, 17, 0.44) 84%, rgba(14, 14, 17, 0.68) 100%);
     pointer-events: none;
   }
+  .cover.has-photo .cover-mesh {
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.32) 0%, rgba(0, 0, 0, 0.04) 36%, rgba(0, 0, 0, 0.08) 68%, rgba(0, 0, 0, 0.52) 100%);
+  }
   :root[data-theme="dark"] .cover-mesh {
     background:
       radial-gradient(ellipse at 18% 22%, rgba(74, 152, 240, 0.32) 0%, transparent 56%),
       radial-gradient(ellipse at 86% 18%, rgba(114, 128, 224, 0.22) 0%, transparent 54%),
       linear-gradient(180deg, rgba(10, 12, 18, 0.34) 0%, rgba(14, 14, 17, 0.14) 42%, rgba(14, 14, 17, 0.88) 90%, #0e0e11 100%);
+  }
+  :root[data-theme="dark"] .cover.has-photo .cover-mesh {
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.36) 0%, rgba(0, 0, 0, 0.04) 38%, rgba(14, 14, 17, 0.28) 76%, rgba(14, 14, 17, 0.68) 100%);
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-theme="light"]) .cover-mesh {
@@ -384,6 +387,9 @@
         radial-gradient(ellipse at 18% 22%, rgba(74, 152, 240, 0.32) 0%, transparent 56%),
         radial-gradient(ellipse at 86% 18%, rgba(114, 128, 224, 0.22) 0%, transparent 54%),
         linear-gradient(180deg, rgba(10, 12, 18, 0.34) 0%, rgba(14, 14, 17, 0.14) 42%, rgba(14, 14, 17, 0.88) 90%, #0e0e11 100%);
+    }
+    :root:not([data-theme="light"]) .cover.has-photo .cover-mesh {
+      background: linear-gradient(180deg, rgba(0, 0, 0, 0.36) 0%, rgba(0, 0, 0, 0.04) 38%, rgba(14, 14, 17, 0.28) 76%, rgba(14, 14, 17, 0.68) 100%);
     }
   }
   .cover-grain {
@@ -393,6 +399,89 @@
     background-image: radial-gradient(rgba(255, 255, 255, 0.9) 0.5px, transparent 0.5px);
     background-size: 4px 4px;
     pointer-events: none;
+    transition: opacity 0.24s ease;
+  }
+  .cover.has-photo .cover-grain {
+    opacity: 0;
+  }
+  .cover-signature {
+    padding: 4px 16px 12px 48px;
+    text-align: right;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--fg-secondary);
+    word-break: break-word;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .cover-signature[hidden] { display: none; }
+  .cover-crop-stage {
+    position: relative;
+    width: 100%;
+    height: 220px;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #171e2b;
+    border: 0.5px solid var(--border-strong);
+    touch-action: none;
+    cursor: ns-resize;
+    user-select: none;
+  }
+  .cover-crop-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 50% 50%;
+    display: block;
+    pointer-events: none;
+  }
+  .cover-crop-scrim {
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.16) 0%, rgba(0, 0, 0, 0) 40%, rgba(0, 0, 0, 0.36) 100%);
+    pointer-events: none;
+  }
+  .cover-crop-hint {
+    position: absolute;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.52);
+    color: #ffffff;
+    font-size: 12px;
+    line-height: 1.3;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+  .cover-crop-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 14px;
+  }
+  .cover-crop-btn {
+    flex: 1 1 0;
+    border: 0;
+    border-radius: 12px;
+    padding: 12px 16px;
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.14s ease, transform 0.12s ease;
+  }
+  .cover-crop-btn:active { transform: scale(0.98); }
+  .cover-crop-btn:disabled { opacity: 0.52; cursor: default; transform: none; }
+  .cover-crop-btn.secondary {
+    background: var(--sheet-tile-bg);
+    color: var(--fg);
+  }
+  .cover-crop-btn.primary {
+    background: var(--accent);
+    color: #ffffff;
   }
   .cover-profile {
     position: absolute;
@@ -2763,10 +2852,6 @@
     <button class="nav-btn left" id="backBtn" type="button" aria-label="返回" hidden>
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
     </button>
-    <div class="nav-brand-pill" id="navBrandPill" aria-hidden="true">
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><line x1="14.31" y1="8" x2="20.05" y2="17.94"/><line x1="9.69" y1="8" x2="21.17" y2="8"/><line x1="7.38" y1="12" x2="13.12" y2="2.06"/><line x1="9.69" y1="16" x2="3.95" y2="6.06"/><line x1="14.31" y1="16" x2="2.83" y2="16"/><line x1="16.62" y1="12" x2="10.88" y2="21.94"/></svg>
-      <span>朋友圈</span>
-    </div>
     <div class="nav-title" id="navTitle">朋友圈</div>
     <button class="nav-btn right" id="noticesBtn" type="button" aria-label="互动消息" hidden>
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
@@ -2810,7 +2895,8 @@
   <div class="ptr-content" id="ptrContent">
     <section class="cover" id="cover">
       <div class="cover-bg" aria-hidden="true">
-        <img class="cover-aura-img" id="coverAuraImg" alt="">
+        <img class="cover-aura-img" id="coverAuraImg" decoding="async" alt="">
+        <img class="cover-photo" id="coverPhoto" fetchpriority="high" decoding="async" alt="">
         <div class="cover-mesh"></div>
         <div class="cover-grain"></div>
       </div>
@@ -2822,6 +2908,7 @@
         </div>
       </div>
     </section>
+    <div class="cover-signature" id="coverSignature" hidden></div>
 
     <div class="notice-pill-wrap" id="noticePillWrap" hidden>
       <button class="notice-pill" id="noticePill" type="button">
@@ -2854,6 +2941,39 @@
     <button class="sheet-btn" id="sheetCancel" type="button">取消</button>
   </div>
 </div>
+
+<div class="sheet-mask" id="coverSheetMask" hidden>
+  <div class="sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-title">朋友圈封面</div>
+    <button class="sheet-btn" id="coverSheetChange" type="button">更换封面</button>
+    <button class="sheet-btn" id="coverSheetView" type="button" hidden>查看封面原图</button>
+    <div class="sheet-gap"></div>
+    <button class="sheet-btn" id="coverSheetCancel" type="button">取消</button>
+  </div>
+</div>
+
+<div class="sheet-mask" id="coverCropMask" hidden>
+  <div class="pub-sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="pub-sheet-head">
+      <div class="pub-sheet-title">调整封面位置</div>
+      <button class="pub-sheet-close" id="coverCropClose" type="button" aria-label="取消">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="cover-crop-stage" id="coverCropStage">
+      <img class="cover-crop-img" id="coverCropImg" alt="">
+      <div class="cover-crop-scrim" aria-hidden="true"></div>
+      <div class="cover-crop-hint">上下拖动调整显示位置</div>
+    </div>
+    <div class="cover-crop-actions">
+      <button class="cover-crop-btn secondary" id="coverCropCancel" type="button">取消</button>
+      <button class="cover-crop-btn primary" id="coverCropSave" type="button">设为封面</button>
+    </div>
+  </div>
+</div>
+<input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
 
 <div class="sheet-mask" id="cameraSheetMask" hidden>
   <div class="pub-sheet-box">
@@ -3096,7 +3216,6 @@
 
   var appShell = document.querySelector('.app-shell');
   var navbar = document.getElementById('navbar');
-  var navBrandPill = document.getElementById('navBrandPill');
   var navTitle = document.getElementById('navTitle');
   var backBtn = document.getElementById('backBtn');
   var noticesBtn = document.getElementById('noticesBtn');
@@ -3144,13 +3263,45 @@
   var ptrContent = document.getElementById('ptrContent');
   var coverEl = document.getElementById('cover');
   var coverAuraImg = document.getElementById('coverAuraImg');
+  var coverPhoto = document.getElementById('coverPhoto');
+  var coverSignature = document.getElementById('coverSignature');
+  var coverSheetMask = document.getElementById('coverSheetMask');
+  var coverSheetChange = document.getElementById('coverSheetChange');
+  var coverSheetView = document.getElementById('coverSheetView');
+  var coverSheetCancel = document.getElementById('coverSheetCancel');
+  var coverCropMask = document.getElementById('coverCropMask');
+  var coverCropClose = document.getElementById('coverCropClose');
+  var coverCropStage = document.getElementById('coverCropStage');
+  var coverCropImg = document.getElementById('coverCropImg');
+  var coverCropCancel = document.getElementById('coverCropCancel');
+  var coverCropSave = document.getElementById('coverCropSave');
+  var coverFileInput = document.getElementById('coverFileInput');
   var navSentinel = document.getElementById('navSentinel');
   var coverName = document.getElementById('coverName');
   var coverAvatar = document.getElementById('coverAvatar');
   var lastCoverAuraUrl = '';
+  var lastCoverPhotoUrl = '';
+  var lastCoverAvatarUrl = '';
+  var lastCoverAvatarName = '';
   if (coverAuraImg) {
     coverAuraImg.onload = function () { coverAuraImg.classList.add('ready'); };
     coverAuraImg.onerror = function () { coverAuraImg.classList.remove('ready'); };
+  }
+  if (coverPhoto) {
+    coverPhoto.onload = function () {
+      if (!lastCoverPhotoUrl) return;
+      coverPhoto.classList.add('ready');
+      coverEl.classList.add('has-photo');
+    };
+    coverPhoto.onerror = function () {
+      coverPhoto.classList.remove('ready');
+      coverEl.classList.remove('has-photo');
+    };
+  }
+  function coverOffsetPercent(offset) {
+    var n = Number(offset);
+    var clamped = Math.max(-10000, Math.min(10000, isFinite(n) ? n : 0));
+    return Math.round(((clamped / 10000) * 0.5 + 0.5) * 100);
   }
   var feedEl = document.getElementById('feed');
   var footerEl = document.getElementById('footer');
@@ -4503,13 +4654,15 @@
     return palette[h % palette.length];
   }
 
-  function fillAvatar(el, name, url) {
+  function fillAvatar(el, name, url, opts) {
+    var eager = !!(opts && opts.eager);
     el.innerHTML = '';
     el.style.background = avatarColor(name);
     var ch = (name || '?').trim().slice(0, 1) || '?';
     if (url) {
       var img = document.createElement('img');
-      img.loading = 'lazy';
+      img.loading = eager ? 'eager' : 'lazy';
+      if (eager) img.fetchPriority = 'high';
       img.decoding = 'async';
       img.draggable = false;
       img.alt = name || '';
@@ -4740,6 +4893,8 @@
 
   function handleMomentsBack() {
     if (!lb.hidden) { closeLightbox(); return; }
+    if (coverCropMask && !coverCropMask.hidden) { closeCoverCrop(); return; }
+    if (coverSheetMask && !coverSheetMask.hidden) { closeCoverSheet(); return; }
     if (!sheetMask.hidden) { closeDeleteSheet(); return; }
     if (!audOverlay.hidden) { closeAudiencePicker(); return; }
     if (!postOverlay.hidden) { requestClosePostComposer(); return; }
@@ -4797,7 +4952,7 @@
   backBtn.addEventListener('click', handleMomentsBack);
 
   function canNavigateBack() {
-    return !lb.hidden || !audOverlay.hidden || !postOverlay.hidden || !cameraSheetMask.hidden || navStack.length > 0 || state.mode !== 'feed' || backToPrev;
+    return !lb.hidden || !audOverlay.hidden || !postOverlay.hidden || !cameraSheetMask.hidden || (coverSheetMask && !coverSheetMask.hidden) || (coverCropMask && !coverCropMask.hidden) || navStack.length > 0 || state.mode !== 'feed' || backToPrev;
   }
 
   (function bindTgBackButton(handler) {
@@ -5093,11 +5248,191 @@
     }
   }, true);
 
-  coverAvatar.addEventListener('click', function () {
+  coverAvatar.addEventListener('click', function (e) {
+    e.stopPropagation();
     if (state.mode === 'feed' && state.profile && state.profile.id) {
       openAuthorAlbum(state.profile.id, state.profile.name);
     }
   });
+
+  var coverCropFile = null;
+  var coverCropObjUrl = '';
+  var coverCropOffset = 0; // -1.0 .. 1.0
+  var coverCropUploading = false;
+
+  function openCoverSheet() {
+    if (!coverSheetMask || !state.profile || !state.profile.canEditCover) return;
+    closePop();
+    if (coverSheetView) coverSheetView.hidden = !state.profile.coverUrl;
+    coverSheetMask.hidden = false;
+    syncOverlayBackButton();
+  }
+  function closeCoverSheet() {
+    if (!coverSheetMask) return;
+    coverSheetMask.hidden = true;
+    syncOverlayBackButton();
+  }
+  function applyCoverCropOffset(val) {
+    coverCropOffset = Math.max(-1, Math.min(1, isFinite(val) ? val : 0));
+    if (coverCropImg) {
+      coverCropImg.style.objectPosition = '50% ' + coverOffsetPercent(coverCropOffset * 10000) + '%';
+    }
+  }
+  function openCoverCrop(file) {
+    if (!file || !coverCropMask) return;
+    if (file.size > 10 * 1024 * 1024) {
+      showToast('封面图片不能超过 10 MiB');
+      return;
+    }
+    if (coverCropObjUrl) {
+      try { URL.revokeObjectURL(coverCropObjUrl); } catch (e) {}
+    }
+    coverCropFile = file;
+    coverCropObjUrl = URL.createObjectURL(file);
+    coverCropUploading = false;
+    if (coverCropSave) {
+      coverCropSave.disabled = false;
+      coverCropSave.textContent = '设为封面';
+    }
+    if (coverCropImg) coverCropImg.src = coverCropObjUrl;
+    applyCoverCropOffset(0);
+    coverCropMask.hidden = false;
+    syncOverlayBackButton();
+  }
+  function closeCoverCrop() {
+    if (!coverCropMask || coverCropUploading) return;
+    coverCropMask.hidden = true;
+    coverCropFile = null;
+    if (coverCropImg) coverCropImg.removeAttribute('src');
+    if (coverCropObjUrl) {
+      try { URL.revokeObjectURL(coverCropObjUrl); } catch (e) {}
+      coverCropObjUrl = '';
+    }
+    if (coverFileInput) coverFileInput.value = '';
+    syncOverlayBackButton();
+  }
+  async function uploadSelectedCover() {
+    if (!coverCropFile || coverCropUploading) return;
+    coverCropUploading = true;
+    if (coverCropSave) {
+      coverCropSave.disabled = true;
+      coverCropSave.textContent = '上传中…';
+    }
+    try {
+      var off = Math.round(coverCropOffset * 10000) / 10000;
+      var q = 'offset=' + encodeURIComponent(String(off));
+      var hdrs = {'Content-Type': coverCropFile.type || 'application/octet-stream'};
+      if (ticket) hdrs['X-Moments-Ticket'] = ticket;
+      if (initData) hdrs['X-Moments-Init-Data'] = initData;
+      if (sig) hdrs['X-Moments-Sig'] = sig;
+      var res = await fetch(base + '/moments/' + encodeURIComponent(eid) + '/cover?' + q, {
+        method: 'POST',
+        headers: hdrs,
+        body: coverCropFile,
+        cache: 'no-store'
+      });
+      var data = {};
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ('上传失败（' + res.status + '）'));
+      }
+      if (data.ticket) ticket = data.ticket;
+      var newUrl = data.coverUrl || '';
+      var newOff = typeof data.coverOffset === 'number' ? data.coverOffset : Math.round(off * 10000);
+      var newRev = data.coverRevision || '';
+      if (state.profile && state.profile.canEditCover) {
+        state.profile.coverUrl = newUrl;
+        state.profile.coverOffset = newOff;
+        state.profile.coverRevision = newRev;
+      }
+      for (var i = 0; i < navStack.length; i++) {
+        var sv = navStack[i];
+        if (sv && sv.profile && sv.profile.canEditCover) {
+          sv.profile.coverUrl = newUrl;
+          sv.profile.coverOffset = newOff;
+          sv.profile.coverRevision = newRev;
+        }
+      }
+      coverCropUploading = false;
+      closeCoverCrop();
+      renderHeader();
+      showToast('朋友圈封面已更新');
+    } catch (err) {
+      coverCropUploading = false;
+      if (coverCropSave) {
+        coverCropSave.disabled = false;
+        coverCropSave.textContent = '设为封面';
+      }
+      showToast((err && err.message) || '更换封面失败');
+    }
+  }
+  if (coverEl) {
+    coverEl.addEventListener('click', function (e) {
+      if (!state.profile || !state.profile.canEditCover) return;
+      if (e.target && e.target.closest && e.target.closest('.cover-avatar-frame')) return;
+      openCoverSheet();
+    });
+  }
+  if (coverSheetMask) {
+    coverSheetMask.addEventListener('click', function (e) {
+      if (e.target === coverSheetMask) closeCoverSheet();
+    });
+  }
+  if (coverSheetCancel) coverSheetCancel.addEventListener('click', closeCoverSheet);
+  if (coverSheetChange) {
+    coverSheetChange.addEventListener('click', function () {
+      closeCoverSheet();
+      if (coverFileInput) {
+        coverFileInput.value = '';
+        coverFileInput.click();
+      }
+    });
+  }
+  if (coverSheetView) {
+    coverSheetView.addEventListener('click', function () {
+      var url = state.profile && state.profile.coverUrl;
+      closeCoverSheet();
+      if (url) openLightbox([{ fullUrl: url, thumbUrl: url }], 0);
+    });
+  }
+  if (coverFileInput) {
+    coverFileInput.addEventListener('change', function () {
+      var f = coverFileInput.files && coverFileInput.files[0];
+      if (f) openCoverCrop(f);
+    });
+  }
+  if (coverCropMask) {
+    coverCropMask.addEventListener('click', function (e) {
+      if (e.target === coverCropMask) closeCoverCrop();
+    });
+  }
+  if (coverCropClose) coverCropClose.addEventListener('click', closeCoverCrop);
+  if (coverCropCancel) coverCropCancel.addEventListener('click', closeCoverCrop);
+  if (coverCropSave) coverCropSave.addEventListener('click', uploadSelectedCover);
+  if (coverCropStage) {
+    var dragStartY = 0;
+    var dragStartOffset = 0;
+    var draggingCover = false;
+    coverCropStage.addEventListener('pointerdown', function (e) {
+      draggingCover = true;
+      dragStartY = e.clientY;
+      dragStartOffset = coverCropOffset;
+      try { coverCropStage.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    coverCropStage.addEventListener('pointermove', function (e) {
+      if (!draggingCover) return;
+      var dy = e.clientY - dragStartY;
+      var h = Math.max(120, coverCropStage.clientHeight || 220);
+      applyCoverCropOffset(dragStartOffset - (dy / h) * 2);
+    });
+    function endCoverDrag(e) {
+      if (!draggingCover) return;
+      draggingCover = false;
+      try { coverCropStage.releasePointerCapture(e.pointerId); } catch (err) {}
+    }
+    coverCropStage.addEventListener('pointerup', endCoverDrag);
+    coverCropStage.addEventListener('pointercancel', endCoverDrag);
+  }
   noticesBtn.addEventListener('click', function () { openNoticesView(false); });
   noticePill.addEventListener('click', function () { openNoticesView(true); });
 
@@ -7290,9 +7625,6 @@
     feedEl.style.paddingTop = hideCover ? 'calc(48px + var(--safe-top))' : '0';
     var canBack = canNavigateBack();
     backBtn.hidden = inTg || !canBack;
-    if (navBrandPill) {
-      navBrandPill.hidden = hideCover || !backBtn.hidden;
-    }
     if (inTg) postTg('web_app_setup_back_button', {is_visible: canBack});
     var showPostBtn = !!(state.mode === 'feed' || (state.mode === 'album' && state.selfId && state.author === state.selfId));
     postBtn.hidden = !showPostBtn;
@@ -7320,7 +7652,42 @@
       coverName.textContent = (state.profile && state.profile.name) || '朋友圈';
     }
     var avatarUrl = (state.profile && state.profile.avatarUrl) || '';
-    fillAvatar(coverAvatar, (state.profile && state.profile.name) || '我', avatarUrl);
+    var coverUrl = (!hideCover && state.profile && state.profile.coverUrl) || '';
+    var coverOffset = (state.profile && typeof state.profile.coverOffset === 'number') ? state.profile.coverOffset : 0;
+    var sigText = (!hideCover && state.profile && state.profile.signature) ? String(state.profile.signature).trim() : '';
+    var canEditCover = !!(!hideCover && state.profile && state.profile.canEditCover);
+    coverEl.classList.toggle('editable', canEditCover);
+    coverEl.classList.toggle('has-sig', !!sigText);
+    if (coverSignature) {
+      coverSignature.hidden = !sigText;
+      coverSignature.textContent = sigText;
+    }
+    var heroName = (state.profile && state.profile.name) || '我';
+    if (avatarUrl !== lastCoverAvatarUrl || heroName !== lastCoverAvatarName) {
+      lastCoverAvatarUrl = avatarUrl;
+      lastCoverAvatarName = heroName;
+      fillAvatar(coverAvatar, heroName, avatarUrl, { eager: true });
+    }
+    if (coverPhoto && !hideCover) {
+      coverPhoto.style.objectPosition = '50% ' + coverOffsetPercent(coverOffset) + '%';
+      if (coverUrl) {
+        if (coverUrl !== lastCoverPhotoUrl) {
+          lastCoverPhotoUrl = coverUrl;
+          coverPhoto.classList.remove('ready');
+          coverEl.classList.remove('has-photo');
+          coverPhoto.src = coverUrl;
+          if (coverPhoto.complete && coverPhoto.naturalWidth > 0) {
+            coverPhoto.classList.add('ready');
+            coverEl.classList.add('has-photo');
+          }
+        }
+      } else if (lastCoverPhotoUrl) {
+        lastCoverPhotoUrl = '';
+        coverPhoto.classList.remove('ready');
+        coverEl.classList.remove('has-photo');
+        coverPhoto.removeAttribute('src');
+      }
+    }
     if (coverAuraImg && !hideCover) {
       if (avatarUrl && avatarUrl !== lastCoverAuraUrl) {
         lastCoverAuraUrl = avatarUrl;

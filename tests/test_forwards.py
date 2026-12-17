@@ -479,12 +479,13 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         av_self = payload["items"][1]["avatarUrl"]
         self.assertTrue(av_peer and av_self)
 
-        # First fetch triggers POST /avatars/{uid}/refresh automatically and serves 200 PNG
+        # Peer avatar refreshes via POST /avatars/{uid}/refresh; own avatar uses GET /profile/avatar directly
         for av_path in (av_peer, av_self):
             async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{av_path}") as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertEqual(await resp.read(), AVATAR)
-        self.assertEqual(set(self.daemon.avatar_refreshed), {"wxid_demo_chen", "wxid_self"})
+        self.assertEqual(set(self.daemon.avatar_refreshed), {"wxid_demo_chen"})
+        self.assertEqual(self.daemon.own_avatar_get_requests, 1)
 
         # Second fetch is served from WebApp's in-memory avatar cache without hitting daemon again
         refreshes_before = len(self.daemon.avatar_refreshed)

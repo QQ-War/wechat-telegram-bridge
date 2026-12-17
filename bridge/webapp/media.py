@@ -19,6 +19,7 @@ log = logging.getLogger(__name__)
 _RANGE_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$")
 _AVATAR_CACHE_MAX = 512
 _AVATAR_CACHE_TTL = 600.0
+_OWN_AVATAR_CACHE_TTL = 3600.0
 _AVATAR_NEGATIVE_MAX = 10000
 _AVATAR_NEGATIVE_TTL = 600.0
 _AVATAR_MAX_CACHE_ONLY_INFLIGHT = 8
@@ -237,6 +238,51 @@ class WebAvatarMixin:
         while len(self._avatar_cache) > _AVATAR_CACHE_MAX:
             self._avatar_cache.popitem(last=False)
 
+    async def _get_own_avatar(self, *, ver: str = "") -> tuple[bytes, str] | None:
+        """Fast-lane own avatar fetch via `GET /profile/avatar`, bypassing the friend `_avatar_slots` queue."""
+        owner = self._directory_identity()
+        ver_s = (ver or "").strip()
+        now = time.monotonic()
+        cached = self._own_avatar_cache
+        if cached is not None and cached[0] == owner and (not ver_s or cached[1] == ver_s) and now < cached[4]:
+            return cached[2], cached[3]
+
+        key = (owner, ver_s)
+        task = self._own_avatar_inflight.get(key)
+        if task is None:
+            async def _run() -> tuple[bytes, str] | None:
+                if owner != self._directory_identity():
+                    return None
+                try:
+                    got = await self.bridge.wx.own_avatar()
+                except (httpx.HTTPError, WeChatError, asyncio.TimeoutError):
+                    return None
+                if got is None or owner != self._directory_identity():
+                    return None
+                raw, ctype = got
+                if raw.startswith(b"wxgf"):
+                    try:
+                        raw = await asyncio.to_thread(_avatar_photo, raw, 240)
+                        mime = "image/jpeg"
+                    except Exception:
+                        return None
+                else:
+                    mime = _sniff_web_image_mime(raw, ctype)
+                self._own_avatar_cache = (owner, ver_s, raw, mime, time.monotonic() + _OWN_AVATAR_CACHE_TTL)
+                return raw, mime
+
+            task = asyncio.create_task(_run())
+            self._own_avatar_inflight[key] = task
+
+            def _cleanup(t: asyncio.Task, k: tuple[str, str] = key) -> None:
+                if self._own_avatar_inflight.get(k) is t:
+                    self._own_avatar_inflight.pop(k, None)
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
     async def _get_history_avatar(
         self,
         uid: str,
@@ -246,6 +292,9 @@ class WebAvatarMixin:
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
         """Return `(image_bytes, content_type)` for `uid`, bounded by concurrency & negative cache."""
+        self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+        if not cache_only and self_id and uid == self_id:
+            return await self._get_own_avatar()
         owner = self._directory_identity()
         if owner != self._avatar_owner:
             self._avatar_cache.clear()

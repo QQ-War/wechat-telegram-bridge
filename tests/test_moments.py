@@ -406,6 +406,7 @@ class MomentsHiddenWithoutWebAppTests(unittest.IsolatedAsyncioTestCase):
         self.b.wx_ready = True
         self.b.tg_ready.set()
         self.b._self_wxid = "wxid_me"
+        self.daemon.self_wxid = "wxid_me"
         await self.b.wx.resolve_account()
 
         self.daemon.add_thread(BOB, "小王", kind="direct")
@@ -561,6 +562,7 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.b.wx_ready = True
         self.b.tg_ready.set()
         self.b._self_wxid = "wxid_me"
+        self.daemon.self_wxid = "wxid_me"
         await self.b.wx.resolve_account()
 
         self.daemon.add_thread(BOB, "小王", kind="direct")
@@ -2504,6 +2506,179 @@ process.exit(0);
         async with self.http.get(ch_full_url, headers={"Range": "bytes=0-31"}) as r:
             self.assertEqual(r.status, 206)
             self.assertEqual(await r.read(), video_bytes[:32])
+
+    async def test_moments_real_cover_signature_cache_invalidation_and_upload(self):
+        cover_v1 = b"\xff\xd8\xff\xe0" + b"fake-jpeg-cover-v1"
+        cover_v2 = b"\x89PNG\r\n\x1a\n" + b"fake-png-cover-v2"
+        self.daemon.self_wxid = "wxid_me"
+        self.daemon.own_cover = (cover_v1, "image/jpeg")
+        self.daemon.own_cover_offset = 2500
+        self.daemon.own_cover_revision = "rev-init"
+        self.daemon.own_profile_override = {"nickname": "我的昵称", "signature": "生活愉快[微笑]"}
+        self.daemon.contacts[BOB] = {
+            "id": BOB, "displayName": "Bob", "nickname": "Bob", "signature": "海内存知己[愉快]",
+        }
+
+        owner_init = _make_init_data(self.bot_token, 999)
+        # 1) Feed returns real coverUrl, offset, revision, emoji-rendered signature, and canEditCover=True
+        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            feed = await r.json()
+        prof = feed["profile"]
+        self.assertEqual(prof["name"], "我的昵称")
+        self.assertEqual(prof["signature"], "生活愉快🙂")
+        self.assertEqual(prof["coverOffset"], 2500)
+        self.assertEqual(prof["coverRevision"], "rev-init")
+        self.assertTrue(prof["canEditCover"])
+        self.assertIn("/moments/feed/cover?ticket=", prof["coverUrl"])
+        self.assertIn("v=rev-init", prof["coverUrl"])
+
+        # 2) GET /moments/feed/cover requires valid ticket, serves bytes, and caches by revision
+        cover_url = f"http://127.0.0.1:{self.b.web_app.bound_port}{prof['coverUrl']}"
+        async with self.http.get(f"{self.base}/moments/feed/cover?ticket=bad") as r:
+            self.assertEqual(r.status, 403)
+        async with self.http.get(cover_url) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Type"), "image/jpeg")
+            self.assertIn("immutable", r.headers.get("Cache-Control", ""))
+            self.assertEqual(await r.read(), cover_v1)
+        async with self.http.get(cover_url) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), cover_v1)
+        self.assertEqual(self.daemon.cover_get_requests, 1)
+
+        # 3) Remote sync contact.updated for own wxid invalidates cover cache (#1313)
+        self.b.web_app.invalidate_contact("wxid_me")
+        async with self.http.get(cover_url) as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(self.daemon.cover_get_requests, 2)
+
+        # 4) Friend album returns friend signature, no own coverUrl, canEditCover=False
+        async with self.http.post(
+            f"{self.base}/moments/feed/data",
+            json={"initData": owner_init, "author": BOB},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            friend_album = await r.json()
+        fprof = friend_album["profile"]
+        self.assertEqual(fprof["signature"], "海内存知己😊")
+        self.assertEqual(fprof["coverUrl"], "")
+        self.assertFalse(fprof["canEditCover"])
+
+        # 5) POST /moments/feed/cover validates input and uploads new cover with vertical offset
+        ticket = feed["ticket"]
+        auth_headers = {"X-Moments-Ticket": ticket, "X-Moments-Init-Data": owner_init}
+        async with self.http.post(f"{self.base}/moments/feed/cover", data=b"not-an-image", headers=auth_headers) as r:
+            self.assertEqual(r.status, 400)
+        async with self.http.post(
+            f"{self.base}/moments/feed/cover?offset=9.9",
+            data=cover_v2,
+            headers={**auth_headers, "Content-Type": "image/png"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+        async with self.http.post(
+            f"{self.base}/moments/feed/cover?offset=-0.4",
+            data=cover_v2,
+            headers={**auth_headers, "Content-Type": "image/png"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            up = await r.json()
+        self.assertTrue(up["ok"])
+        self.assertEqual(up["coverOffset"], -4000)
+        self.assertEqual(up["coverRevision"], "rev-1")
+        self.assertIn("v=rev-1", up["coverUrl"])
+        self.assertEqual(self.daemon.cover_uploads[-1], (cover_v2, "image/png", "-0.4"))
+
+        # Next GET for new coverUrl fetches updated PNG bytes from daemon
+        new_cover_url = f"http://127.0.0.1:{self.b.web_app.bound_port}{up['coverUrl']}"
+        async with self.http.get(new_cover_url) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Type"), "image/png")
+            self.assertEqual(await r.read(), cover_v2)
+
+        # 6) Verify coverOffsetPercent JS helper & moments.html cover/signature DOM hooks via Node
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if node:
+            html_text = Path("bridge/web/moments.html").read_text(encoding="utf-8")
+            self.assertIn('id="coverPhoto"', html_text)
+            self.assertIn('id="coverSignature"', html_text)
+            self.assertIn('id="coverSheetMask"', html_text)
+            self.assertIn('id="coverCropMask"', html_text)
+            self.assertNotIn('id="navBrandPill"', html_text)
+            self.assertIn('fetchpriority="high"', html_text)
+            m = __import__("re").search(r"function coverOffsetPercent\(offset\)\s*\{[^}]+\}", html_text)
+            self.assertIsNotNone(m)
+            js_check = m.group(0) + """
+const assert = require('assert');
+assert.strictEqual(coverOffsetPercent(-10000), 0);
+assert.strictEqual(coverOffsetPercent(0), 50);
+assert.strictEqual(coverOffsetPercent(10000), 100);
+assert.strictEqual(coverOffsetPercent(2500), 63);
+assert.strictEqual(coverOffsetPercent(-3500), 33);
+assert.strictEqual(coverOffsetPercent(99999), 100);
+assert.strictEqual(coverOffsetPercent(-99999), 0);
+assert.strictEqual(coverOffsetPercent(NaN), 50);
+"""
+            res = subprocess.run([node, "-e", js_check], capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+
+    async def test_own_avatar_fast_path_bypasses_friend_semaphore_and_prewarms_hero(self):
+        own_png = b"\x89PNG\r\n\x1a\n" + b"fast-own-avatar-v1"
+        own_png_v2 = b"\x89PNG\r\n\x1a\n" + b"fast-own-avatar-v2"
+        cover_jpg = b"\xff\xd8\xff\xe0" + b"fast-cover-bytes"
+        self.daemon.self_wxid = "wxid_me"
+        self.daemon.own_avatar = (own_png, "image/png")
+        self.daemon.own_avatar_revision = "av-rev-1"
+        self.daemon.own_cover = (cover_jpg, "image/jpeg")
+        self.daemon.own_cover_revision = "cov-rev-1"
+        self.b.web_app.invalidate_all_caches()
+        self.daemon.own_avatar_get_requests = 0
+        self.daemon.cover_get_requests = 0
+        self.daemon.avatar_refresh_requests.clear()
+
+        # 1) Serving the HTML shell prewarms own avatar & cover in RAM before /data is even requested
+        async with self.http.get(f"{self.base}/moments/feed") as r:
+            self.assertEqual(r.status, 200)
+        if self.b.web_app._own_hero_prewarm_task is not None:
+            await self.b.web_app._own_hero_prewarm_task
+        self.assertEqual(self.daemon.own_avatar_get_requests, 1)
+        self.assertEqual(self.daemon.cover_get_requests, 1)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
+
+        # 2) Feed profile carries avatarRevision (?v=av-rev-1) and serves straight from RAM with immutable caching
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            feed = await r.json()
+        av_url = feed["profile"]["avatarUrl"]
+        self.assertIn("v=av-rev-1", av_url)
+        full_av_url = f"http://127.0.0.1:{self.b.web_app.bound_port}{av_url}"
+        async with self.http.get(full_av_url) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Type"), "image/png")
+            self.assertIn("immutable", r.headers.get("Cache-Control", ""))
+            self.assertEqual(await r.read(), own_png)
+        # Served from prewarmed cache without any extra daemon hit
+        self.assertEqual(self.daemon.own_avatar_get_requests, 1)
+
+        # 3) Remote sync contact.updated invalidates own avatar cache & bypasses saturated friend semaphore
+        self.daemon.own_avatar = (own_png_v2, "image/png")
+        self.b.web_app.invalidate_contact("wxid_me")
+        # Saturate all 4 friend avatar semaphore slots to prove own avatar is never starved
+        acquired = []
+        for _ in range(4):
+            await self.b.web_app._avatar_slots.acquire()
+            acquired.append(True)
+        try:
+            got = await asyncio.wait_for(self.b.web_app._get_own_avatar(ver="av-rev-2"), timeout=1.0)
+            self.assertEqual(got, (own_png_v2, "image/png"))
+        finally:
+            for _ in acquired:
+                self.b.web_app._avatar_slots.release()
+        self.assertEqual(self.daemon.own_avatar_get_requests, 2)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
 
 
 if __name__ == "__main__":

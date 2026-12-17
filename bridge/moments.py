@@ -93,6 +93,12 @@ MOMENT_ERRORS = {
     "channels_unsupported_media": "暂不支持播放该视频号媒体类型",
     # agent-wechat v4.6.0: expired CDN media error surfaced from /download*
     "media_expired": "该朋友圈媒体已过期，无法播放",
+    # agent-wechat v4.10.0: personal profile & Moments cover
+    "own_cover_not_set": "当前未设置朋友圈封面",
+    "own_cover_upload_failed": "更换朋友圈封面失败，请稍后重试",
+    "invalid_own_profile_image": "封面图片格式无效或已损坏（支持 JPG/PNG/WebP/GIF）",
+    "image_size_limit": "封面图片超过 10 MiB 大小限制",
+    "own_profile_unavailable": "暂时无法读取个人资料，请稍后再试",
 }
 
 

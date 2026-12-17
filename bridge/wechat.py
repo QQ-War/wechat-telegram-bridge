@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -623,6 +624,55 @@ class WeChatClient:
         """Fetch the logged-in account's personal profile (`GET /profile`, agent-wechat >= 4.10.0)."""
         params = {"refresh": "true"} if refresh else None
         return await self._req("GET", self._a("profile"), params=params)
+
+    async def own_avatar(self) -> tuple[bytes, str] | None:
+        """Fetch the logged-in account's own avatar (`GET /profile/avatar`), or `None` when unset."""
+        try:
+            r = await self._req("GET", self._a("profile/avatar"), raw=True)
+        except WeChatError as e:
+            if e.status == 404 and e.code == "own_avatar_not_set":
+                return None
+            raise
+        ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if not ct.startswith("image/") or not r.content:
+            return None
+        return r.content, ct
+
+    async def own_cover(self) -> tuple[bytes, str] | None:
+        """Fetch the logged-in account's Moments cover photo (`GET /profile/cover`), or `None` when unset."""
+        try:
+            r = await self._req("GET", self._a("profile/cover"), raw=True)
+        except WeChatError as e:
+            if e.status == 404 and e.code == "own_cover_not_set":
+                return None
+            raise
+        ct = (r.headers.get("content-type") or "").split(";")[0].strip().lower()
+        if not ct.startswith("image/") or not r.content:
+            return None
+        return r.content, ct
+
+    async def upload_own_cover(
+        self,
+        data: bytes,
+        *,
+        content_type: str = "image/jpeg",
+        offset: float | None = None,
+    ) -> dict:
+        """Upload a new Moments cover photo (`PUT /profile/cover`) and return the refreshed `OwnProfileView`."""
+        params: dict[str, str] | None = None
+        if offset is not None:
+            if isinstance(offset, bool) or not math.isfinite(offset) or offset < -1.0 or offset > 1.0:
+                raise ValueError("offset must be a finite float between -1.0 and 1.0")
+            params = {"offset": f"{round(float(offset), 4):g}"}
+        ct = (content_type or "image/jpeg").split(";")[0].strip().lower() or "image/jpeg"
+        return await self._req(
+            "PUT",
+            self._a("profile/cover"),
+            params=params,
+            content=data,
+            headers={"Content-Type": ct},
+            timeout=60.0,
+        )
 
     async def connect(self) -> dict:
         return await self._req("POST", self._a("connect"), json={})

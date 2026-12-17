@@ -8,6 +8,7 @@ import io
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -73,12 +74,27 @@ _MOMENT_SHARE_URL_MAX = 4096
 _MOMENT_SHARE_TITLE_MAX = 512
 _MOMENT_SHARE_HTML_MAX_BYTES = 512 * 1024
 _MOMENT_SHARE_COVER_MAX_BYTES = 8 * 1024 * 1024
+_MOMENT_PROFILE_COVER_MAX_BYTES = 10 * 1024 * 1024
+_MOMENTS_COVER_CACHE_TTL = 3600.0
 _MOMENT_SHARE_FETCH_TIMEOUT = 8.0
 _MOMENT_SHARE_MAX_REDIRECTS = 3
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _OA_NICKNAME_RE = re.compile(r'var\s+nickname\s*=\s*htmlDecode\(\s*"([^"]+)"\s*\)')
 _OA_MSG_TITLE_RE = re.compile(r'var\s+msg_title\s*=\s*[\'"]([^\'"]+)[\'"]\.html\(false\)')
 _OA_MSG_CDN_RE = re.compile(r'var\s+msg_cdn_url\s*=\s*"(https?://[^"]+)"')
+
+
+def _sniff_cover_upload_mime(raw: bytes) -> str | None:
+    """Return canonical image MIME type for supported Moments cover uploads, else `None`."""
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
 
 
 def _safe_http_url(raw: object) -> str:
@@ -589,6 +605,9 @@ class MomentsWebMixin:
         safe_eid = eid if resolved is not None else ""
         init_author, init_mid = resolved if resolved is not None else ("", "")
         init_share_draft = eid[2:] if (safe_eid and safe_eid.startswith("s_")) else ""
+        self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+        if safe_eid and not init_mid and (not init_author or (self_id and init_author == self_id)):
+            self._prewarm_own_hero()
         cfg = json.dumps(
             {
                 "base": self.prefix,
@@ -1129,18 +1148,79 @@ class MomentsWebMixin:
         except (TypeError, ValueError):
             limit = 12
 
-        async def _build_profile(uid: str, fallback_name: str = "朋友圈") -> dict:
+        async def _build_profile(uid: str, fallback_name: str = "朋友圈", *, include_cover: bool = True) -> dict:
             uid_s = (uid or "").strip()
+            is_own = bool(include_cover and (not uid_s or uid_s == self_id))
+            signature = ""
+            cover_url = ""
+            cover_offset = 0
+            cover_rev = ""
+            avatar_rev = ""
+            avatar_avail = True
+            own_nick = ""
+            if is_own:
+                try:
+                    own_prof = await self.bridge.wx.own_profile(refresh=refresh)
+                except (WeChatError, httpx.HTTPError):
+                    own_prof = None
+                if isinstance(own_prof, dict):
+                    uname = str(own_prof.get("username") or "").strip()
+                    if uname and not self_id:
+                        self.bridge._set_self_wxid(uname)
+                    if uname and not uid_s:
+                        uid_s = uname
+                    own_nick = str(own_prof.get("nickname") or "").strip()
+                    signature = replace_wx_emojis(str(own_prof.get("signature") or "").strip())
+                    avatar_avail = bool(own_prof.get("avatarAvailable", True))
+                    avatar_rev = str(own_prof.get("avatarRevision") or "").strip()
+                    cover_url, cover_offset, cover_rev = self._moments_cover_meta(eid, ticket, own_prof.get("cover"))
+                    self._prewarm_own_hero(
+                        avatar_rev=avatar_rev,
+                        avatar_available=avatar_avail,
+                        cover_rev=cover_rev,
+                        cover_available=bool(cover_url),
+                    )
+            elif include_cover and uid_s:
+                try:
+                    ct = await self.bridge.wx.contact(uid_s)
+                except (WeChatError, httpx.HTTPError):
+                    ct = None
+                if isinstance(ct, dict):
+                    signature = replace_wx_emojis(str(ct.get("signature") or "").strip())
+
             if uid_s:
                 seen_uids.add(uid_s)
-                if uid_s == self_id:
-                    remark, nick = await self.bridge._contact_names(uid_s)
-                    pname = remark or nick or "我"
+                if is_own or uid_s == self_id:
+                    if own_nick:
+                        pname = replace_wx_emojis(own_nick)
+                    else:
+                        remark, nick = await self.bridge._contact_names(uid_s)
+                        pname = replace_wx_emojis(remark or nick or "我")
                 else:
                     pname = await self.bridge._moment_person_name(uid_s)
                 av_url = f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(uid_s, safe='')}?ticket={quote(ticket, safe='')}"
-                return {"id": uid_s, "name": pname, "avatarUrl": av_url}
-            return {"id": "", "name": fallback_name, "avatarUrl": ""}
+                if is_own and avatar_rev:
+                    av_url += f"&v={quote(avatar_rev, safe='')}"
+                return {
+                    "id": uid_s,
+                    "name": pname,
+                    "avatarUrl": av_url,
+                    "signature": signature,
+                    "coverUrl": cover_url,
+                    "coverOffset": cover_offset,
+                    "coverRevision": cover_rev,
+                    "canEditCover": is_own,
+                }
+            return {
+                "id": "",
+                "name": replace_wx_emojis(own_nick) if own_nick else fallback_name,
+                "avatarUrl": "",
+                "signature": signature,
+                "coverUrl": cover_url,
+                "coverOffset": cover_offset,
+                "coverRevision": cover_rev,
+                "canEditCover": is_own,
+            }
 
         try:
             if action in ("like", "unlike"):
@@ -1571,7 +1651,7 @@ class MomentsWebMixin:
                 enriched = await self._enrich_moment_for_web(
                     raw_post, eid, ticket, seen_uids, seen_pids, name_cache=name_cache,
                 )
-                profile = await _build_profile(str(raw_post.get("author") or self_id), "动态详情")
+                profile = await _build_profile(str(raw_post.get("author") or self_id), "动态详情", include_cover=False)
                 self._note_moments_allowed(eid, seen_uids, seen_pids)
                 self._maybe_prewarm_moments_media([enriched], single_post=True)
                 return web.json_response(
@@ -1585,8 +1665,11 @@ class MomentsWebMixin:
                     headers={"Cache-Control": "no-store"},
                 )
 
-            page = await self.bridge.wx.moments(
-                author=author or None, before=before, limit=limit, refresh=refresh,
+            page, profile = await asyncio.gather(
+                self.bridge.wx.moments(
+                    author=author or None, before=before, limit=limit, refresh=refresh,
+                ),
+                _build_profile(author or self_id, "朋友圈"),
             )
             raw_items = page.get("items") or []
             name_cache = {}
@@ -1596,7 +1679,6 @@ class MomentsWebMixin:
                 )
                 for p in raw_items
             )))
-            profile = await _build_profile(author or self_id, "朋友圈")
 
             unread_notices = 0
             latest_notice_avatar = ""
@@ -1787,6 +1869,255 @@ class MomentsWebMixin:
                 except Exception:
                     pass
 
+    def _moments_cover_meta(self, eid: str, ticket: str, cover: object) -> tuple[str, int, str]:
+        """Extract `(cover_url, cover_offset, cover_revision)` from an `OwnProfileView.cover` object."""
+        if not isinstance(cover, dict) or not cover.get("available"):
+            return "", 0, ""
+        rev = str(cover.get("revision") or "").strip()
+        try:
+            offset = max(-10000, min(10000, int(cover.get("offset") or 0)))
+        except (TypeError, ValueError):
+            offset = 0
+        url = f"{self.prefix}/moments/{quote(eid)}/cover?ticket={quote(ticket, safe='')}"
+        if rev:
+            url += f"&v={quote(rev, safe='')}"
+        return url, offset, rev
+
+    async def _get_own_cover(self, *, ver: str = "") -> tuple[bytes, str] | None:
+        """Singleflight-cached fetch of `GET /profile/cover`."""
+        owner = self._directory_identity()
+        ver_s = (ver or "").strip()
+        now = time.monotonic()
+        cached = self._own_cover_cache
+        if cached is not None and cached[0] == owner and (not ver_s or cached[1] == ver_s) and now < cached[4]:
+            return cached[2], cached[3]
+
+        key = (owner, ver_s)
+        task = self._own_cover_inflight.get(key)
+        if task is None:
+            async def _run() -> tuple[bytes, str] | None:
+                if owner != self._directory_identity():
+                    return None
+                try:
+                    got = await self.bridge.wx.own_cover()
+                except (WeChatError, httpx.HTTPError, asyncio.TimeoutError):
+                    return None
+                if got is None or owner != self._directory_identity():
+                    return None
+                raw, ctype = got
+                mime = _sniff_web_image_mime(raw, ctype)
+                self._own_cover_cache = (owner, ver_s, raw, mime, time.monotonic() + _MOMENTS_COVER_CACHE_TTL)
+                return raw, mime
+
+            task = asyncio.create_task(_run())
+            self._own_cover_inflight[key] = task
+
+            def _cleanup(t: asyncio.Task, k: tuple[str, str] = key) -> None:
+                if self._own_cover_inflight.get(k) is t:
+                    self._own_cover_inflight.pop(k, None)
+                if not t.cancelled():
+                    t.exception()
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    def _prewarm_own_hero(
+        self,
+        *,
+        avatar_rev: str | None = None,
+        avatar_available: bool | None = None,
+        cover_rev: str | None = None,
+        cover_available: bool | None = None,
+    ) -> None:
+        """Prewarm own avatar and Moments cover in background so hero images serve from RAM immediately."""
+        if not getattr(self.bridge, "wx_ready", False):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._own_hero_prewarm_task is not None and not self._own_hero_prewarm_task.done():
+            return
+        owner = self._directory_identity()
+        now = time.monotonic()
+        av_warm = (
+            self._own_avatar_cache is not None
+            and self._own_avatar_cache[0] == owner
+            and now < self._own_avatar_cache[4]
+            and (not avatar_rev or self._own_avatar_cache[1] == avatar_rev)
+        )
+        cov_warm = (
+            self._own_cover_cache is not None
+            and self._own_cover_cache[0] == owner
+            and now < self._own_cover_cache[4]
+            and (not cover_rev or self._own_cover_cache[1] == cover_rev)
+        )
+        if av_warm and (cov_warm or cover_available is False):
+            return
+
+        async def _run() -> None:
+            av_r = avatar_rev or ""
+            cov_r = cover_rev or ""
+            av_ok = avatar_available
+            cov_ok = cover_available
+            if av_ok is None or cov_ok is None:
+                try:
+                    prof = await self.bridge.wx.own_profile(refresh=False)
+                except (WeChatError, httpx.HTTPError, asyncio.TimeoutError):
+                    return
+                if not isinstance(prof, dict):
+                    return
+                if av_ok is None:
+                    av_ok = bool(prof.get("avatarAvailable", True))
+                    av_r = str(prof.get("avatarRevision") or "").strip()
+                if cov_ok is None:
+                    cov = prof.get("cover")
+                    cov_ok = bool(isinstance(cov, dict) and cov.get("available"))
+                    cov_r = str(cov.get("revision") or "").strip() if isinstance(cov, dict) else ""
+            jobs = []
+            if av_ok:
+                jobs.append(self._get_own_avatar(ver=av_r))
+            if cov_ok:
+                jobs.append(self._get_own_cover(ver=cov_r))
+            if jobs:
+                await asyncio.gather(*jobs, return_exceptions=True)
+
+        task = asyncio.create_task(_run())
+        self._own_hero_prewarm_task = task
+
+        def _done(t: asyncio.Task) -> None:
+            if self._own_hero_prewarm_task is t:
+                self._own_hero_prewarm_task = None
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_done)
+
+    async def _moments_cover(self, request: web.Request) -> web.Response:
+        """Proxy the logged-in account's Moments cover photo (`GET /profile/cover`) with revision caching."""
+        eid = request.match_info["eid"]
+        ticket = request.query.get("ticket", "")
+        bot_token = self.bridge.cfg.telegram.bot_token
+        if not verify_handoff_ticket(ticket, f"m:{eid}", bot_token):
+            return web.Response(status=403, text="forbidden")
+        ver = str(request.query.get("v") or "").strip()
+        got = await self._get_own_cover(ver=ver)
+        if got is None:
+            return web.Response(status=404, text="not found")
+        raw, mime = got
+        cache_ctl = "private, max-age=3600, immutable" if ver else "private, max-age=300"
+        return web.Response(
+            body=raw,
+            content_type=mime,
+            headers={
+                "Cache-Control": cache_ctl,
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def _moments_set_cover(self, request: web.Request) -> web.Response:
+        """Upload a new Moments cover photo (`PUT /profile/cover`) from the Moments Mini App."""
+        eid = request.match_info["eid"]
+        err = self._authorize_moments(
+            eid,
+            init_data=str(request.headers.get("X-Moments-Init-Data") or ""),
+            ticket=str(request.headers.get("X-Moments-Ticket") or request.query.get("ticket") or ""),
+            sig=str(request.headers.get("X-Moments-Sig") or request.query.get("sig") or ""),
+        )
+        if err:
+            return web.json_response(
+                {"error": err},
+                status=404 if "无效" in err or "过期" in err else 403,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not self.bridge.wx_ready:
+            return web.json_response(
+                {"error": "微信尚未登录，请先在 Telegram 发送 /wxlogin 登录后重试"},
+                status=503,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        offset: float | None = None
+        raw_offset = str(request.query.get("offset") or "").strip()
+        if raw_offset:
+            try:
+                offset = float(raw_offset)
+            except ValueError:
+                offset = math.nan
+            if not math.isfinite(offset) or offset < -1.0 or offset > 1.0:
+                return web.json_response(
+                    {"error": "封面位置偏移参数无效"},
+                    status=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        cl_hdr = request.headers.get("Content-Length")
+        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > _MOMENT_PROFILE_COVER_MAX_BYTES:
+            return web.json_response(
+                {"error": MOMENT_ERRORS["image_size_limit"]},
+                status=413,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        buf = bytearray()
+        async for chunk in request.content.iter_chunked(256 * 1024):
+            if not chunk:
+                continue
+            if len(buf) + len(chunk) > _MOMENT_PROFILE_COVER_MAX_BYTES:
+                return web.json_response(
+                    {"error": MOMENT_ERRORS["image_size_limit"]},
+                    status=413,
+                    headers={"Cache-Control": "no-store"},
+                )
+            buf.extend(chunk)
+        if not buf:
+            return web.json_response(
+                {"error": "上传的封面图片为空"},
+                status=400,
+                headers={"Cache-Control": "no-store"},
+            )
+        raw_bytes = bytes(buf)
+        mime = _sniff_cover_upload_mime(raw_bytes)
+        if mime is None:
+            return web.json_response(
+                {"error": MOMENT_ERRORS["invalid_own_profile_image"]},
+                status=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        try:
+            updated = await self.bridge.wx.upload_own_cover(raw_bytes, content_type=mime, offset=offset)
+        except WeChatError as e:
+            return web.json_response(
+                {"error": _moment_api_error(e)},
+                status=e.status if 400 <= e.status < 600 else 502,
+                headers={"Cache-Control": "no-store"},
+            )
+        except httpx.HTTPError as e:
+            return web.json_response(
+                {"error": f"更换封面失败：{e}"},
+                status=502,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        self._own_cover_cache = None
+        ticket = self._stable_moments_ticket(
+            eid, str(request.headers.get("X-Moments-Ticket") or request.query.get("ticket") or ""),
+        )
+        cover_url, cover_offset, cover_rev = self._moments_cover_meta(
+            eid, ticket, updated.get("cover") if isinstance(updated, dict) else None,
+        )
+        return web.json_response(
+            {
+                "ok": True,
+                "ticket": ticket,
+                "coverUrl": cover_url,
+                "coverOffset": cover_offset,
+                "coverRevision": cover_rev,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     async def _moments_draft_cover(self, request: web.Request) -> web.Response:
         """Serve an in-memory share-draft cover thumbnail under same-origin CSP (`img-src 'self'`)."""
         eid = request.match_info["eid"]
@@ -1816,17 +2147,20 @@ class MomentsWebMixin:
             return web.Response(status=403, text="forbidden")
         allowed = self._moments_allowed_avatars.get(eid)
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
-        if (allowed is None or uid not in allowed) and (not self_id or uid != self_id):
+        is_own = bool(self_id and uid == self_id)
+        if (allowed is None or uid not in allowed) and not is_own:
             return web.Response(status=403, text="forbidden")
-        got = await self._get_history_avatar(uid)
+        ver = str(request.query.get("v") or "").strip()
+        got = await self._get_own_avatar(ver=ver) if is_own else await self._get_history_avatar(uid)
         if got is None:
             return web.Response(status=404, text="not found")
         raw, content_type = got
+        cache_ctl = "private, max-age=3600, immutable" if (is_own and ver) else "private, max-age=300"
         return web.Response(
             body=raw,
             content_type=content_type,
             headers={
-                "Cache-Control": "private, max-age=300",
+                "Cache-Control": cache_ctl,
                 "X-Content-Type-Options": "nosniff",
             },
         )
