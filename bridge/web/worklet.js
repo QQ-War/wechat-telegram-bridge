@@ -4,7 +4,7 @@
 // (up to RX_MAX), and each RX_CALM seconds without one lowers it by 10 ms again. agent-wechat delivers 40 ms
 // packets whose spacing already varies by tens of ms before the internet leg to the phone, so a fixed 40 ms
 // start left almost no headroom and played the far end choppy.
-const RX_BASE = 0.08, RX_STEP = 0.02, RX_MAX = 0.2, RX_CALM = 10;
+const RX_BASE = 0.08, RX_STEP = 0.02, RX_MAX = 0.2, RX_CALM = 10, RX_IDLE_SEC = 30;
 
 function softClip(v) {
   const a = v < 0 ? -v : v;
@@ -75,8 +75,10 @@ class BridgeIO extends AudioWorkletProcessor {
     if (!t) {
       const size = this.net * 2;
       t = {b: new Float32Array(size), size, w: 0, r: 0, on: false, last: 0, fadeFrom: 0, fadePos: 0, fadeLen: 0,
-           tgt: this.net * RX_BASE, calm: 0};
+           tgt: this.net * RX_BASE, calm: 0, lastTick: this.ticks};
       this.tracks.set(id, t);
+    } else {
+      t.lastTick = this.ticks;
     }
     for (let i = 0; i < pcm.length; i++) { t.b[t.w % t.size] = pcm[i] / 32768; t.w++; }
     if (t.w - t.r > this.net * 0.4) {
@@ -246,6 +248,14 @@ class BridgeIO extends AudioWorkletProcessor {
       this.acc = 0; this.sum = 0; this.cnt = 0; this.n = 0; this.framePeak = 0;
     }
     this.ticks++;
+    if (this.tracks.size > 1 && (this.ticks & 63) === 0) {
+      const blockLen = (ch && ch.length) || 128;
+      const idleTicks = Math.max(1500, Math.round(((sampleRate || 48000) * RX_IDLE_SEC) / blockLen));
+      for (const [id, t] of this.tracks) {
+        if (this.tracks.size <= 1) break;
+        if (!t.on && (this.ticks - t.lastTick) > idleTicks) this.tracks.delete(id);
+      }
+    }
     if (this.stat && (this.ticks === 1 || (this.ticks & 63) === 0)) {
       const inPeak16 = Math.min(32767, Math.round(this.inPeak * 32767));
       const txPeak16 = this.txPeak;

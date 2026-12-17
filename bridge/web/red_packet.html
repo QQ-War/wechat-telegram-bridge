@@ -1330,6 +1330,7 @@
       if (typeof prevProxy === 'function') prevProxy(t, d);
     };
     window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (d && d.eventType === 'back_button_pressed') fire();

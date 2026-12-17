@@ -3097,6 +3097,29 @@
     }
   }
 
+  function buildListItemNode(it) {
+    var card = buildFavCard(it);
+    if (!state.selectMode) return card;
+    var row = document.createElement('div');
+    row.className = 'select-row';
+    var chk = document.createElement('span');
+    var on = !!state.selectedFavIds[it.id];
+    chk.className = 'sel-chk' + (on ? ' on' : '');
+    if (on) chk.appendChild(makeIconSpan('done', 13));
+    row.appendChild(chk);
+    row.appendChild(card);
+    row.addEventListener('click', function () {
+      var next = !state.selectedFavIds[it.id];
+      if (next) state.selectedFavIds[it.id] = true;
+      else delete state.selectedFavIds[it.id];
+      chk.className = 'sel-chk' + (next ? ' on' : '');
+      chk.innerHTML = '';
+      if (next) chk.appendChild(makeIconSpan('done', 13));
+      updateSelectHeaderAndDock();
+    });
+    return row;
+  }
+
   function renderListView() {
     renderHeader();
     if (!state.selectMode) {
@@ -3106,32 +3129,33 @@
     mainEl.innerHTML = '';
     var wrap = document.createElement('div');
     wrap.className = 'list-wrap';
+    var frag = document.createDocumentFragment();
     state.items.forEach(function (it) {
-      var card = buildFavCard(it);
-      if (state.selectMode) {
-        var row = document.createElement('div');
-        row.className = 'select-row';
-        var chk = document.createElement('span');
-        var on = !!state.selectedFavIds[it.id];
-        chk.className = 'sel-chk' + (on ? ' on' : '');
-        if (on) chk.appendChild(makeIconSpan('done', 13));
-        row.appendChild(chk);
-        row.appendChild(card);
-        row.addEventListener('click', function () {
-          var next = !state.selectedFavIds[it.id];
-          if (next) state.selectedFavIds[it.id] = true;
-          else delete state.selectedFavIds[it.id];
-          chk.className = 'sel-chk' + (next ? ' on' : '');
-          chk.innerHTML = '';
-          if (next) chk.appendChild(makeIconSpan('done', 13));
-          updateSelectHeaderAndDock();
-        });
-        wrap.appendChild(row);
-      } else {
-        wrap.appendChild(card);
-      }
+      frag.appendChild(buildListItemNode(it));
     });
+    wrap.appendChild(frag);
     mainEl.appendChild(wrap);
+    renderFooter('');
+  }
+
+  function appendListItems(newItems) {
+    var wrap = mainEl.querySelector('.list-wrap');
+    if (!wrap) {
+      renderListView();
+      return;
+    }
+    renderHeader();
+    if (!state.selectMode) {
+      renderCats();
+      renderTagBar();
+    }
+    if (newItems && newItems.length) {
+      var frag = document.createDocumentFragment();
+      newItems.forEach(function (it) {
+        frag.appendChild(buildListItemNode(it));
+      });
+      wrap.appendChild(frag);
+    }
     renderFooter('');
   }
 
@@ -5066,19 +5090,27 @@
         if (seq !== loadSeq) return;
         if (data.usage) state.usage = data.usage;
         var incoming = data.items || [];
+        var addedItems = [];
         if (isReset) {
           state.items = incoming;
         } else {
           var seen = {};
           state.items.forEach(function (x) { seen[x.id] = true; });
-          incoming.forEach(function (x) { if (!seen[x.id]) state.items.push(x); });
+          incoming.forEach(function (x) {
+            if (!seen[x.id]) {
+              seen[x.id] = true;
+              state.items.push(x);
+              addedItems.push(x);
+            }
+          });
         }
         if (Array.isArray(data.availableTypes)) {
           var amap = {};
           data.availableTypes.forEach(function (cid) { if (cid) amap[cid] = true; });
           state.availableTypes = amap;
         } else if (!state.cat && state.tagId == null) {
-          state.items.forEach(function (x) {
+          var scanItems = isReset ? state.items : addedItems;
+          scanItems.forEach(function (x) {
             var cid = favCatId(x && x.type);
             if (cid) state.availableTypes[cid] = true;
           });
@@ -5089,13 +5121,14 @@
       loadingMore = false;
       refreshBtn.classList.remove('spinning');
       state.hasLoaded = true;
-      renderListView();
+      if (isReset || state.search) renderListView();
+      else appendListItems(addedItems);
     } catch (e) {
       if (seq !== loadSeq) return;
       loading = false;
       loadingMore = false;
       refreshBtn.classList.remove('spinning');
-      renderListView();
+      if (isReset || !mainEl.querySelector('.list-wrap')) renderListView();
       renderFooter((e && e.message) || '读取收藏失败');
     }
   }
@@ -5214,6 +5247,7 @@
       if (typeof prevGlobal === 'function') prevGlobal(eventType, eventData);
     };
     window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (d && d.eventType === 'back_button_pressed') fire();

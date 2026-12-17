@@ -1482,6 +1482,7 @@
       if (typeof prevGlobal === 'function') prevGlobal(eventType, eventData);
     };
     window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (d && d.eventType === 'back_button_pressed') fire();
@@ -2349,7 +2350,73 @@
   }
 
   // Full Members Sub-view
+  var membersObserver = null;
+  var memberSearchTimer = null;
+  var MEMBER_BATCH_SIZE = 120;
+
+  function clearMembersBatch() {
+    if (membersObserver) {
+      try { membersObserver.disconnect(); } catch (e) {}
+      membersObserver = null;
+    }
+  }
+
+  function buildMemberRow(m) {
+    var row = document.createElement('div');
+    row.className = 'person-row' + (m.isSelf ? ' static' : '');
+    row.appendChild(makeAvatarNode(m.avatarUrl, m.nameRendered || m.name, m.id, 'row-av', ''));
+
+    var info = document.createElement('div');
+    info.className = 'row-info';
+    var nl = document.createElement('div');
+    nl.className = 'row-name-line';
+    var nm = document.createElement('span');
+    nm.className = 'row-name';
+    nm.textContent = m.nameRendered || m.name || m.id;
+    nl.appendChild(nm);
+    if (m.role === 'owner') {
+      var ob = document.createElement('span'); ob.className = 'mini-badge owner'; ob.textContent = '群主'; nl.appendChild(ob);
+    } else if (m.role === 'admin') {
+      var ab = document.createElement('span'); ab.className = 'mini-badge admin'; ab.textContent = '管理员'; nl.appendChild(ab);
+    }
+    if (m.isSelf) {
+      var sb = document.createElement('span'); sb.className = 'mini-badge self'; sb.textContent = '我'; nl.appendChild(sb);
+    }
+    info.appendChild(nl);
+
+    if (m.nickname && m.nickname !== (m.nameRendered || m.name)) {
+      var sub = document.createElement('div');
+      sub.className = 'row-sub';
+      sub.textContent = '昵称：' + m.nickname;
+      info.appendChild(sub);
+    }
+    row.appendChild(info);
+
+    var atName = m.groupNickname || m.nickname || m.name || m.id;
+    var atBtn = document.createElement('button');
+    atBtn.className = 'row-at-btn';
+    atBtn.type = 'button';
+    atBtn.textContent = '@复制';
+    atBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      copyText('@' + atName + ' ', ' @' + atName);
+    });
+    row.appendChild(atBtn);
+
+    if (!m.isSelf) {
+      row.appendChild(makeChevron());
+      row.addEventListener('click', function () { openMemberProfile(m); });
+    } else {
+      var sp = document.createElement('span');
+      sp.className = 'chev-slot';
+      sp.setAttribute('aria-hidden', 'true');
+      row.appendChild(sp);
+    }
+    return row;
+  }
+
   function buildMembersHost() {
+    clearMembersBatch();
     var frag = document.createDocumentFragment();
     var q = state.memberQuery.trim().toLowerCase();
     var list = state.members.filter(function (m) {
@@ -2373,60 +2440,57 @@
 
     var box = document.createElement('div');
     box.className = 'person-list';
-    list.forEach(function (m) {
-      var row = document.createElement('div');
-      row.className = 'person-row' + (m.isSelf ? ' static' : '');
-      row.appendChild(makeAvatarNode(m.avatarUrl, m.nameRendered || m.name, m.id, 'row-av', ''));
+    if (list.length <= MEMBER_BATCH_SIZE) {
+      var allFrag = document.createDocumentFragment();
+      for (var i = 0; i < list.length; i++) allFrag.appendChild(buildMemberRow(list[i]));
+      box.appendChild(allFrag);
+      frag.appendChild(box);
+      return frag;
+    }
 
-      var info = document.createElement('div');
-      info.className = 'row-info';
-      var nl = document.createElement('div');
-      nl.className = 'row-name-line';
-      var nm = document.createElement('span');
-      nm.className = 'row-name';
-      nm.textContent = m.nameRendered || m.name || m.id;
-      nl.appendChild(nm);
-      if (m.role === 'owner') {
-        var ob = document.createElement('span'); ob.className = 'mini-badge owner'; ob.textContent = '群主'; nl.appendChild(ob);
-      } else if (m.role === 'admin') {
-        var ab = document.createElement('span'); ab.className = 'mini-badge admin'; ab.textContent = '管理员'; nl.appendChild(ab);
-      }
-      if (m.isSelf) {
-        var sb = document.createElement('span'); sb.className = 'mini-badge self'; sb.textContent = '我'; nl.appendChild(sb);
-      }
-      info.appendChild(nl);
+    var rendered = 0;
+    var sentinel = document.createElement('div');
+    sentinel.className = 'members-sentinel';
+    sentinel.style.height = '1px';
 
-      if (m.nickname && m.nickname !== (m.nameRendered || m.name)) {
-        var sub = document.createElement('div');
-        sub.className = 'row-sub';
-        sub.textContent = '昵称：' + m.nickname;
-        info.appendChild(sub);
+    function appendBatch() {
+      var end = Math.min(list.length, rendered + MEMBER_BATCH_SIZE);
+      if (rendered >= end) return;
+      var batchFrag = document.createDocumentFragment();
+      for (var idx = rendered; idx < end; idx++) batchFrag.appendChild(buildMemberRow(list[idx]));
+      rendered = end;
+      box.appendChild(batchFrag);
+      if (rendered >= list.length) {
+        clearMembersBatch();
+        if (sentinel.parentNode) sentinel.parentNode.removeChild(sentinel);
       }
-      row.appendChild(info);
+    }
 
-      var atName = m.groupNickname || m.nickname || m.name || m.id;
-      var atBtn = document.createElement('button');
-      atBtn.className = 'row-at-btn';
-      atBtn.type = 'button';
-      atBtn.textContent = '@复制';
-      atBtn.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-        copyText('@' + atName + ' ', ' @' + atName);
-      });
-      row.appendChild(atBtn);
-
-      if (!m.isSelf) {
-        row.appendChild(makeChevron());
-        row.addEventListener('click', function () { openMemberProfile(m); });
-      } else {
-        var sp = document.createElement('span');
-        sp.className = 'chev-slot';
-        sp.setAttribute('aria-hidden', 'true');
-        row.appendChild(sp);
-      }
-      box.appendChild(row);
-    });
+    appendBatch();
     frag.appendChild(box);
+    if (rendered < list.length) {
+      frag.appendChild(sentinel);
+      if (typeof IntersectionObserver === 'function') {
+        membersObserver = new IntersectionObserver(function (entries) {
+          for (var ei = 0; ei < entries.length; ei++) {
+            if (entries[ei].isIntersecting) {
+              appendBatch();
+              break;
+            }
+          }
+        }, {root: null, rootMargin: '240px'});
+        membersObserver.observe(sentinel);
+      } else {
+        sentinel.style.height = '';
+        sentinel.className = 'list-hint';
+        var moreBtn = document.createElement('button');
+        moreBtn.className = 'row-at-btn';
+        moreBtn.type = 'button';
+        moreBtn.textContent = '加载更多成员';
+        moreBtn.addEventListener('click', appendBatch);
+        sentinel.appendChild(moreBtn);
+      }
+    }
     return frag;
   }
 
@@ -2436,6 +2500,7 @@
   }
 
   function renderMembersView() {
+    if (memberSearchTimer) { clearTimeout(memberSearchTimer); memberSearchTimer = null; }
     var frag = document.createDocumentFragment();
     var refBtn = document.createElement('button');
     refBtn.className = 'ghost-icon-btn' + (state.busyRefresh ? ' spinning' : '');
@@ -2460,10 +2525,17 @@
     clr.textContent = '×';
     clr.hidden = !state.memberQuery;
     clr.addEventListener('click', function () {
+      if (memberSearchTimer) { clearTimeout(memberSearchTimer); memberSearchTimer = null; }
       state.memberQuery = ''; inp.value = ''; clr.hidden = true; refreshMembersHost(); inp.focus();
     });
     inp.addEventListener('input', function () {
-      state.memberQuery = inp.value; clr.hidden = !inp.value; refreshMembersHost();
+      state.memberQuery = inp.value;
+      clr.hidden = !inp.value;
+      if (memberSearchTimer) clearTimeout(memberSearchTimer);
+      memberSearchTimer = setTimeout(function () {
+        memberSearchTimer = null;
+        refreshMembersHost();
+      }, 120);
     });
     sb.appendChild(inp); sb.appendChild(clr);
     body.appendChild(sb);
@@ -3110,6 +3182,8 @@
   }
 
   function render() {
+    clearMembersBatch();
+    if (memberSearchTimer) { clearTimeout(memberSearchTimer); memberSearchTimer = null; }
     var isSheetView = false;
     document.body.classList.toggle('view-sheet', isSheetView);
     var showNativeBack = backToPrev || (!state.loading && !state.error && state.view !== 'main');

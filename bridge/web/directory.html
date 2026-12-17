@@ -1969,81 +1969,145 @@
     }
   }
 
-  function hashMix(h, s) {
-    var str = String(s == null ? '' : s);
+  function hashMixNum(h, n) {
+    var v = (n | 0);
+    h = Math.imul(h ^ (v & 0xff), 16777619);
+    h = Math.imul(h ^ ((v >>> 8) & 0xff), 16777619);
+    h = Math.imul(h ^ ((v >>> 16) & 0xff), 16777619);
+    h = Math.imul(h ^ ((v >>> 24) & 0xff), 16777619);
+    return (h ^ 0x1f) >>> 0;
+  }
+
+  function hashMixStr(h, s) {
+    if (s == null || s === '') return (Math.imul(h ^ 0x01, 16777619) ^ 0x1f) >>> 0;
+    if (typeof s === 'number') return hashMixNum(h, s);
+    var str = typeof s === 'string' ? s : String(s);
     for (var i = 0; i < str.length; i++) {
       h = Math.imul(h ^ str.charCodeAt(i), 16777619);
     }
     return (h ^ 0x1f) >>> 0;
   }
 
+  var cachedDirSig = '';
+  var cachedDirMeta = null;
+
   function dirStateSignature() {
+    if (
+      cachedDirSig &&
+      cachedDirMeta &&
+      cachedDirMeta.friends === state.friends &&
+      cachedDirMeta.groups === state.groups &&
+      cachedDirMeta.labels === state.labels &&
+      cachedDirMeta.officialAccounts === state.officialAccounts &&
+      cachedDirMeta.wecom === state.wecom &&
+      cachedDirMeta.blocked === state.blocked &&
+      cachedDirMeta.counts === state.counts &&
+      cachedDirMeta.summaryGroups === state.summaryGroups &&
+      cachedDirMeta.labelsRefreshPending === state.labelsRefreshPending &&
+      cachedDirMeta.pendingRequests === (state.counts ? state.counts.pendingRequests : 0)
+    ) {
+      return cachedDirSig;
+    }
     var h1 = 2166136261;
     var h2 = 33554467;
-    var i;
-    function mix(v) {
-      h1 = hashMix(h1, v);
+    var i, j;
+    function mixStr(v) {
+      h1 = hashMixStr(h1, v);
       h2 = Math.imul(h2 ^ h1, 2246822519) >>> 0;
     }
-    mix(state.summaryGroups ? 1 : 0);
-    mix(state.labelsRefreshPending ? 1 : 0);
+    function mixNum(v) {
+      h1 = hashMixNum(h1, v);
+      h2 = Math.imul(h2 ^ h1, 2246822519) >>> 0;
+    }
+    mixNum((state.summaryGroups ? 1 : 0) | (state.labelsRefreshPending ? 2 : 0));
     var c = state.counts || {};
-    mix(c.friends || 0); mix(c.starred || 0); mix(c.blocked || 0);
-    mix(c.pendingRequests || 0); mix(c.chatsOnly || 0); mix(c.groups || 0);
-    mix(c.savedGroups || 0); mix(c.foldedGroups || 0); mix(c.labels || 0);
-    mix(c.oa || 0); mix(c.wecom || 0);
-    mix(state.labels.length);
-    for (i = 0; i < state.labels.length; i++) {
-      var lb = state.labels[i];
-      mix(lb.id); mix(lb.name); mix(lb.sortOrder); mix(lb.count);
+    mixNum(c.friends || 0); mixNum(c.starred || 0); mixNum(c.blocked || 0);
+    mixNum(c.pendingRequests || 0); mixNum(c.chatsOnly || 0); mixNum(c.groups || 0);
+    mixNum(c.savedGroups || 0); mixNum(c.foldedGroups || 0); mixNum(c.labels || 0);
+    mixNum(c.oa || 0); mixNum(c.wecom || 0);
+    var labels = state.labels;
+    mixNum(labels.length);
+    for (i = 0; i < labels.length; i++) {
+      var lb = labels[i];
+      mixStr(lb.id); mixStr(lb.name); mixNum(lb.sortOrder || 0); mixNum(lb.count || 0);
     }
-    mix(state.friends.length);
-    for (i = 0; i < state.friends.length; i++) {
-      var f = state.friends[i];
-      mix(f.id); mix(f.name); mix(f.remark); mix(f.nickname); mix(f.alias);
-      mix(f.letter); mix(f.chatsOnly ? 1 : 0); mix(f.starred ? 1 : 0);
-      mix(f.hasChat ? 1 : 0); mix(f.avatarUrl);
-      if (f.labelIds && f.labelIds.length) mix(f.labelIds.join(','));
+    var friends = state.friends;
+    mixNum(friends.length);
+    for (i = 0; i < friends.length; i++) {
+      var f = friends[i];
+      mixStr(f.id); mixStr(f.name); mixStr(f.remark); mixStr(f.nickname); mixStr(f.alias);
+      mixStr(f.letter);
+      mixNum((f.chatsOnly ? 1 : 0) | (f.starred ? 2 : 0) | (f.hasChat ? 4 : 0));
+      mixStr(f.avatarUrl);
+      var lids = f.labelIds;
+      if (lids && lids.length) {
+        mixNum(lids.length);
+        for (j = 0; j < lids.length; j++) mixStr(lids[j]);
+      }
     }
-    mix(state.groups.length);
-    for (i = 0; i < state.groups.length; i++) {
-      var g = state.groups[i];
-      mix(g.id); mix(g.name); mix(g.remark); mix(g.memberCount);
-      mix(g.savedToContacts ? 1 : 0); mix(g.isWecom ? 1 : 0);
-      mix(g.muted ? 1 : 0); mix(g.folded ? 1 : 0);
-      mix(g.hasChat ? 1 : 0); mix(g.avatarUrl);
+    var groups = state.groups;
+    mixNum(groups.length);
+    for (i = 0; i < groups.length; i++) {
+      var g = groups[i];
+      mixStr(g.id); mixStr(g.name); mixStr(g.remark); mixNum(g.memberCount || 0);
+      mixNum(
+        (g.savedToContacts ? 1 : 0) |
+        (g.isWecom ? 2 : 0) |
+        (g.muted ? 4 : 0) |
+        (g.folded ? 8 : 0) |
+        (g.hasChat ? 16 : 0)
+      );
+      mixStr(g.avatarUrl);
     }
-    mix(state.officialAccounts.length);
-    for (i = 0; i < state.officialAccounts.length; i++) {
-      var o = state.officialAccounts[i];
-      mix(o.id); mix(o.name); mix(o.hasChat ? 1 : 0); mix(o.avatarUrl);
+    var oas = state.officialAccounts;
+    mixNum(oas.length);
+    for (i = 0; i < oas.length; i++) {
+      var o = oas[i];
+      mixStr(o.id); mixStr(o.name); mixNum(o.hasChat ? 1 : 0); mixStr(o.avatarUrl);
     }
-    mix(state.wecom.length);
-    for (i = 0; i < state.wecom.length; i++) {
-      var w = state.wecom[i];
-      mix(w.id); mix(w.name); mix(w.remark); mix(w.company);
-      mix(w.starred ? 1 : 0); mix(w.hasChat ? 1 : 0); mix(w.avatarUrl);
+    var wecom = state.wecom;
+    mixNum(wecom.length);
+    for (i = 0; i < wecom.length; i++) {
+      var w = wecom[i];
+      mixStr(w.id); mixStr(w.name); mixStr(w.remark); mixStr(w.company);
+      mixNum((w.starred ? 1 : 0) | (w.hasChat ? 2 : 0));
+      mixStr(w.avatarUrl);
     }
-    mix(state.blocked.length);
-    for (i = 0; i < state.blocked.length; i++) {
-      var b = state.blocked[i];
-      mix(b.id); mix(b.name); mix(b.remark); mix(b.alias); mix(b.company);
-      mix(b.isWecom ? 1 : 0); mix(b.starred ? 1 : 0);
-      mix(b.hasChat ? 1 : 0); mix(b.avatarUrl);
+    var blocked = state.blocked;
+    mixNum(blocked.length);
+    for (i = 0; i < blocked.length; i++) {
+      var b = blocked[i];
+      mixStr(b.id); mixStr(b.name); mixStr(b.remark); mixStr(b.alias); mixStr(b.company);
+      mixNum((b.isWecom ? 1 : 0) | (b.starred ? 2 : 0) | (b.hasChat ? 4 : 0));
+      mixStr(b.avatarUrl);
     }
-    return [
-      state.friends.length,
-      state.groups.length,
-      state.labels.length,
-      state.officialAccounts.length,
-      state.wecom.length,
-      state.blocked.length,
-      h1.toString(16),
-      h2.toString(16)
-    ].join(':');
+    cachedDirSig =
+      friends.length + ':' +
+      groups.length + ':' +
+      labels.length + ':' +
+      oas.length + ':' +
+      wecom.length + ':' +
+      blocked.length + ':' +
+      h1.toString(16) + ':' +
+      h2.toString(16);
+    cachedDirMeta = {
+      friends: state.friends,
+      groups: state.groups,
+      labels: state.labels,
+      officialAccounts: state.officialAccounts,
+      wecom: state.wecom,
+      blocked: state.blocked,
+      counts: state.counts,
+      summaryGroups: state.summaryGroups,
+      labelsRefreshPending: state.labelsRefreshPending,
+      pendingRequests: state.counts ? state.counts.pendingRequests : 0
+    };
+    return cachedDirSig;
   }
 
   function applyDirState(data, skipCacheWrite) {
+    cachedDirSig = '';
+    cachedDirMeta = null;
     if (Array.isArray(data.friends)) state.friends = data.friends;
     if (Array.isArray(data.groups)) state.groups = data.groups;
     if (typeof data.summaryGroups === 'boolean') state.summaryGroups = data.summaryGroups;
@@ -2356,6 +2420,7 @@
       if (typeof prevGlobal === 'function') prevGlobal(eventType, eventData);
     };
     window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (d && d.eventType === 'back_button_pressed') fire();

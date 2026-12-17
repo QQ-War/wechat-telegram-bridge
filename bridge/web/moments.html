@@ -4985,6 +4985,7 @@
       if (typeof prevGlobal === 'function') prevGlobal(eventType, eventData);
     };
     window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (d && d.eventType === 'back_button_pressed') fire();
@@ -6788,13 +6789,28 @@
     return c;
   }
 
+  var audFriendsObserver = null;
+  var audSearchTimer = null;
+  function clearAudFriendsBatch() {
+    if (audFriendsObserver) {
+      try { audFriendsObserver.disconnect(); } catch (e) {}
+      audFriendsObserver = null;
+    }
+    if (audSearchTimer) {
+      clearTimeout(audSearchTimer);
+      audSearchTimer = null;
+    }
+  }
+
   function closeAudiencePicker() {
+    clearAudFriendsBatch();
     audOverlay.hidden = true;
     audDraft = null;
     syncOverlayBackButton();
   }
 
   function renderAudiencePicker() {
+    clearAudFriendsBatch();
     if (!audDraft) return;
     audBody.innerHTML = '';
     var cache = state.audienceCache;
@@ -6817,6 +6833,7 @@
       return;
     }
 
+    var fhd = null;
     if (audDraft.mode === 'mentions') {
       var selCount = Object.keys(audDraft.users).length;
       audTitle.textContent = '提醒谁看' + (selCount ? (' (' + selCount + '/10)') : '');
@@ -6868,16 +6885,20 @@
           tb.className = 'aud-tag' + (on ? ' on' : '');
           tb.textContent = lb.name + (lb.count ? (' (' + lb.count + ')') : '');
           tb.addEventListener('click', function () {
-            if (audDraft.labelIds[lb.id]) delete audDraft.labelIds[lb.id];
-            else audDraft.labelIds[lb.id] = true;
-            renderAudiencePicker();
+            var nextOn = !audDraft.labelIds[lb.id];
+            if (nextOn) audDraft.labelIds[lb.id] = true;
+            else delete audDraft.labelIds[lb.id];
+            tb.className = 'aud-tag' + (nextOn ? ' on' : '');
+            var np = audDraft.kind === 'visible_to' || audDraft.kind === 'hidden_from';
+            var pa = Object.keys(audDraft.users).length > 0 || Object.keys(audDraft.labelIds).length > 0;
+            audDoneBtn.disabled = np && !pa;
           });
           tbox.appendChild(tb);
         });
         audBody.appendChild(tbox);
       }
 
-      var fhd = document.createElement('div');
+      fhd = document.createElement('div');
       fhd.className = 'aud-sec-hd';
       fhd.textContent = '从通讯录选择好友（已选 ' + Object.keys(audDraft.users).length + ' 人）';
       audBody.appendChild(fhd);
@@ -6889,7 +6910,57 @@
     search.placeholder = '搜索好友名称或拼音';
     search.value = audDraft.query || '';
     var listHost = document.createElement('div');
+    var AUD_BATCH_THRESHOLD = 150;
+    var AUD_BATCH_SIZE = 120;
+    function buildFriendRow(f) {
+      var on = !!audDraft.users[f.id];
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'aud-person-row';
+      var chk = makeCircleCheck(on);
+      row.appendChild(chk);
+      var av = document.createElement('div');
+      av.className = 'aud-av';
+      fillAvatar(av, f.nameRendered || f.name, f.avatarUrl);
+      row.appendChild(av);
+      var nm = document.createElement('span');
+      nm.className = 'aud-person-name';
+      nm.textContent = f.nameRendered || f.name || f.id;
+      row.appendChild(nm);
+      row.addEventListener('click', function () {
+        if (!audDraft) return;
+        if (audDraft.users[f.id]) {
+          delete audDraft.users[f.id];
+        } else {
+          if (audDraft.mode === 'mentions' && Object.keys(audDraft.users).length >= 10) {
+            showToast('最多只能提醒 10 位好友');
+            return;
+          }
+          audDraft.users[f.id] = true;
+        }
+        var nextOn = !!audDraft.users[f.id];
+        var nextChk = makeCircleCheck(nextOn);
+        if (chk.parentNode === row) {
+          row.replaceChild(nextChk, chk);
+          chk = nextChk;
+        }
+        var uCnt = Object.keys(audDraft.users).length;
+        if (audDraft.mode === 'mentions') {
+          audTitle.textContent = '提醒谁看' + (uCnt ? (' (' + uCnt + '/10)') : '');
+        } else {
+          if (fhd) fhd.textContent = '从通讯录选择好友（已选 ' + uCnt + ' 人）';
+          var np = audDraft.kind === 'visible_to' || audDraft.kind === 'hidden_from';
+          var pa = uCnt > 0 || Object.keys(audDraft.labelIds).length > 0;
+          audDoneBtn.disabled = np && !pa;
+        }
+      });
+      return row;
+    }
     function fillFriends() {
+      if (audFriendsObserver) {
+        try { audFriendsObserver.disconnect(); } catch (e) {}
+        audFriendsObserver = null;
+      }
       listHost.innerHTML = '';
       var q = (audDraft.query || '').trim().toLowerCase();
       var rows = cache.friends.filter(function (f) {
@@ -6905,46 +6976,64 @@
         listHost.appendChild(em);
         return;
       }
-      rows.forEach(function (f) {
-        var on = !!audDraft.users[f.id];
-        var row = document.createElement('button');
-        row.type = 'button';
-        row.className = 'aud-person-row';
-        row.appendChild(makeCircleCheck(on));
-        var av = document.createElement('div');
-        av.className = 'aud-av';
-        fillAvatar(av, f.nameRendered || f.name, f.avatarUrl);
-        row.appendChild(av);
-        var nm = document.createElement('span');
-        nm.className = 'aud-person-name';
-        nm.textContent = f.nameRendered || f.name || f.id;
-        row.appendChild(nm);
-        row.addEventListener('click', function () {
-          if (audDraft.users[f.id]) {
-            delete audDraft.users[f.id];
-          } else {
-            if (audDraft.mode === 'mentions' && Object.keys(audDraft.users).length >= 10) {
-              showToast('最多只能提醒 10 位好友');
-              return;
+      if (rows.length <= AUD_BATCH_THRESHOLD) {
+        var allFrag = document.createDocumentFragment();
+        for (var i = 0; i < rows.length; i++) allFrag.appendChild(buildFriendRow(rows[i]));
+        listHost.appendChild(allFrag);
+        return;
+      }
+      var rendered = 0;
+      var sentinel = document.createElement('div');
+      sentinel.className = 'aud-sentinel';
+      sentinel.style.height = '1px';
+      function appendBatch() {
+        var end = Math.min(rows.length, rendered + AUD_BATCH_SIZE);
+        if (rendered >= end) return;
+        var frag = document.createDocumentFragment();
+        for (var idx = rendered; idx < end; idx++) frag.appendChild(buildFriendRow(rows[idx]));
+        rendered = end;
+        if (sentinel.parentNode === listHost) listHost.insertBefore(frag, sentinel);
+        else listHost.appendChild(frag);
+        if (rendered >= rows.length) {
+          if (audFriendsObserver) {
+            try { audFriendsObserver.disconnect(); } catch (e) {}
+            audFriendsObserver = null;
+          }
+          if (sentinel.parentNode) sentinel.parentNode.removeChild(sentinel);
+        }
+      }
+      listHost.appendChild(sentinel);
+      appendBatch();
+      if (rendered < rows.length) {
+        if (typeof IntersectionObserver === 'function') {
+          audFriendsObserver = new IntersectionObserver(function (entries) {
+            for (var ei = 0; ei < entries.length; ei++) {
+              if (entries[ei].isIntersecting) {
+                appendBatch();
+                break;
+              }
             }
-            audDraft.users[f.id] = true;
-          }
-          if (audDraft.mode === 'mentions') {
-            var cnt = Object.keys(audDraft.users).length;
-            audTitle.textContent = '提醒谁看' + (cnt ? (' (' + cnt + '/10)') : '');
-          } else {
-            var np = audDraft.kind === 'visible_to' || audDraft.kind === 'hidden_from';
-            var pa = Object.keys(audDraft.users).length > 0 || Object.keys(audDraft.labelIds).length > 0;
-            audDoneBtn.disabled = np && !pa;
-          }
-          fillFriends();
-        });
-        listHost.appendChild(row);
-      });
+          }, {root: audOverlay, rootMargin: '200px'});
+          audFriendsObserver.observe(sentinel);
+        } else {
+          sentinel.style.height = '';
+          sentinel.className = 'aud-empty';
+          var moreBtn = document.createElement('button');
+          moreBtn.type = 'button';
+          moreBtn.className = 'retry-btn';
+          moreBtn.textContent = '加载更多好友';
+          moreBtn.addEventListener('click', appendBatch);
+          sentinel.appendChild(moreBtn);
+        }
+      }
     }
     search.addEventListener('input', function () {
       audDraft.query = search.value;
-      fillFriends();
+      if (audSearchTimer) clearTimeout(audSearchTimer);
+      audSearchTimer = setTimeout(function () {
+        audSearchTimer = null;
+        if (audDraft) fillFriends();
+      }, 120);
     });
     audBody.appendChild(search);
     fillFriends();

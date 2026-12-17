@@ -196,6 +196,8 @@ border-top-color:#fff;animation:spin .8s linear infinite}
           window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || ''));
         } else if (window.external && 'notify' in window.external) {
           window.external.notify(JSON.stringify({eventType: type, eventData: data || ''}));
+        } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+          window.chrome.webview.postMessage(JSON.stringify({eventType: type, eventData: data || ''}));
         } else if (window.parent !== window) {
           window.parent.postMessage(JSON.stringify({eventType: type, eventData: data || ''}), '*');
         }
@@ -251,9 +253,25 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     return hp.get('h') || q.get('h') || '';
   }
   const pageUrl = location.origin + CFG.base + '/call/' + token;
-  const workletUrl = URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'}));
+  let workletUrl = '';
+  function getWorkletBlobUrl() {
+    if (!workletUrl && typeof WORKLET === 'string' && WORKLET) {
+      try { workletUrl = URL.createObjectURL(new Blob([WORKLET], {type: 'application/javascript'})); } catch (e) { workletUrl = ''; }
+    }
+    return workletUrl;
+  }
+  function revokeObjectUrls() {
+    if (workletUrl) {
+      try { URL.revokeObjectURL(workletUrl); } catch (e) {}
+      workletUrl = '';
+    }
+    if (silentWavUrl) {
+      try { URL.revokeObjectURL(silentWavUrl); } catch (e) {}
+      silentWavUrl = '';
+    }
+  }
 
-  let ws = null, wsOpen = false, st = null, audio = null, audioStarting = null, ended = false, fatal = false, retry = 0, reattach = false;
+  let ws = null, wsOpen = false, st = null, audio = null, audioStarting = null, ended = false, fatal = false, pageClosing = false, retry = 0, reattach = false, reconnectTimer = null;
   let browserHandoff = findHandoff();
   let timerBase = null, timerId = null, wakeLock = null, pending = null, lastPhase = null, micGranted = false;
   let closingConfirm = null, speakerOn = false, speakerSinkId = '', lastWorkletSpeaker = null, lastSentVisible = null;
@@ -450,7 +468,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     camStarting = (async () => {
       try {
         const stream = await gum;
-        if (myGen !== camGen || ended) { stream.getTracks().forEach((t) => t.stop()); return null; }
+        if (myGen !== camGen || ended || pageClosing) { stream.getTracks().forEach((t) => t.stop()); return null; }
         camStream = stream;
         const vid = $('selfVideo');
         vid.srcObject = stream;
@@ -1127,14 +1145,16 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     if (!ctx || !ctx.audioWorklet || typeof ctx.audioWorklet.addModule !== 'function' || typeof AudioWorkletNode !== 'function') {
       return false;
     }
-    const urls = [CFG.base + '/worklet.js', workletUrl];
-    for (let i = 0; i < urls.length; i++) {
-      if (!urls[i]) continue;
-      try {
-        await withTimeout(ctx.audioWorklet.addModule(urls[i]), 1500);
-        return true;
-      } catch (e) {}
-    }
+    try {
+      await withTimeout(ctx.audioWorklet.addModule(CFG.base + '/worklet.js'), 1500);
+      return true;
+    } catch (e) {}
+    const fallbackUrl = getWorkletBlobUrl();
+    if (!fallbackUrl) return false;
+    try {
+      await withTimeout(ctx.audioWorklet.addModule(fallbackUrl), 1500);
+      return true;
+    } catch (e) {}
     return false;
   }
 
@@ -1147,7 +1167,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
 
   // Receive jitter buffer (seconds), same as worklet.js: start at RX_BASE, +RX_STEP per underrun up to RX_MAX,
   // -10 ms per RX_CALM seconds without one.
-  const RX_BASE = 0.08, RX_STEP = 0.02, RX_MAX = 0.2, RX_CALM = 10;
+  const RX_BASE = 0.08, RX_STEP = 0.02, RX_MAX = 0.2, RX_CALM = 10, RX_IDLE_SEC = 30;
 
   // Main-thread ScriptProcessorNode fallback matching BridgeIO's exact MessagePort protocol for iOS WKWebViews
   // whose AudioWorklet GPUProcess fails to load or stalls after VoiceProcessingIO activation.
@@ -1190,8 +1210,10 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       if (!t) {
         const size = net * 2;
         t = {b: new Float32Array(size), size: size, w: 0, r: 0, on: false, last: 0, fadeFrom: 0, fadePos: 0, fadeLen: 0,
-             tgt: net * RX_BASE, calm: 0};
+             tgt: net * RX_BASE, calm: 0, lastTick: ticks};
         tracks.set(id, t);
+      } else {
+        t.lastTick = ticks;
       }
       for (let i = 0; i < pcm.length; i++) { t.b[t.w % t.size] = pcm[i] / 32768; t.w++; }
       if (t.w - t.r > net * 0.4) {
@@ -1209,6 +1231,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       else if (d.t === 'tx') tx = !!d.on;
       else if (d.t === 'speaker') speaker = !!d.on;
       else if (d.t === 'gain') inGain = d.v > 0 && d.v <= 8 ? d.v : 1;
+      else if (d.t === 'stop') tracks.clear();
     };
     sp.onaudioprocess = (ev) => {
       const ob = ev.outputBuffer, ch = ob && ob.numberOfChannels > 0 ? ob.getChannelData(0) : null;
@@ -1327,6 +1350,14 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         prevIn = 0; micGain = 1; acc = 0; sum = 0; cnt = 0; n = 0; framePeak = 0;
       }
       ticks++;
+      if (tracks.size > 1 && (ticks & 15) === 0) {
+        const blockLen = (ch && ch.length) || 1024;
+        const idleTicks = Math.max(1, Math.round((sr * RX_IDLE_SEC) / blockLen));
+        for (const [id, t] of tracks) {
+          if (tracks.size <= 1) break;
+          if (!t.on && (ticks - t.lastTick) > idleTicks) tracks.delete(id);
+        }
+      }
       if (port.onmessage && (ticks === 1 || (ticks & 15) === 0)) {
         const inPeak16 = Math.min(32767, Math.round(inPeak * 32767));
         const txPeak16 = txPeak;
@@ -1832,7 +1863,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       try {
         stream = await gum;
         audioGumMs = Math.round(nowMs() - audioT0);
-        if (ended) {
+        if (ended || pageClosing) {
           stream.getTracks().forEach((t) => t.stop());
           throw new Error('通话已结束');
         }
@@ -1862,7 +1893,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         pendingIosCtx = IS_IOS_OR_SAFARI ? ctx : null;
         let node = null, engine = 'worklet';
         const modOk = await loadWorkletModule(ctx);
-        if (ended) {
+        if (ended || pageClosing) {
           stream.getTracks().forEach((t) => t.stop());
           throw new Error('通话已结束');
         }
@@ -1897,7 +1928,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         try {
           if (navigator.wakeLock) {
             navigator.wakeLock.request('screen').then((l) => {
-              if (audio && audio.ctx === ctx) wakeLock = l; else l.release();
+              if (audio && audio.ctx === ctx && !pageClosing) wakeLock = l; else l.release();
             }).catch(() => {});
           }
         } catch (e) {}
@@ -2354,6 +2385,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     try { audio.ctx.onstatechange = null; } catch (e) {}
     try { audio.source && audio.source.disconnect(); } catch (e) {}
     try { audio.keepAlive && audio.keepAlive.disconnect(); } catch (e) {}
+    try { audio.node && audio.node.port && audio.node.port.postMessage({t: 'stop'}); } catch (e) {}
     try { audio.node && audio.node.disconnect && audio.node.disconnect(); } catch (e) {}
     try { audio.stream.getTracks().forEach((t) => t.stop()); } catch (e) {}
     try { audio.ctx.close(); } catch (e) {}
@@ -2757,6 +2789,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   }
 
   function connect() {
+    if (pageClosing) return;
     if (!token) { $('name').textContent = '链接无效'; fatal = true; return; }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(proto + '//' + location.host + CFG.base + '/ws');
@@ -2832,18 +2865,41 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       wsOpen = false;
       lastSentVisible = null;
       stopRingback();
-      if (fatal || ended) return;
+      if (fatal || ended || pageClosing) return;
       if (audio && (reattach || (st && st.mine))) reattach = true;
       if (st) st.mine = false;
       pending = null;
       if (st) render();
       else setStatus('连接中断，正在重连…', 'wait');
-      setTimeout(connect, Math.min(5000, 300 * Math.pow(2, retry++)));
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!fatal && !ended && !pageClosing) connect();
+      }, Math.min(5000, 300 * Math.pow(2, retry++)));
     };
   }
+  function teardownCallPage() {
+    if (pageClosing) return;
+    pageClosing = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (timerId) { clearInterval(timerId); timerId = null; }
+    stopRingback();
+    stopCamera();
+    clearRemoteVideo();
+    stopAudio();
+    try { wakeLock && wakeLock.release(); } catch (e) {}
+    wakeLock = null;
+    if (ws) {
+      const sock = ws;
+      ws = null;
+      wsOpen = false;
+      try { sock.onopen = sock.onmessage = sock.onerror = sock.onclose = null; } catch (e) {}
+      try { sock.close(1000, 'pagehide'); } catch (e) { try { sock.close(); } catch (_) {} }
+    }
+    revokeObjectUrls();
+  }
   if (window.addEventListener) {
-    window.addEventListener('pagehide', stopRingback);
-    window.addEventListener('beforeunload', stopRingback);
+    window.addEventListener('pagehide', teardownCallPage);
+    window.addEventListener('beforeunload', teardownCallPage);
   }
   connect();
 })();

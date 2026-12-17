@@ -1106,6 +1106,8 @@
         window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || {}));
       } else if (window.external && window.external.notify) {
         window.external.notify(JSON.stringify({eventType: type, eventData: data || {}}));
+      } else if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+        window.chrome.webview.postMessage(JSON.stringify({eventType: type, eventData: data || {}}));
       } else if (window.parent && window.parent !== window) {
         window.parent.postMessage(JSON.stringify({eventType: type, eventData: data || {}}), '*');
       }
@@ -1341,6 +1343,27 @@
       if (ev === 'back_button_pressed') fire();
       if (typeof prevWv === 'function') prevWv(ev, data);
     };
+    window.TelegramGameProxy = window.TelegramGameProxy || {};
+    var prevProxy = window.TelegramGameProxy.receiveEvent;
+    window.TelegramGameProxy.receiveEvent = function (ev, data) {
+      if (ev === 'back_button_pressed') fire();
+      if (typeof prevProxy === 'function') prevProxy(ev, data);
+    };
+    var prevGlobal = window.TelegramGameProxy_receiveEvent;
+    window.TelegramGameProxy_receiveEvent = function (ev, data) {
+      if (ev === 'back_button_pressed') fire();
+      if (typeof prevGlobal === 'function') prevGlobal(ev, data);
+    };
+    window.addEventListener('message', function (ev) {
+      if (ev.source && ev.source !== window.parent) return;
+      try {
+        var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        if (d && d.eventType === 'back_button_pressed') fire();
+      } catch (e) {}
+    });
+    if (window.Telegram.WebApp && window.Telegram.WebApp.onEvent) {
+      try { window.Telegram.WebApp.onEvent('backButtonClicked', fire); } catch (e) {}
+    }
     window.addEventListener('keydown', function (e) {
       if (e.key === 'Escape' && hasOpenOverlay()) closeTopOverlay();
     });
@@ -2013,7 +2036,11 @@
       if (footerRaw) {
         try { qrFooter.textContent = decodeURIComponent(footerRaw); } catch (e) { qrFooter.textContent = footerRaw; }
       }
-      if (qrBlobUrl) { try { URL.revokeObjectURL(qrBlobUrl); } catch (e) {} }
+      if (qrModalMask.hidden) {
+        setQrBusy(false);
+        return;
+      }
+      revokeQrBlobUrl();
       qrBlobUrl = URL.createObjectURL(blob);
       qrImg.src = qrBlobUrl;
       qrImg.hidden = false;
@@ -2028,6 +2055,15 @@
     }
   }
 
+  function revokeQrBlobUrl() {
+    if (qrBlobUrl) {
+      try { URL.revokeObjectURL(qrBlobUrl); } catch (e) {}
+      qrBlobUrl = '';
+    }
+    qrImg.removeAttribute('src');
+    qrImg.hidden = true;
+  }
+
   function openQrModal() {
     qrStyleClassic.classList.toggle('active', qrStyle === 'classic');
     qrStyleColorful.classList.toggle('active', qrStyle === 'colorful');
@@ -2038,8 +2074,10 @@
   function closeQrModal() {
     qrModalMask.hidden = true;
     qrResetConfirmMask.hidden = true;
+    revokeQrBlobUrl();
     syncBackButton();
   }
+  window.addEventListener('pagehide', revokeQrBlobUrl);
 
   heroQrBtn.addEventListener('click', function (e) { e.stopPropagation(); openQrModal(); });
   qrModalClose.addEventListener('click', closeQrModal);
