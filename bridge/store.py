@@ -143,7 +143,7 @@ class Store:
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.execute("PRAGMA busy_timeout=5000")
-        self.db.execute("PRAGMA cache_size=-4096")
+        self.db.execute("PRAGMA cache_size=-2048")
         self.db.execute("PRAGMA journal_size_limit=4194304")
         self.db.execute("PRAGMA temp_store=FILE")
         self.db.executescript(SCHEMA)
@@ -175,6 +175,15 @@ class Store:
         self._closed = True
         try:
             self.db.close()
+        except Exception:
+            pass
+
+    def shrink_memory(self) -> None:
+        """Release unused SQLite page-cache memory when idle and outside a transaction."""
+        if self._closed or self.db.in_transaction:
+            return
+        try:
+            self.db.execute("PRAGMA shrink_memory")
         except Exception:
             pass
 
@@ -256,6 +265,8 @@ class Store:
         with self._tx():
             for table, keep in candidates:
                 removed[table] = self._prune_table(table, keep)
+        if any(removed.values()):
+            self.shrink_memory()
         return removed
 
     def _maybe_prune(self) -> None:

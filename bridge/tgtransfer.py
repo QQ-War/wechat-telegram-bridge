@@ -24,7 +24,6 @@ from typing import Any
 
 from telethon import errors, functions, helpers, types
 from telethon.network.mtprotosender import MTProtoSender
-from telethon.tl.alltlobjects import LAYER
 
 log = logging.getLogger("bridge")
 
@@ -200,6 +199,8 @@ async def _close_senders(client, slots: list[_SenderSlot], borrowed: object | No
 
 async def _call_slot(slot: _SenderSlot, client, req):
     if slot.needs_init:
+        from telethon.tl.alltlobjects import LAYER
+
         wrapped = functions.InvokeWithLayerRequest(
             LAYER,
             functions.InvokeWithoutUpdatesRequest(_clone_init_request(client, req)),
@@ -762,8 +763,10 @@ async def upload_file_parallel(
 
         if is_big:
             return types.InputFileBig(file_id, part_count, file_name), workers_used
-        assert run.hash_md5 is not None
-        assert run.md5_state[0] == part_count and not run.md5_state[1]
+        if run.hash_md5 is None:
+            raise RuntimeError("Missing MD5 hasher for small file upload")
+        if not (run.md5_state[0] == part_count and not run.md5_state[1]):
+            raise RuntimeError("Incomplete MD5 state for uploaded file parts")
         return types.InputFile(file_id, part_count, file_name, run.hash_md5.hexdigest()), workers_used
     except asyncio.CancelledError:
         raise

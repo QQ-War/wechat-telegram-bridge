@@ -6,9 +6,10 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import logging
 import sys
+import threading
 
 from .config import load_config
-from .core import Bridge
+from .tgstub import install_botonly_telethon_stub, suppress_telethon_optional_imports
 
 
 def main() -> None:
@@ -28,8 +29,20 @@ def main() -> None:
     except (OSError, ValueError) as e:
         sys.exit(str(e))
 
+    if not (cfg.telegram.api_id and cfg.telegram.api_hash):
+        install_botonly_telethon_stub()
+        from .core import Bridge
+    else:
+        with suppress_telethon_optional_imports(allow_aiohttp=bool(cfg.bridge.web_app_url)):
+            from .core import Bridge
+
     async def run() -> None:
-        # Cap worker threads so glibc does not spawn many long-lived malloc arenas for asyncio.to_thread().
+        # Cap worker threads & thread stack size (1 MiB instead of Linux's 8 MiB default)
+        # so glibc does not spawn many long-lived malloc arenas for asyncio.to_thread().
+        try:
+            threading.stack_size(1024 * 1024)
+        except (ValueError, RuntimeError):
+            pass
         loop = asyncio.get_running_loop()
         loop.set_default_executor(ThreadPoolExecutor(max_workers=4, thread_name_prefix="bridge-worker"))
         bridge = Bridge(cfg)

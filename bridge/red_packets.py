@@ -1093,7 +1093,10 @@ class RedPacketsMixin:
                 res = await self.wx.open_red_packet(mid)
             except Exception as e:
                 if is_pre_send_open_error(e):
-                    assert isinstance(e, WeChatError)
+                    if not isinstance(e, WeChatError):
+                        raise RuntimeError(
+                            f"Expected WeChatError for pre-send open failure, got {type(e).__name__}"
+                        ) from e
                     pre_send_err = e
                 elif isinstance(e, (*_POST_SEND_TRANSPORT_ERRORS, WeChatError, httpx.HTTPError)):
                     log.warning("Red packet open uncertain for %s (%s: %s); never retrying", mid, type(e).__name__, e)
@@ -1142,7 +1145,8 @@ class RedPacketsMixin:
             await event.answer("拆红包失败")
             return
 
-        assert res is not None
+        if res is None:
+            raise RuntimeError("Red packet open returned no result")
         if outcome in ("done", "settled"):
             resolved_status = _resolved_red_packet_status(res)
             detail = res.get("detail") if isinstance(res.get("detail"), dict) else None

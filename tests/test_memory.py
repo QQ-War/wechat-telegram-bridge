@@ -1,11 +1,13 @@
 """Tests for runtime memory optimizations: lazy imports, idle cleanup, disk spill, and bounded caches."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import gzip
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -100,7 +102,7 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
                 busy_timeout = store.db.execute("PRAGMA busy_timeout").fetchone()[0]
                 journal_limit = store.db.execute("PRAGMA journal_size_limit").fetchone()[0]
                 temp_store = store.db.execute("PRAGMA temp_store").fetchone()[0]
-                self.assertEqual(cache_size, -4096)
+                self.assertEqual(cache_size, -2048)
                 self.assertEqual(synchronous, 1)  # NORMAL
                 self.assertEqual(busy_timeout, 5000)
                 self.assertEqual(journal_limit, 4194304)
@@ -110,8 +112,14 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
                 }
                 self.assertIn("tg_fwd_index_server", indexes)
                 self.assertIn("msgmap_side_tg_msg", indexes)
+                # shrink_memory() is safe when idle, inside a transaction, and after close().
+                store.shrink_memory()
+                with store._tx():
+                    store.shrink_memory()
+                store.close()
+                store.shrink_memory()
             finally:
-                store.db.close()
+                store.close()
 
     def test_docker_and_compose_configure_glibc_malloc_and_precompiled_bytecode(self):
         from bridge import wechat
@@ -119,10 +127,15 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
         root = Path(__file__).resolve().parent.parent
         dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
         compose = (root / "compose.yaml").read_text(encoding="utf-8")
+        self.assertIn("PYTHONMALLOC=malloc", dockerfile)
+        self.assertIn("PYTHONNODEBUGRANGES=1", dockerfile)
         self.assertIn("MALLOC_ARENA_MAX=2", dockerfile)
         self.assertIn("MALLOC_TRIM_THRESHOLD_=65536", dockerfile)
+        self.assertIn("bridge._slim_telethon", dockerfile)
         self.assertIn("compileall -b -q -f /opt/dist-packages/telethon/tl", dockerfile)
         self.assertIn("compileall -q", dockerfile)
+        self.assertIn('"/usr/bin/python", "-OO", "-m", "bridge"', dockerfile)
+        self.assertIn("PYTHONMALLOC", compose)
         self.assertIn("MALLOC_ARENA_MAX", compose)
         self.assertIn("MALLOC_TRIM_THRESHOLD_", compose)
         self.assertEqual(wechat.MEDIA_SPILL_BYTES, 1 * 1024 * 1024)
@@ -498,6 +511,20 @@ class StickerAndMemTests(unittest.TestCase):
                 self.assertNotIn(-500, b._unpaired_tg_user)
                 self.assertNotIn(-500, b._unpaired_tg_bot)
 
+                # Periodic sweep removes stale entries across inactive chats in all 4 pairing dicts.
+                b.unpaired_bot[-601].append((("text", "old1"), ("wx1", "m1", "s1"), 10.0))
+                b.unpaired_user[-602].append((("text", "old2"), 99, 10.0))
+                b._unpaired_tg_user[-603].append((("text", "old3"), 100, 10.0))
+                b._unpaired_tg_bot[-604].append((("text", "old4"), 101, 10.0))
+                b.unpaired_bot[-605].append((("text", "fresh"), ("wx2", "m2", "s2"), 900.0))
+                removed = b._sweep_unpaired(now=1000.0, max_age=300.0)
+                self.assertEqual(removed, 4)
+                self.assertNotIn(-601, b.unpaired_bot)
+                self.assertNotIn(-602, b.unpaired_user)
+                self.assertNotIn(-603, b._unpaired_tg_user)
+                self.assertNotIn(-604, b._unpaired_tg_bot)
+                self.assertIn(-605, b.unpaired_bot)
+
                 req = {
                     "dial_id": "d1",
                     "kind": "conference",
@@ -593,6 +620,243 @@ class StickerAndMemTests(unittest.TestCase):
         asyncio.run(_run())
         self.assertEqual(len(trim_tids), 1)
         self.assertNotEqual(trim_tids[0], main_tid)
+
+
+class TelethonStubAndSlimmerTests(unittest.TestCase):
+    @staticmethod
+    def _run_py_json(script: str, *, extra_env: dict[str, str] | None = None, flags: tuple[str, ...] = ()) -> dict:
+        env = os.environ.copy()
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run(
+            [sys.executable, *flags, "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if res.returncode != 0:
+            raise AssertionError(f"Subprocess failed ({res.returncode}):\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_botonly_telethon_stub_skips_real_telethon_forwards_message_and_reduces_heap(self):
+        stock = self._run_py_json(
+            "import gc, json, tracemalloc\n"
+            "tracemalloc.start()\n"
+            "import bridge.core\n"
+            "gc.collect()\n"
+            "cur, _ = tracemalloc.get_traced_memory()\n"
+            "print(json.dumps({'cur': cur}))\n"
+        )
+        botonly = self._run_py_json(
+            "import asyncio, gc, json, sys, tempfile, tracemalloc\n"
+            "from pathlib import Path\n"
+            "import httpx\n"
+            "tracemalloc.start()\n"
+            "from bridge.tgstub import install_botonly_telethon_stub\n"
+            "installed = install_botonly_telethon_stub()\n"
+            "import bridge.core as core\n"
+            "from bridge import botapi, tghtml\n"
+            "from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig\n"
+            "from telethon import Button, errors, types\n"
+            "gc.collect()\n"
+            "cur, _ = tracemalloc.get_traced_memory()\n"
+            "plain, ents = tghtml.HTML.parse('<b>Hi</b> <a href=\"https://example.com\">url</a> <tg-time unix=\"1700000000\" format=\"t\">now</tg-time>')\n"
+            "rendered = tghtml.HTML.unparse(plain, ents)\n"
+            "chunks = tghtml.split_html('<b>Hello</b> world', limit=100)\n"
+            "kb = botapi.serialize_buttons([[Button.inline('OK', b'ok'), Button.url('Link', 'https://example.com')]])\n"
+            "# Dynamic fallback attributes on stub types & errors must never raise AttributeError.\n"
+            "dyn_t = types.FutureUnseenType(foo=123)\n"
+            "dyn_e = errors.FutureUnseenError(request=None, message='FUTURE')\n"
+            "sent_calls = []\n"
+            "def handler(req: httpx.Request) -> httpx.Response:\n"
+            "    if req.url.path.endswith('/sendMessage'):\n"
+            "        body = json.loads(req.content.decode('utf-8'))\n"
+            "        sent_calls.append(body)\n"
+            "        return httpx.Response(200, json={'ok': True, 'result': {'message_id': 77, 'date': 1700000000, 'chat': {'id': body['chat_id'], 'type': 'supergroup'}, 'text': body['text']}})\n"
+            "    return httpx.Response(200, json={'ok': True, 'result': {}})\n"
+            "async def run_fwd():\n"
+            "    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:\n"
+            "        cfg = Config(\n"
+            "            WeChatConfig(token='tok'),\n"
+            "            TelegramConfig(api_id=0, api_hash='', bot_token='1:abc'),\n"
+            "            BridgeConfig(mode='topics', forum_chat=-1001234567890),\n"
+            "            Path(tmp) / 'config.toml',\n"
+            "        )\n"
+            "        b = core.Bridge(cfg)\n"
+            "        try:\n"
+            "            b.owner_id = 12345\n"
+            "            b.tg_ready.set()\n"
+            "            b.wx_ready = True\n"
+            "            b.forum_chat = -1001234567890\n"
+            "            b.bot._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))\n"
+            "            b.bot._external_http = False\n"
+            "            b.store.link_topic('wxid_alice', -1001234567890, 5, 'Alice')\n"
+            "            msg_obj = {'threadId': 'wxid_alice', 'id': 'm1', 'serverId': 's1', 'type': 1, 'direction': 'incoming', 'senderId': 'wxid_alice', 'body': 'hello botonly', 'timestamp': 1700000000}\n"
+            "            async def fake_message(_mid): return msg_obj\n"
+            "            async def fake_thread(_tid): return {'id': _tid, 'kind': 'direct', 'name': 'Alice'}\n"
+            "            async def fake_contact(_cid): return {'remark': 'Alice', 'nickname': 'Alice'}\n"
+            "            b.wx.message = fake_message\n"
+            "            b.wx.thread = fake_thread\n"
+            "            b.wx.contact = fake_contact\n"
+            "            await b.on_wx_message('m1', 'live')\n"
+            "        finally:\n"
+            "            await b.bot.disconnect()\n"
+            "            await b.close()\n"
+            "asyncio.run(run_fwd())\n"
+            "print(json.dumps({\n"
+            "    'installed': installed,\n"
+            "    'cur': cur,\n"
+            "    'alltlobjects_loaded': 'telethon.tl.alltlobjects' in sys.modules,\n"
+            "    'aiohttp_loaded': 'aiohttp' in sys.modules,\n"
+            "    'pil_loaded': 'PIL' in sys.modules,\n"
+            "    'cryptg_loaded': 'cryptg' in sys.modules,\n"
+            "    'plain': plain,\n"
+            "    'ents_len': len(ents),\n"
+            "    'rendered_has_time': '<tg-time' in rendered,\n"
+            "    'chunks': chunks,\n"
+            "    'kb_ok': kb == {'inline_keyboard': [[{'text': 'OK', 'callback_data': 'ok'}, {'text': 'Link', 'url': 'https://example.com'}]]},\n"
+            "    'dyn_ok': dyn_t.foo == 123 and isinstance(dyn_e, errors.RPCError),\n"
+            "    'sent_count': len(sent_calls),\n"
+            "    'sent_text': sent_calls[0]['text'] if sent_calls else '',\n"
+            "}))\n"
+        )
+        self.assertTrue(botonly["installed"])
+        self.assertFalse(botonly["alltlobjects_loaded"])
+        self.assertFalse(botonly["aiohttp_loaded"])
+        self.assertFalse(botonly["pil_loaded"])
+        self.assertFalse(botonly["cryptg_loaded"])
+        self.assertEqual(botonly["plain"], "Hi url now")
+        self.assertEqual(botonly["ents_len"], 3)
+        self.assertTrue(botonly["rendered_has_time"])
+        self.assertEqual(botonly["chunks"], ["<b>Hello</b> world"])
+        self.assertTrue(botonly["kb_ok"])
+        self.assertTrue(botonly["dyn_ok"])
+        self.assertEqual(botonly["sent_count"], 1)
+        self.assertIn("hello botonly", botonly["sent_text"])
+        # Bot-only stub saves well over 15 MiB of traced Python heap compared to stock Telethon.
+        saved_mib = (stock["cur"] - botonly["cur"]) / (1024 * 1024)
+        self.assertGreater(saved_mib, 15.0, f"Expected >15 MiB savings, got {saved_mib:.2f} MiB")
+
+    def test_mtproto_optional_import_suppressor_defers_aiohttp_and_pil(self):
+        out = self._run_py_json(
+            "import io, json, sys\n"
+            "from bridge.tgstub import suppress_telethon_optional_imports\n"
+            "with suppress_telethon_optional_imports(allow_aiohttp=False):\n"
+            "    import telethon\n"
+            "    import bridge.core\n"
+            "before_aiohttp = 'aiohttp' in sys.modules\n"
+            "before_pil = 'PIL' in sys.modules\n"
+            "import telethon.client.uploads as uploads\n"
+            "# Non-image call does not load PIL.\n"
+            "uploads._resize_photo_if_needed(io.BytesIO(b'x'), False)\n"
+            "after_non_image_pil = 'PIL' in sys.modules\n"
+            "# Image call lazily loads PIL on demand.\n"
+            "uploads._resize_photo_if_needed(io.BytesIO(b'not-a-valid-image'), True)\n"
+            "after_image_pil = 'PIL' in sys.modules and uploads.PIL is not None\n"
+            "print(json.dumps({\n"
+            "    'before_aiohttp': before_aiohttp,\n"
+            "    'before_pil': before_pil,\n"
+            "    'after_non_image_pil': after_non_image_pil,\n"
+            "    'after_image_pil': after_image_pil,\n"
+            "}))\n"
+        )
+        self.assertFalse(out["before_aiohttp"])
+        self.assertFalse(out["before_pil"])
+        self.assertFalse(out["after_non_image_pil"])
+        self.assertTrue(out["after_image_pil"])
+
+    def test_slim_telethon_tree_prunes_unused_requests_and_errors_and_reduces_heap(self):
+        import telethon
+        from bridge._slim_telethon import slim_telethon_tree
+
+        root = Path(__file__).resolve().parent.parent
+        stock = self._run_py_json(
+            "import gc, json, tracemalloc\n"
+            "import telethon.tl.types as tt\n"
+            "stock_types = len([n for n in dir(tt) if n[0].isupper()])\n"
+            "tracemalloc.start()\n"
+            "import bridge.core\n"
+            "gc.collect()\n"
+            "cur, _ = tracemalloc.get_traced_memory()\n"
+            "print(json.dumps({'cur': cur, 'stock_types': stock_types}))\n"
+        )
+        # Measure clean baseline with tracemalloc started before telethon import.
+        stock_full = self._run_py_json(
+            "import gc, json, tracemalloc\n"
+            "tracemalloc.start()\n"
+            "import bridge.core\n"
+            "gc.collect()\n"
+            "cur, _ = tracemalloc.get_traced_memory()\n"
+            "print(json.dumps({'cur': cur}))\n"
+        )
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            tmp_telethon = Path(tmp) / "telethon"
+            shutil.copytree(Path(telethon.__file__).parent, tmp_telethon)
+            stats = slim_telethon_tree(tmp_telethon, [root / "bridge"])
+            self.assertGreater(stats["requests_pruned"], 500)
+            self.assertEqual(stats["alltlobjects_pruned"], stats["requests_pruned"])
+            self.assertGreater(stats["errors_pruned"], 300)
+            self.assertEqual(stats["downloads_patched"], 1)
+            self.assertEqual(stats["uploads_patched"], 1)
+
+            slim = self._run_py_json(
+                f"import gc, json, sys, tracemalloc\n"
+                f"sys.path.insert(0, {tmp!r})\n"
+                "tracemalloc.start()\n"
+                "import telethon\n"
+                "import bridge.core\n"
+                "import telethon.errors as te\n"
+                "import telethon.tl.types as tt\n"
+                "from types import SimpleNamespace\n"
+                "gc.collect()\n"
+                "cur, _ = tracemalloc.get_traced_memory()\n"
+                "err = te.rpc_message_to_error(SimpleNamespace(error_code=400, error_message='ABOUT_TOO_LONG'), object())\n"
+                "fw = te.rpc_message_to_error(SimpleNamespace(error_code=420, error_message='FLOOD_WAIT_17'), object())\n"
+                "slim_types = len([n for n in dir(tt) if n[0].isupper()])\n"
+                "print(json.dumps({\n"
+                "    'cur': cur,\n"
+                "    'slim_types': slim_types,\n"
+                "    'from_tmp': str(telethon.__file__).startswith(sys.path[0]),\n"
+                "    'aiohttp_loaded': 'aiohttp' in sys.modules,\n"
+                "    'pil_loaded': 'PIL' in sys.modules,\n"
+                "    'pruned_err_ok': isinstance(err, te.BadRequestError) and err.message == 'ABOUT_TOO_LONG',\n"
+                "    'capture_err_ok': isinstance(fw, te.FloodWaitError) and fw.seconds == 17,\n"
+                "}))\n"
+            )
+            self.assertTrue(slim["from_tmp"])
+            self.assertEqual(slim["slim_types"], stock["stock_types"])
+            self.assertFalse(slim["aiohttp_loaded"])
+            self.assertFalse(slim["pil_loaded"])
+            self.assertTrue(slim["pruned_err_ok"])
+            self.assertTrue(slim["capture_err_ok"])
+            saved_mib = (stock_full["cur"] - slim["cur"]) / (1024 * 1024)
+            self.assertGreater(saved_mib, 5.0, f"Expected >5 MiB savings from slimmer, got {saved_mib:.2f} MiB")
+
+    def test_no_bare_asserts_in_owned_runtime_modules(self):
+        root = Path(__file__).resolve().parent.parent / "bridge"
+        owned = (
+            "__main__.py",
+            "core.py",
+            "store.py",
+            "mem.py",
+            "tgstub.py",
+            "_slim_telethon.py",
+            "botapi.py",
+            "wechat.py",
+            "tgtransfer.py",
+            "stickers.py",
+            "login.py",
+            "red_packets.py",
+        )
+        found: list[str] = []
+        for name in owned:
+            tree = ast.parse((root / name).read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Assert):
+                    found.append(f"{name}:{node.lineno}")
+        self.assertEqual(found, [], f"Bare asserts found in -OO-hardened modules: {found}")
 
 
 if __name__ == "__main__":

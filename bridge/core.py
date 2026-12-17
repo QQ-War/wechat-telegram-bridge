@@ -486,6 +486,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self.unpaired_user: dict[int, list] = defaultdict(list)  # payload: user-side message id
         self._unpaired_tg_user: dict[int, list] = defaultdict(list)
         self._unpaired_tg_bot: dict[int, list] = defaultdict(list)
+        self._last_unpaired_sweep: float = 0.0
         self._user_to_bot_msg: dict[tuple[int, int], int] = {}
         self._bot_pair_events: dict[tuple[int, int], asyncio.Event] = {}
         self._bot_pair_wait: float = 0.5
@@ -2835,7 +2836,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             media = None
             xhs_direct = None
             if should_trim:
-                schedule_trim_memory()
+                self._trim_idle_memory()
         tg_send_s = time.monotonic() - t_tg0
         if media_size >= tgtransfer.LOG_MEDIA_MIN_BYTES:
             log.info(
@@ -2900,9 +2901,41 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         def _clear() -> None:
             self._card_cache_handle = None
             cards.clear_caches()
-            schedule_trim_memory(min_interval=0.0)
+            self._trim_idle_memory(min_interval=0.0)
 
         self._card_cache_handle = loop.call_later(self._card_cache_idle_seconds, _clear)
+
+    def _sweep_unpaired(self, now: float | None = None, *, max_age: float = 300.0) -> int:
+        """Sweep stale fingerprints across all chats in every pairing queue and drop empty keys."""
+        if now is None:
+            now = time.monotonic()
+        self._last_unpaired_sweep = now
+        removed = 0
+        for mapping in (
+            self.unpaired_bot,
+            self.unpaired_user,
+            self._unpaired_tg_user,
+            self._unpaired_tg_bot,
+        ):
+            for chat_id in list(mapping):
+                q = mapping.get(chat_id)
+                if not q:
+                    mapping.pop(chat_id, None)
+                    continue
+                before = len(q)
+                kept = [e for e in q if now - e[2] < max_age][-50:]
+                removed += before - len(kept)
+                if kept:
+                    q[:] = kept
+                else:
+                    mapping.pop(chat_id, None)
+        return removed
+
+    def _trim_idle_memory(self, *, min_interval: float = 15.0) -> None:
+        """Sweep stale pairing entries, shrink SQLite page cache, and schedule allocator trim."""
+        self._sweep_unpaired()
+        self.store.shrink_memory()
+        schedule_trim_memory(min_interval=min_interval)
 
     # --- pairing the two views of a bridged message ----------------------
     async def on_user_sees_bot_message(self, event) -> None:
@@ -2925,6 +2958,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         user_fwd: tuple[int, str, str] | None = None,
     ) -> None:
         now = time.monotonic()
+        if now - self._last_unpaired_sweep >= 60.0:
+            self._sweep_unpaired(now)
         mine, other = (self.unpaired_bot, self.unpaired_user) if bot else (self.unpaired_user, self.unpaired_bot)
         for d in (mine, other):
             if q := d.get(chat):
@@ -2985,6 +3020,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if chat_id < -1000000000000:
             return
         now = time.monotonic()
+        if now - self._last_unpaired_sweep >= 60.0:
+            self._sweep_unpaired(now)
         mine, other = (self._unpaired_tg_user, self._unpaired_tg_bot) if user_id is not None else (
             self._unpaired_tg_bot, self._unpaired_tg_user)
         for d in (mine, other):
@@ -3969,7 +4006,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         finally:
             media.close()
             if should_trim:
-                schedule_trim_memory()
+                self._trim_idle_memory()
         if not sent:
             return
         try:

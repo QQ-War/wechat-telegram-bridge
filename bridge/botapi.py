@@ -224,7 +224,8 @@ def _build_socks_http_client(proxy_url: str, timeout: httpx.Timeout) -> httpx.As
                 extensions=request.extensions,
             )
             resp = await self._pool.handle_async_request(req)
-            assert isinstance(resp.stream, Iterable) or hasattr(resp.stream, "__aiter__")
+            if not (isinstance(resp.stream, Iterable) or hasattr(resp.stream, "__aiter__")):
+                raise RuntimeError(f"Expected iterable response stream, got {type(resp.stream).__name__}")
 
             class _RespStream(httpx.AsyncByteStream):
                 def __init__(self, s: Any):

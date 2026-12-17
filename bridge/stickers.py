@@ -1043,7 +1043,8 @@ def _ffmpeg_rgba_to_gif(frames: Sequence[Image.Image | bytes], width: int, heigh
             timer = threading.Timer(120.0, _kill_on_timeout)
             timer.start()
             try:
-                assert proc.stdin is not None
+                if proc.stdin is None:
+                    raise RuntimeError("ffmpeg subprocess missing stdin pipe")
                 try:
                     multi_trans = transparent and len(frames) > 1
                     for frame in frames:
@@ -1505,7 +1506,8 @@ def _decode_video_rgba_frames(
             timer = threading.Timer(120.0, _kill_on_timeout)
             timer.start()
             try:
-                assert proc.stdout is not None
+                if proc.stdout is None:
+                    raise RuntimeError("ffmpeg subprocess missing stdout pipe")
                 try:
                     frames, width, height = _read_pam_rgba_frames(
                         proc.stdout, allow_empty=True, clean_alpha=preserve_alpha

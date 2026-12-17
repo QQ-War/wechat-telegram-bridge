@@ -139,10 +139,10 @@ RUN apt-get update \
     && echo 'faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9  /stage/usr/share/fonts/opentype/noto/NotoSansSC-Regular.otf' \
         | sha256sum -c -
 
-# Precompile bytecode so CPython never builds a ~175 MiB AST for telethon/tl/types/__init__.py at
-# startup (which otherwise fragments glibc's heap and adds ~38 MiB permanent RSS). Auto-generated
-# telethon/tl + telethon/errors classes are compiled with -OO -b into sourceless .pyc (stripping
-# thousands of docstrings while keeping runtime asserts active), and wheel .so DWARF info is stripped.
+# Precompile bytecode with -OO and PYTHONNODEBUGRANGES=1 so CPython never builds a ~175 MiB AST for
+# telethon/tl/types/__init__.py at startup (which otherwise fragments glibc's heap and adds ~38 MiB
+# permanent RSS), strips PEP 657 debug column tables + docstrings, tree-shakes unused Telethon
+# TLRequest/RPCError classes, and strips wheel .so DWARF info.
 WORKDIR /build
 COPY requirements.txt .
 RUN pip install --no-cache-dir --no-compile --disable-pip-version-check \
@@ -150,9 +150,6 @@ RUN pip install --no-cache-dir --no-compile --disable-pip-version-check \
     && find /opt/dist-packages -type f \( -name '*.so' -o -name '*.so.*' \) -exec strip --strip-unneeded {} + \
     && rm -rf /opt/dist-packages/bin \
     && find /opt/dist-packages -type d -name '__pycache__' -exec rm -rf {} + \
-    && python3 -OO -m compileall -b -q -f /opt/dist-packages/telethon/tl /opt/dist-packages/telethon/errors \
-    && find /opt/dist-packages/telethon/tl /opt/dist-packages/telethon/errors -type f -name '*.py' -delete \
-    && python3 -m compileall -q -j"$(nproc)" /opt/dist-packages \
     && rl=/opt/dist-packages/rlottie_python \
     && real=$(find "$rl" -maxdepth 1 -type f -name 'librlottie.so.*.*' | head -n 1) \
     && if [ -n "$real" ]; then \
@@ -165,12 +162,17 @@ RUN pip install --no-cache-dir --no-compile --disable-pip-version-check \
     fi
 
 COPY bridge /stage/app/bridge
-RUN python3 -m compileall -q -j"$(nproc)" /stage/app/bridge
+RUN PYTHONPATH=/stage/app python3 -m bridge._slim_telethon /opt/dist-packages/telethon /stage/app/bridge \
+    && PYTHONNODEBUGRANGES=1 python3 -OO -m compileall -b -q -f /opt/dist-packages/telethon/tl /opt/dist-packages/telethon/errors \
+    && find /opt/dist-packages/telethon/tl /opt/dist-packages/telethon/errors -type f -name '*.py' -delete \
+    && PYTHONNODEBUGRANGES=1 python3 -OO -m compileall -q -j"$(nproc)" /opt/dist-packages /stage/app/bridge
 
 FROM gcr.io/distroless/python3-debian13:nonroot
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONMALLOC=malloc \
+    PYTHONNODEBUGRANGES=1 \
     MALLOC_ARENA_MAX=2 \
     MALLOC_TRIM_THRESHOLD_=65536 \
     BRIDGE_DATA_DIR=/app/data \
@@ -190,4 +192,4 @@ COPY --from=builder --chown=10002:10002 /stage/app/data /app/data
 COPY --from=builder /stage/app/config /app/config
 USER 10002:10002
 
-ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/python", "-m", "bridge", "/app/config/config.toml"]
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/bin/python", "-OO", "-m", "bridge", "/app/config/config.toml"]

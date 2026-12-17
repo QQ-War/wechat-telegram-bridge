@@ -454,7 +454,8 @@ class _DownloadSink:
             return Media(bytes(self._buf), mime, filename)
         self._file.close()
         self._file = None
-        assert self._dir is not None
+        if self._dir is None:
+            raise RuntimeError("Spilled media buffer missing temporary directory")
         path = os.path.join(self._dir, _safe_filename(filename))
         os.replace(os.path.join(self._dir, "download.part"), path)
         self._dir = None
@@ -1429,7 +1430,8 @@ class WeChatClient:
             empty_eligible_result="unsupported_media",
             check_actual_variant=True,
         )
-        assert res is not None
+        if res is None:
+            raise RuntimeError("Favorite item media download returned None")
         return res
 
     async def download_favorite_note_html(
@@ -1658,7 +1660,8 @@ class WeChatClient:
             stream_ctx = ctx
             resp = r
             break
-        assert stream_ctx is not None and resp is not None
+        if stream_ctx is None or resp is None:
+            raise RuntimeError("Stream request loop exited without a response")
         try:
             yield resp
         finally:
@@ -2507,7 +2510,8 @@ class WeChatClient:
         `"wxgf_decoder_unavailable"` without streaming the raw wxgf bytes."""
         res = await self._download_media(message, max_bytes, channels=False, raw_wxgf=raw_wxgf,
                                          preview_only=preview_only)
-        assert res is not None
+        if res is None:
+            raise RuntimeError("Message media download returned None")
         return res
 
     async def _download_media(self, message: dict, max_bytes: int, *, channels: bool,
@@ -2605,7 +2609,8 @@ class WeChatClient:
             empty_eligible_result="unsupported_media",
         )
         if not isinstance(asset, dict):
-            assert isinstance(asset, str)
+            if not isinstance(asset, str):
+                raise RuntimeError(f"Expected asset dict or error code string, got {type(asset).__name__}")
             return asset
         return await self._stream_asset_to_media(
             asset,

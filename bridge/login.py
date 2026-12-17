@@ -929,7 +929,8 @@ class LoginMixin:
                 if already_signed_in:
                     await self.notify("✅ 微信已恢复在线。", buttons=self._private_keyboard())
                     return True
-                assert op is not None
+                if op is None:
+                    raise RuntimeError("Login operation missing after starting WeChat login")
                 if start_notice and not notice_sent and op.get("state") != "succeeded":
                     notice_sent = True
                     await self.notify(start_notice)
