@@ -10,6 +10,7 @@ import contextlib
 import contextvars
 import html
 import json
+import re
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -77,10 +78,31 @@ class Article:
     video_size: tuple[int, int] = (0, 0)
 
 
+def _clean_https_host(parts) -> str:
+    """Return clean lowercase hostname if URL has no userinfo and only standard port (None/80/443), else ''."""
+    if parts.username is not None or parts.password is not None:
+        return ""
+    try:
+        port = parts.port
+    except ValueError:
+        return ""
+    if port not in (None, 80, 443):
+        return ""
+    host = (parts.hostname or "").strip().lower()
+    if not host or any(c.isspace() for c in host):
+        return ""
+    return f"[{host}]" if ":" in host else host
+
+
 def normalize_url(url: str) -> str:
-    """https, lowercase host, no fragment: the cache / article-id key for a reader URL."""
-    parts = urlsplit(html.unescape(url.strip()))
-    return urlunsplit(("https", parts.netloc.lower(), parts.path, parts.query, ""))
+    """https, lowercase host (no userinfo or non-standard port), no fragment: cache / article-id key."""
+    parts = urlsplit(html.unescape((url or "").strip()))
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("invalid_url")
+    host = _clean_https_host(parts)
+    if not host:
+        raise ValueError("invalid_url")
+    return urlunsplit(("https", host, parts.path, parts.query, ""))
 
 
 _CURRENT_FETCHER: contextvars.ContextVar[ArticleFetcher | None] = contextvars.ContextVar(
@@ -264,18 +286,50 @@ def _safe_js_literal(value: str) -> str:
     return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+def _safe_href(url: str, *, allow_relative: bool = False) -> str:
+    """Allow only http(s) URLs (and optionally safe root-relative paths) in href/src attributes."""
+    u = (url or "").strip()
+    if not u:
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in u):
+        return ""
+    if allow_relative and u.startswith("/") and not u.startswith("//"):
+        return u
+    try:
+        parts = urlsplit(u)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() in ("http", "https") and parts.hostname:
+        return u
+    return ""
+
+
+def render_template(template: str, replacements: dict[str, str]) -> str:
+    """Single-pass placeholder substitution so values containing other placeholders are never re-expanded."""
+    if not replacements:
+        return template
+    pattern = re.compile("|".join(re.escape(k) for k in replacements))
+    return pattern.sub(lambda m: replacements[m.group(0)], template)
+
+
+_READER_TMPL_RE = re.compile(r"__(?:TITLE|HEAD|BAR|NONCE|BODY)__")
+_REDIRECT_TMPL_RE = re.compile(r"__(?:REASON|URL_ATTR|URL_JS|RETRY|OPEN|NONCE)__")
+
+
 def render_page(article: Article | None, *, error: str = "", source_url: str = "",
                 nonce: str = "", retry_url: str = "") -> str:
-    url = article.url if article else source_url
+    url = _safe_href(article.url if article else source_url)
+    safe_retry = _safe_href(retry_url, allow_relative=True)
     if article is not None:
         meta = " · ".join(x for x in (article.account, article.author if article.author != article.account else "",
                                       _fmt_date(article.published)) if x)
         if article.content:
             body = article.content
         else:
+            safe_cover = _safe_href(article.cover)
             body = (f'<p>{html.escape(article.description)}</p>' if article.description else "") + \
-                   (f'<p><img src="{html.escape(article.cover)}" referrerpolicy="no-referrer"></p>'
-                    if article.cover else "") + \
+                   (f'<p><img src="{html.escape(safe_cover, quote=True)}" referrerpolicy="no-referrer"></p>'
+                    if safe_cover else "") + \
                    '<p class="wx-media">［此类文章暂不支持阅读模式，请打开原文查看］</p>'
         head = (f'<h1 class="title">{html.escape(article.title)}</h1>'
                 + (f'<div class="meta">{html.escape(meta)}</div>' if meta else ""))
@@ -285,31 +339,41 @@ def render_page(article: Article | None, *, error: str = "", source_url: str = "
         title = "无法打开文章"
         head = '<h1 class="title">无法打开文章</h1>'
         body = f'<p class="err">{html.escape(error or "文章不存在或链接已失效")}</p>'
-        retry_btn = (f'<a class="retry" data-inapp="1" href="{html.escape(retry_url)}">重试</a>'
-                     if retry_url else "")
-    open_btn = (f'<a class="open" id="open" data-inapp="1" href="{html.escape(url)}">打开原文</a>'
+        retry_btn = (f'<a class="retry" data-inapp="1" href="{html.escape(safe_retry, quote=True)}">重试</a>'
+                     if safe_retry else "")
+    open_btn = (f'<a class="open" id="open" data-inapp="1" href="{html.escape(url, quote=True)}">打开原文</a>'
                 if url else "")
     bar_inner = f'<div class="bar-inner">{retry_btn}{open_btn}</div>' if (retry_btn or open_btn) else ""
-    return (READER_HTML.replace("__TITLE__", html.escape(title)).replace("__HEAD__", head)
-            .replace("__BAR__", bar_inner).replace("__NONCE__", nonce).replace("__BODY__", body))
+    values = {
+        "__TITLE__": html.escape(title),
+        "__HEAD__": head,
+        "__BAR__": bar_inner,
+        "__NONCE__": html.escape(nonce, quote=True),
+        "__BODY__": body,
+    }
+    return _READER_TMPL_RE.sub(lambda m: values[m.group(0)], READER_HTML)
 
 
 def render_redirect_page(source_url: str, *, reason: str = "", retry_url: str = "", nonce: str = "",
                          open_label: str = "立即打开原文") -> str:
     """Mini App handoff page: expands the Mini App and navigates in place to the original URL."""
-    safe_url = html.escape(source_url, quote=True)
+    valid_url = _safe_href(source_url)
+    valid_retry = _safe_href(retry_url, allow_relative=True)
+    safe_url = html.escape(valid_url, quote=True)
     safe_reason = html.escape(reason or "正在打开原文…")
-    retry_btn = (f'<a class="retry" data-inapp="1" href="{html.escape(retry_url, quote=True)}">重试阅读模式</a>'
-                 if retry_url else "")
+    retry_btn = (f'<a class="retry" data-inapp="1" href="{html.escape(valid_retry, quote=True)}">重试阅读模式</a>'
+                 if valid_retry else "")
     open_btn = (f'<a class="open" data-inapp="1" href="{safe_url}">{html.escape(open_label)}</a>'
-                if source_url else "")
-    return (REDIRECT_HTML
-            .replace("__REASON__", safe_reason)
-            .replace("__URL_ATTR__", safe_url)
-            .replace("__URL_JS__", _safe_js_literal(source_url))
-            .replace("__RETRY__", retry_btn)
-            .replace("__OPEN__", open_btn)
-            .replace("__NONCE__", nonce))
+                if valid_url else "")
+    values = {
+        "__REASON__": safe_reason,
+        "__URL_ATTR__": safe_url,
+        "__URL_JS__": _safe_js_literal(valid_url),
+        "__RETRY__": retry_btn,
+        "__OPEN__": open_btn,
+        "__NONCE__": html.escape(nonce, quote=True),
+    }
+    return _REDIRECT_TMPL_RE.sub(lambda m: values[m.group(0)], REDIRECT_HTML)
 
 
 READER_HTML = load_text("reader.html")

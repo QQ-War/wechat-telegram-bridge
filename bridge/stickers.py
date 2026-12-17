@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -92,6 +93,14 @@ WX_STICKER_MAX_BYTES = 1024 * 1024
 WX_STICKER_FAST_BYTES = WX_STICKER_MAX_BYTES
 WX_STICKER_MAX_FRAMES = 200
 WX_STICKER_MAX_SECONDS = 9.5
+MAX_TGS_JSON_BYTES = 5 * 1024 * 1024
+
+_RLOTTIE_CACHE_LOCK = threading.Lock()
+_RLOTTIE_CONFIGURED_CLS: object | None = None
+_TOOL_CACHE_LOCK = threading.Lock()
+_TOOL_CACHE: dict[str, tuple[object, str, str | None]] = {}
+_REVERSE_CACHE_MAGIC = b"WXTGV1\n"
+_DEFAULT_REVERSE_CACHE: StickerDiskCache | None = None
 
 
 def wechat_sticker_media_info(data: bytes) -> tuple[str, str]:
@@ -153,18 +162,35 @@ TG_VIDEO_STICKER_MAX_FPS = 30
 
 
 def find_ffmpeg() -> str | None:
-    exe = shutil.which("ffmpeg")
-    if exe:
-        return exe
-    try:  # optional, for running without a system ffmpeg (e.g. local tests on Windows)
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None
+    which_fn = shutil.which
+    path_env = os.environ.get("PATH", "")
+    with _TOOL_CACHE_LOCK:
+        cached = _TOOL_CACHE.get("ffmpeg")
+        if cached is not None and cached[0] is which_fn and cached[1] == path_env:
+            return cached[2]
+    exe = which_fn("ffmpeg")
+    if not exe:
+        try:  # optional, for running without a system ffmpeg (e.g. local tests on Windows)
+            import imageio_ffmpeg
+            exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            exe = None
+    with _TOOL_CACHE_LOCK:
+        _TOOL_CACHE["ffmpeg"] = (which_fn, path_env, exe)
+    return exe
 
 
 def find_gifsicle() -> str | None:
-    return shutil.which("gifsicle")
+    which_fn = shutil.which
+    path_env = os.environ.get("PATH", "")
+    with _TOOL_CACHE_LOCK:
+        cached = _TOOL_CACHE.get("gifsicle")
+        if cached is not None and cached[0] is which_fn and cached[1] == path_env:
+            return cached[2]
+    exe = which_fn("gifsicle")
+    with _TOOL_CACHE_LOCK:
+        _TOOL_CACHE["gifsicle"] = (which_fn, path_env, exe)
+    return exe
 
 
 def on_white(im: Image.Image) -> Image.Image:
@@ -252,8 +278,8 @@ def _validate_hevc_stream(stream: bytes) -> bool:
     return vps and sps and pps and picture
 
 
-def _parse_wxgf_container(data: bytes) -> tuple[list[bytes], list[bytes]]:
-    """Parse a WXGF container (versions 0 to 5) into `(colour_frames, alpha_frames)`.
+def _parse_wxgf_container_meta(data: bytes) -> tuple[list[bytes], list[bytes], list[int]]:
+    """Parse a WXGF container (versions 0 to 5) into `(colour_frames, alpha_frames, durations_ms)`.
 
     Follows official Linux WeChat / agent-wechat `wxgf_container.rs`:
     - Header: `wxgf`, u8 header len, MSB-first bit fields (version 0..=5, width, height,
@@ -307,8 +333,7 @@ def _parse_wxgf_container(data: bytes) -> tuple[list[bytes], list[bytes]]:
     if has_alpha:
         _alpha_type = read_bits(7)
     fixed_duration = read_bits(1) == 1
-    if fixed_duration:
-        _duration = read_bits(16)
+    fixed_duration_ms = read_bits(16) if fixed_duration else 0
     fixed_disposal = read_bits(1) == 1
     if fixed_disposal:
         _disposal = read_bits(2)
@@ -376,6 +401,7 @@ def _parse_wxgf_container(data: bytes) -> tuple[list[bytes], list[bytes]]:
 
     colour: list[bytes] = []
     alpha: list[bytes] = []
+    durations_ms: list[int] = []
     for _ in range(frame_count):
         if version >= 2:
             if read_u8() != 0 or read_u8() > _WXGF_MAX_VERSION or read_u8() > 3:
@@ -386,7 +412,9 @@ def _parse_wxgf_container(data: bytes) -> tuple[list[bytes], list[bytes]]:
             elif size_sel == 1:
                 take(8)
         if not fixed_duration:
-            take(2)
+            durations_ms.append(read_u16())
+        else:
+            durations_ms.append(fixed_duration_ms)
         if not fixed_disposal:
             take(1)
         if has_alpha:
@@ -405,7 +433,28 @@ def _parse_wxgf_container(data: bytes) -> tuple[list[bytes], list[bytes]]:
         and all(_hevc_starts_ok(a) for a in alpha[1:])
     ):
         alpha = []
+    return colour, alpha, durations_ms
+
+
+def _parse_wxgf_container(data: bytes) -> tuple[list[bytes], list[bytes]]:
+    """Parse a WXGF container (versions 0 to 5) into `(colour_frames, alpha_frames)`."""
+    colour, alpha, _ = _parse_wxgf_container_meta(data)
     return colour, alpha
+
+
+def _wxgf_container_fps(data: bytes) -> float | None:
+    """Derive frame rate from explicit WXGF container frame durations when unambiguous, else None."""
+    try:
+        colour, _, durations_ms = _parse_wxgf_container_meta(data)
+    except ValueError:
+        return None
+    if len(colour) <= 1 or len(durations_ms) != len(colour) or not all(d > 0 for d in durations_ms):
+        return None
+    avg_ms = sum(durations_ms) / len(durations_ms)
+    if avg_ms <= 0:
+        return None
+    fps = 1000.0 / avg_ms
+    return fps if 1.0 <= fps <= 120.0 else None
 
 
 def is_unsupported_wxgf(data: bytes) -> bool:
@@ -452,7 +501,10 @@ def _wxgf_legacy_v2_streams(data: bytes) -> tuple[list[bytes], list[bytes]]:
     if not any(c == 0 for c in chroma):
         return parts, []
     if all(c is not None for c in chroma):
-        return [p for p, c in zip(parts, chroma) if c != 0], [p for p, c in zip(parts, chroma) if c == 0]
+        return (
+            [p for p, c in zip(parts, chroma, strict=True) if c != 0],
+            [p for p, c in zip(parts, chroma, strict=True) if c == 0],
+        )
     mask_parity = {i % 2 for i, c in enumerate(chroma) if c == 0}
     colour_parity = {i % 2 for i, c in enumerate(chroma) if c is not None and c != 0}
     if len(mask_parity) != 1 or mask_parity & colour_parity:
@@ -470,6 +522,42 @@ def _wxgf_partition(data: bytes) -> bytes:
     return colour[0]
 
 
+def _parse_hevc_sps_chroma(rbsp: bytes) -> int | None:
+    bits = "".join(f"{b:08b}" for b in rbsp[:64])
+    pos = 0
+
+    def u(n: int) -> int:
+        nonlocal pos
+        if pos + n > len(bits):
+            raise ValueError("truncated SPS")
+        v = int(bits[pos:pos + n], 2) if n else 0
+        pos += n
+        return v
+
+    def ue() -> int:
+        zeros = 0
+        while u(1) == 0:
+            zeros += 1
+            if zeros > 31:
+                raise ValueError("bad exp-golomb")
+        return (1 << zeros) - 1 + u(zeros)
+
+    try:
+        u(4)                      # sps_video_parameter_set_id
+        max_sub_layers = u(3)     # sps_max_sub_layers_minus1
+        u(1)                      # sps_temporal_id_nesting_flag
+        u(96)                     # general profile_tier_level
+        flags = [(u(1), u(1)) for _ in range(max_sub_layers)]
+        if max_sub_layers:
+            u(2 * (8 - max_sub_layers))
+        for profile_present, level_present in flags:
+            u(88 * profile_present + 8 * level_present)
+        ue()                      # sps_seq_parameter_set_id
+        return ue()               # chroma_format_idc
+    except ValueError:
+        return None
+
+
 def _hevc_sps_chroma_format(partition: bytes) -> int | None:
     """chroma_format_idc of the first SPS in an Annex B partition (0 = monochrome mask), or None without one."""
     for m in re.finditer(rb"\x00\x00\x01", partition):
@@ -478,40 +566,7 @@ def _hevc_sps_chroma_format(partition: bytes) -> int | None:
             continue
         end = partition.find(b"\x00\x00\x01", start)
         rbsp = re.sub(rb"\x00\x00\x03", b"\x00\x00", partition[start + 2:end if end != -1 else len(partition)])
-        bits = "".join(f"{b:08b}" for b in rbsp[:64])
-        pos = 0
-
-        def u(n: int) -> int:
-            nonlocal pos
-            if pos + n > len(bits):
-                raise ValueError("truncated SPS")
-            v = int(bits[pos:pos + n], 2) if n else 0
-            pos += n
-            return v
-
-        def ue() -> int:
-            nonlocal pos
-            zeros = 0
-            while u(1) == 0:
-                zeros += 1
-                if zeros > 31:
-                    raise ValueError("bad exp-golomb")
-            return (1 << zeros) - 1 + u(zeros)
-
-        try:
-            u(4)                      # sps_video_parameter_set_id
-            max_sub_layers = u(3)     # sps_max_sub_layers_minus1
-            u(1)                      # sps_temporal_id_nesting_flag
-            u(96)                     # general profile_tier_level
-            flags = [(u(1), u(1)) for _ in range(max_sub_layers)]
-            if max_sub_layers:
-                u(2 * (8 - max_sub_layers))
-            for profile_present, level_present in flags:
-                u(88 * profile_present + 8 * level_present)
-            ue()                      # sps_seq_parameter_set_id
-            return ue()               # chroma_format_idc
-        except ValueError:
-            return None
+        return _parse_hevc_sps_chroma(rbsp)
     return None
 
 
@@ -557,10 +612,13 @@ def wxgf_to_tg_sticker(data: bytes, ffmpeg: str) -> tuple[str, bytes, dict]:
         if mask:
             with open(mask_path, "wb") as f:
                 f.write(b"".join(mask))
-        fps = _hevc_frame_rate(colour_path, ffmpeg)
+        animated = len(colour) > 1
+        if animated:
+            fps = _wxgf_container_fps(data) or _hevc_frame_rate(colour_path, ffmpeg)
+        else:
+            fps = WX_ANIMATION_DEFAULT_FPS
         # Odd canvases decode one pixel larger in 4:2:0 HEVC; crop back to the header's canvas.
         crop = f"crop='min(iw,{width})':'min(ih,{height})':0:0," if width and height else ""
-        animated = len(colour) > 1
 
         def inputs(with_mask: bool) -> list[str]:
             args = ["-framerate", f"{fps:g}", "-f", "hevc", "-i", colour_path]
@@ -618,13 +676,16 @@ def wxgf_to_web_image(data: bytes, ffmpeg: str, *, max_edge: int = 384) -> tuple
         if mask:
             with open(mask_path, "wb") as f:
                 f.write(b"".join(mask))
-        fps = _hevc_frame_rate(colour_path, ffmpeg)
+        animated = len(colour) > 1
+        if animated:
+            fps = _wxgf_container_fps(data) or _hevc_frame_rate(colour_path, ffmpeg)
+        else:
+            fps = WX_ANIMATION_DEFAULT_FPS
         crop = f"crop='min(iw,{width})':'min(ih,{height})':0:0," if width and height else ""
         scale = (
             f"scale='min(iw,{max_edge})':'min(ih,{max_edge})':force_original_aspect_ratio=decrease:flags=lanczos,"
             if max_edge > 0 else ""
         )
-        animated = len(colour) > 1
 
         def inputs(with_mask: bool) -> list[str]:
             args = ["-framerate", f"{fps:g}", "-f", "hevc", "-i", colour_path]
@@ -688,9 +749,9 @@ def wxgf_to_image(data: bytes, ffmpeg: str) -> Image.Image:
             f.write(_wxgf_partition(data))
         subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-f", "hevc", "-i", src,
                         "-frames:v", "1", out], check=True, capture_output=True, timeout=30)
-        im = Image.open(out)
-        im.load()
-        return im
+        with Image.open(out) as im:
+            im.load()
+            return im.copy()
 
 
 def _fit_size(w: int, h: int, max_edge: int, *, even: bool = False, upscale: bool = False) -> tuple[int, int]:
@@ -918,7 +979,7 @@ def _set_gif_frame_delays(gif_bytes: bytes, delays_cs: list[int]) -> bytes:
             return gif_bytes
     if len(offsets) != len(delays_cs):
         return gif_bytes
-    for off, delay in zip(offsets, delays_cs):
+    for off, delay in zip(offsets, delays_cs, strict=True):
         cs = max(2, min(65535, delay))
         out[off] = cs & 0xFF
         out[off + 1] = (cs >> 8) & 0xFF
@@ -1165,7 +1226,7 @@ def _encode_rgba_attempts_to_gif(
             if len(kept_cs) < len(indices) or len(set(kept_cs)) > 1:
                 raw_out = _set_gif_frame_delays(raw_out, kept_cs)
         else:
-            pil_frames = [(im, cs * 10) for im, cs in zip(kept_pils, kept_cs)]
+            pil_frames = [(im, cs * 10) for im, cs in zip(kept_pils, kept_cs, strict=True)]
             raw_out = _rgba_to_transparent_gif_pillow(pil_frames, max_edge=edge, max_colors=min(255, colors))
         out = _optimize_gif(raw_out, eff_fast_bytes, gifsicle)
         if len(out) <= WX_STICKER_MAX_BYTES:
@@ -1200,32 +1261,43 @@ def webp_to_wechat_gif(
         orig_w, orig_h = im.size
         base_w, base_h = _fit_size(orig_w, orig_h, max_edge)
         src_frames: list[Image.Image] = []
+        src_orig_indices: list[int] = []
         ends_ms: list[int] = []
         acc = 0
         max_ms = int(WX_STICKER_MAX_SECONDS * 1000)
-        for frame in ImageSequence.Iterator(im):
+        stride = max(1, (n_frames + WX_STICKER_MAX_FRAMES - 1) // WX_STICKER_MAX_FRAMES)
+        max_iter_frames = WX_STICKER_MAX_FRAMES * stride
+        for frame_idx, frame in enumerate(ImageSequence.Iterator(im)):
+            if frame_idx >= max_iter_frames and src_frames:
+                break
             frame.load()
             d = max(20, int(frame.info.get("duration") or 50))
             if acc + d > max_ms and src_frames:
                 break
-            src_frames.append(_clean_rgba_alpha(_resize_rgba(frame, base_w, base_h)))
             acc += d
-            ends_ms.append(acc)
+            if not src_frames or (frame_idx % stride == 0 and len(src_frames) < WX_STICKER_MAX_FRAMES):
+                src_frames.append(_clean_rgba_alpha(_resize_rgba(frame, base_w, base_h)))
+                src_orig_indices.append(frame_idx)
+                ends_ms.append(acc)
+            else:
+                ends_ms[-1] = acc
 
     def load_scaled(idx: int, w: int, h: int) -> Image.Image:
         if (w, h) == (base_w, base_h):
             return src_frames[idx]
         if w > base_w or h > base_h:
+            orig_idx = src_orig_indices[idx]
             with Image.open(io.BytesIO(data)) as raw_im:
-                if idx:
-                    raw_im.seek(idx)
+                if orig_idx:
+                    raw_im.seek(orig_idx)
                 return _resize_rgba(raw_im, w, h)
         return _resize_rgba(src_frames[idx], w, h)
 
     def load_static_uncleaned(idx: int, w: int, h: int) -> Image.Image:
+        orig_idx = src_orig_indices[idx]
         with Image.open(io.BytesIO(data)) as raw_im:
-            if idx:
-                raw_im.seek(idx)
+            if orig_idx:
+                raw_im.seek(orig_idx)
             raw_im.load()
             return _resize_rgba(raw_im, w, h)
 
@@ -1250,6 +1322,15 @@ def webp_to_wechat_gif(
     )
 
 
+def _decompress_tgs_json(data: bytes) -> str:
+    """Decompress a `.tgs` gzip payload with a strict upper bound to reject gzip bombs."""
+    with gzip.GzipFile(fileobj=io.BytesIO(data)) as gz:
+        raw = gz.read(MAX_TGS_JSON_BYTES + 1)
+    if len(raw) > MAX_TGS_JSON_BYTES:
+        raise ValueError("tgs_too_large")
+    return raw.decode("utf-8")
+
+
 def tgs_to_wechat_gif(
     data: bytes,
     ffmpeg: str | None,
@@ -1258,14 +1339,19 @@ def tgs_to_wechat_gif(
     static_max_edge: int = WX_STICKER_STATIC_SIZE,
     fast_bytes: int | None = None,
 ) -> bytes:
+    global _RLOTTIE_CONFIGURED_CLS
     from rlottie_python import LottieAnimation
-    anim = LottieAnimation.from_data(gzip.decompress(data).decode("utf-8"))
+    anim = LottieAnimation.from_data(_decompress_tgs_json(data))
     try:
-        try:
-            # Flush and disable rlottie's internal C++ model cache so parsed animations do not linger in RAM.
-            anim.lottie_configure_model_cache_size(0)
-        except Exception:
-            pass
+        if _RLOTTIE_CONFIGURED_CLS is not LottieAnimation:
+            with _RLOTTIE_CACHE_LOCK:
+                if _RLOTTIE_CONFIGURED_CLS is not LottieAnimation:
+                    try:
+                        # Flush and disable rlottie's internal C++ model cache so parsed animations do not linger in RAM.
+                        anim.lottie_configure_model_cache_size(0)
+                    except Exception:
+                        pass
+                    _RLOTTIE_CONFIGURED_CLS = LottieAnimation
         gifsicle = find_gifsicle()
         total = max(1, anim.lottie_animation_get_totalframe())
         src_fps = anim.lottie_animation_get_framerate() or 30
@@ -1384,6 +1470,7 @@ def _decode_video_rgba_frames(
     preserve_alpha: bool,
     max_edge: int,
     base_fps: float,
+    path: str | Path | None = None,
 ) -> tuple[list[Image.Image], int, int]:
     """Decode and scale video frames once into RGBA images so re-attempts avoid repeating video decode."""
     scale = (f"scale='min(iw\\,{max_edge})':'min(ih\\,{max_edge})'"
@@ -1393,10 +1480,13 @@ def _decode_video_rgba_frames(
     else:
         vf = f"fps={base_fps:g},{scale},format=rgba"
     with tempfile.TemporaryDirectory() as tmp:
-        src = os.path.join(tmp, f"in{ext}")
         err_path = os.path.join(tmp, "ffmpeg.err")
-        with open(src, "wb") as f:
-            f.write(data)
+        if path is not None:
+            src = str(path)
+        else:
+            src = os.path.join(tmp, f"in{ext}")
+            with open(src, "wb") as f:
+                f.write(data)
         cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
                *input_args, "-i", src, "-t", f"{WX_STICKER_MAX_SECONDS:g}",
                "-vf", vf, "-c:v", "pam", "-f", "image2pipe", "pipe:1"]
@@ -1450,6 +1540,7 @@ def _transcode_video_to_wechat_gif(
     max_edge: int = WX_STICKER_SIZE,
     video_attempts: bool = False,
     fast_bytes: int | None = None,
+    path: str | Path | None = None,
 ) -> bytes:
     gifsicle = find_gifsicle()
     attempts = _gif_attempts(0.0, max_edge, video=video_attempts)
@@ -1458,6 +1549,7 @@ def _transcode_video_to_wechat_gif(
     src_frames, orig_w, orig_h = _decode_video_rgba_frames(
         data, ffmpeg, ext=ext, input_args=input_args,
         preserve_alpha=preserve_alpha, max_edge=base_edge, base_fps=base_fps,
+        path=path,
     )
     duration = max(0.05, len(src_frames) / base_fps)
     if not video_attempts:
@@ -1494,18 +1586,30 @@ def _webm_decoder_args(data: bytes) -> tuple[str, ...]:
     return ("-c:v", "libvpx-vp9")
 
 
+def _read_head_and_size(data: bytes, path: str | Path | None, limit: int = 4096) -> tuple[bytes, int]:
+    if path is not None:
+        p = Path(path)
+        size = p.stat().st_size
+        with open(p, "rb") as f:
+            head = f.read(limit)
+        return head, size
+    return data[:limit], len(data)
+
+
 def webm_to_wechat_gif(
     data: bytes,
     ffmpeg: str,
     *,
     max_edge: int = WX_STICKER_SIZE,
     fast_bytes: int | None = None,
+    path: str | Path | None = None,
 ) -> bytes:
-    dec_args = _webm_decoder_args(data)
+    head, _ = _read_head_and_size(data, path, 4096)
+    dec_args = _webm_decoder_args(head)
     try:
         return _transcode_video_to_wechat_gif(
             data, ffmpeg, ext=".webm", input_args=dec_args, preserve_alpha=True,
-            max_edge=max_edge, fast_bytes=fast_bytes,
+            max_edge=max_edge, fast_bytes=fast_bytes, path=path,
         )
     except subprocess.CalledProcessError as e:
         err = (e.stderr or b"").decode(errors="replace").lower()
@@ -1513,7 +1617,7 @@ def webm_to_wechat_gif(
             log.warning("ffmpeg lacks %s decoder; falling back to default WebM decoder (alpha may be lost)", dec_args[-1])
             return _transcode_video_to_wechat_gif(
                 data, ffmpeg, ext=".webm", input_args=(), preserve_alpha=True,
-                max_edge=max_edge, fast_bytes=fast_bytes,
+                max_edge=max_edge, fast_bytes=fast_bytes, path=path,
             )
         raise
 
@@ -1526,42 +1630,57 @@ def gif_media_to_wechat_gif(
     max_edge: int = WX_STICKER_SIZE,
     static_max_edge: int = WX_STICKER_STATIC_SIZE,
     fast_bytes: int | None = None,
+    path: str | Path | None = None,
 ) -> bytes:
     """Convert a Telegram GIF (MP4, WebM, or GIF) into a <=max_edge <=1MB WeChat sticker GIF."""
     eff_fast = default_fast_bytes(max_edge) if fast_bytes is None else fast_bytes
-    if mime == "image/gif" or data[:6] in (b"GIF87a", b"GIF89a"):
+    head, data_len = _read_head_and_size(data, path, 4096)
+    if mime == "image/gif" or head[:6] in (b"GIF87a", b"GIF89a"):
         _ensure_pil()
-        im = Image.open(io.BytesIO(data))
-        n_frames = getattr(im, "n_frames", 1)
-        if n_frames <= 1:
-            return webp_to_wechat_gif(
-                data, ffmpeg, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
-            )
-        total_ms = sum(max(20, int(f.info.get("duration") or 50)) for f in ImageSequence.Iterator(im))
-        compliant = (
-            max(im.size) <= max_edge
-            and len(data) <= WX_STICKER_MAX_BYTES
-            and n_frames <= WX_STICKER_MAX_FRAMES
-            and total_ms <= int(WX_STICKER_MAX_SECONDS * 1000)
-        )
-        if compliant and len(data) <= eff_fast:
-            return data
+        src = path if path is not None else io.BytesIO(data)
+        with Image.open(src) as im:
+            n_frames = getattr(im, "n_frames", 1)
+            if n_frames <= 1:
+                raw_data = Path(path).read_bytes() if path is not None else data
+                return webp_to_wechat_gif(
+                    raw_data, ffmpeg, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
+                )
+            compliant = False
+            if (
+                data_len <= WX_STICKER_MAX_BYTES
+                and max(im.size) <= max_edge
+                and n_frames <= WX_STICKER_MAX_FRAMES
+            ):
+                max_ms = int(WX_STICKER_MAX_SECONDS * 1000)
+                total_ms = 0
+                for f in ImageSequence.Iterator(im):
+                    total_ms += max(20, int(f.info.get("duration") or 50))
+                    if total_ms > max_ms:
+                        break
+                compliant = total_ms <= max_ms
+        if compliant and data_len <= eff_fast:
+            return Path(path).read_bytes() if path is not None else data
         if ffmpeg:
             out = _transcode_video_to_wechat_gif(
-                data, ffmpeg, ext=".gif", preserve_alpha=True, max_edge=max_edge, fast_bytes=fast_bytes,
+                data, ffmpeg, ext=".gif", preserve_alpha=True, max_edge=max_edge, fast_bytes=fast_bytes, path=path,
             )
         else:
+            raw_data = Path(path).read_bytes() if path is not None else data
             out = webp_to_wechat_gif(
-                data, None, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
+                raw_data, None, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
             )
-        return data if compliant and len(data) <= len(out) else out
+        if compliant:
+            orig = Path(path).read_bytes() if path is not None else data
+            if len(orig) <= len(out):
+                return orig
+        return out
     if not ffmpeg:
         raise ValueError("ffmpeg_missing")
-    if _is_webm(data, mime):
-        return webm_to_wechat_gif(data, ffmpeg, max_edge=max_edge, fast_bytes=fast_bytes)
+    if _is_webm(head, mime):
+        return webm_to_wechat_gif(data, ffmpeg, max_edge=max_edge, fast_bytes=fast_bytes, path=path)
     return _transcode_video_to_wechat_gif(
         data, ffmpeg, ext=".mp4", preserve_alpha=False, max_edge=max_edge, video_attempts=True,
-        fast_bytes=fast_bytes,
+        fast_bytes=fast_bytes, path=path,
     )
 
 
@@ -1615,8 +1734,18 @@ class StickerDiskCache:
         try:
             entries: list[tuple[int, int, Path]] = []
             total = 0
+            orphan_cutoff_ns = time.time_ns() - 3600 * 1_000_000_000
             for p in self.root.iterdir():
-                if not p.is_file() or p.suffix not in (".bin", ".gif", ".png") or p.name.startswith(".tmp-"):
+                if not p.is_file():
+                    continue
+                if p.name.startswith(".tmp-") and p.suffix == ".bin":
+                    try:
+                        if p.stat().st_mtime_ns < orphan_cutoff_ns:
+                            p.unlink()
+                    except OSError:
+                        pass
+                    continue
+                if p.suffix not in (".bin", ".gif", ".png"):
                     continue
                 try:
                     st = p.stat()
@@ -1639,6 +1768,50 @@ class StickerDiskCache:
             pass
 
 
+def _sha256_file_meta(path: str | Path, *, need_hash: bool = True) -> tuple[str, int, bytes]:
+    """Read header, size, and optionally streaming SHA-256 of a file in 64 KiB chunks."""
+    p = Path(path)
+    if not need_hash:
+        size = p.stat().st_size
+        with open(p, "rb") as f:
+            head = f.read(4096)
+        return "", size, head
+    h = hashlib.sha256()
+    size = 0
+    head = b""
+    with open(p, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            if len(head) < 4096:
+                head += chunk[:4096 - len(head)]
+            h.update(chunk)
+            size += len(chunk)
+    return h.hexdigest(), size, head
+
+
+def _inspect_sticker_output(out: bytes) -> tuple[str, int, int, int] | None:
+    try:
+        _ensure_pil()
+        with Image.open(io.BytesIO(out)) as gim:
+            fmt = (gim.format or ("PNG" if out.startswith(PNG_MAGIC) else "GIF")).upper()
+            return fmt, gim.size[0], gim.size[1], getattr(gim, "n_frames", 1)
+    except Exception:
+        return None
+
+
+def _resolve_key_and_cache(
+    cache: StickerDiskCache | None,
+    cache_key: str | None,
+    key_prefix: str,
+    data: bytes,
+) -> tuple[str, bytes | None]:
+    key = cache_key or f"{key_prefix}{hashlib.sha256(data).hexdigest()}"
+    cached = cache.get(key) if cache is not None else None
+    return key, cached
+
+
 async def _run_wechat_sticker_convert(
     label: str,
     mime: str,
@@ -1647,38 +1820,43 @@ async def _run_wechat_sticker_convert(
     *,
     cache: StickerDiskCache | None = None,
     cache_key: str | None = None,
+    key_prefix: str | None = None,
+    input_size: int | None = None,
 ) -> tuple[str, bytes] | str:
-    key = cache_key or f"{label}:{mime}:{hashlib.sha256(data).hexdigest()}"
-    if cache is not None:
-        cached = cache.get(key)
+    prefix = f"{label}:{mime}:" if key_prefix is None else key_prefix
+    if cache is not None or cache_key is None:
+        key, cached = await asyncio.to_thread(_resolve_key_and_cache, cache, cache_key, prefix, data)
         if cached is not None:
             log.debug("Sticker cache hit for %s %s (%d B)", mime, label, len(cached))
             return "sticker", cached
+    else:
+        key = cache_key
     t0 = time.monotonic()
-    try:
-        out = await run_in_media_executor(fn)
-        if cache is not None:
-            cache.put(key, out)
+    eff_in_size = len(data) if input_size is None else input_size
+
+    def _work() -> tuple[bytes, tuple[str, int, int, int] | None]:
         try:
-            _ensure_pil()
-            with Image.open(io.BytesIO(out)) as gim:
-                fmt = (gim.format or ("PNG" if out.startswith(PNG_MAGIC) else "GIF")).upper()
-                if fmt == "PNG":
-                    log.info("Converted %s %s (%d B) -> %dx%d PNG (%d B) in %.2fs",
-                             mime, label, len(data), gim.size[0], gim.size[1],
-                             len(out), time.monotonic() - t0)
-                else:
-                    log.info("Converted %s %s (%d B) -> %dx%d %s (%d frames, %d B) in %.2fs",
-                             mime, label, len(data), gim.size[0], gim.size[1], fmt,
-                             getattr(gim, "n_frames", 1), len(out), time.monotonic() - t0)
-        except Exception:
-            pass
+            out = fn()
+            if cache is not None:
+                cache.put(key, out)
+            return out, _inspect_sticker_output(out)
+        finally:
+            maybe_trim_memory()
+
+    try:
+        out, meta = await run_in_media_executor(_work)
+        if meta is not None:
+            fmt, w, h, n_frames = meta
+            if fmt == "PNG":
+                log.info("Converted %s %s (%d B) -> %dx%d PNG (%d B) in %.2fs",
+                         mime, label, eff_in_size, w, h, len(out), time.monotonic() - t0)
+            else:
+                log.info("Converted %s %s (%d B) -> %dx%d %s (%d frames, %d B) in %.2fs",
+                         mime, label, eff_in_size, w, h, fmt, n_frames, len(out), time.monotonic() - t0)
         return "sticker", out
     except Exception as e:
         log.warning("WeChat %s conversion failed (%s): %s", label, mime, e)
         return f"贴纸转换失败：{type(e).__name__}"
-    finally:
-        maybe_trim_memory()
 
 
 async def to_wechat_sticker(
@@ -1694,14 +1872,14 @@ async def to_wechat_sticker(
     """Convert a Telegram sticker (.webp / .tgs / .webm) to a PNG (static) or transparent GIF (animated) for WeChat."""
     ffmpeg = find_ffmpeg()
     eff_fast = default_fast_bytes(max_edge) if fast_bytes is None else fast_bytes
-    key = cache_key or f"sticker:{mime}:{max_edge}:{static_max_edge}:{eff_fast}:{hashlib.sha256(data).hexdigest()}"
+    key_prefix = f"sticker:{mime}:{max_edge}:{static_max_edge}:{eff_fast}:"
     if mime == "image/webp":
         return await _run_wechat_sticker_convert(
             "sticker", mime, data,
             lambda: webp_to_wechat_gif(
                 data, ffmpeg, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
             ),
-            cache=cache, cache_key=key,
+            cache=cache, cache_key=cache_key, key_prefix=key_prefix,
         )
     if mime == "application/x-tgsticker":
         return await _run_wechat_sticker_convert(
@@ -1709,7 +1887,7 @@ async def to_wechat_sticker(
             lambda: tgs_to_wechat_gif(
                 data, ffmpeg, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
             ),
-            cache=cache, cache_key=key,
+            cache=cache, cache_key=cache_key, key_prefix=key_prefix,
         )
     if _is_webm(data, mime):
         if not ffmpeg:
@@ -1717,34 +1895,52 @@ async def to_wechat_sticker(
         return await _run_wechat_sticker_convert(
             "sticker", "video/webm", data,
             lambda: webm_to_wechat_gif(data, ffmpeg, max_edge=max_edge, fast_bytes=fast_bytes),
-            cache=cache, cache_key=key,
+            cache=cache, cache_key=cache_key, key_prefix=key_prefix,
         )
     return f"不支持的贴纸格式 {mime}"
 
 
 async def gif_to_wechat_sticker(
-    data: bytes,
-    mime: str,
+    data: bytes = b"",
+    mime: str = "video/mp4",
     *,
     cache: StickerDiskCache | None = None,
     cache_key: str | None = None,
     max_edge: int = WX_STICKER_SIZE,
     static_max_edge: int = WX_STICKER_STATIC_SIZE,
     fast_bytes: int | None = None,
+    path: str | Path | None = None,
 ) -> tuple[str, bytes] | str:
-    """Convert a Telegram GIF (MP4/GIF/WebM) to a WeChat sticker GIF."""
+    """Convert a Telegram GIF (MP4/GIF/WebM) to a WeChat sticker GIF (supports zero-copy disk `path`)."""
     ffmpeg = find_ffmpeg()
+    eff_fast = default_fast_bytes(max_edge) if fast_bytes is None else fast_bytes
+    key_prefix = f"GIF:{mime}:{max_edge}:{static_max_edge}:{eff_fast}:"
+    if path is not None:
+        try:
+            digest, input_size, head = await asyncio.to_thread(_sha256_file_meta, path, need_hash=(cache_key is None))
+        except OSError as e:
+            log.warning("WeChat GIF conversion failed (%s): %s", mime, e)
+            return f"贴纸转换失败：{type(e).__name__}"
+        is_gif_bytes = mime == "image/gif" or head[:6] in (b"GIF87a", b"GIF89a")
+        if not is_gif_bytes and not ffmpeg:
+            return "需要 ffmpeg 才能转换动态表情"
+        eff_key = cache_key or f"{key_prefix}{digest}"
+        return await _run_wechat_sticker_convert(
+            "GIF", mime, b"",
+            lambda: gif_media_to_wechat_gif(
+                b"", mime, ffmpeg, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes, path=path,
+            ),
+            cache=cache, cache_key=eff_key, input_size=input_size,
+        )
     is_gif_bytes = mime == "image/gif" or data[:6] in (b"GIF87a", b"GIF89a")
     if not is_gif_bytes and not ffmpeg:
         return "需要 ffmpeg 才能转换动态表情"
-    eff_fast = default_fast_bytes(max_edge) if fast_bytes is None else fast_bytes
-    key = cache_key or f"GIF:{mime}:{max_edge}:{static_max_edge}:{eff_fast}:{hashlib.sha256(data).hexdigest()}"
     return await _run_wechat_sticker_convert(
         "GIF", mime, data,
         lambda: gif_media_to_wechat_gif(
             data, mime, ffmpeg, max_edge=max_edge, static_max_edge=static_max_edge, fast_bytes=fast_bytes,
         ),
-        cache=cache, cache_key=key,
+        cache=cache, cache_key=cache_key, key_prefix=key_prefix,
     )
 
 
@@ -1760,17 +1956,18 @@ def wechat_image_to_tg_webp(im: Image.Image) -> tuple[bytes, int, int]:
 
 def wechat_gif_to_tg_webm(data: bytes, ffmpeg: str) -> tuple[bytes, int, int, float] | None:
     _ensure_pil()
-    im = Image.open(io.BytesIO(data))
-    n_frames = getattr(im, "n_frames", 1)
-    if n_frames <= 1:
-        return None
-    total_ms = 0
-    for frame in ImageSequence.Iterator(im):
-        total_ms += max(20, int(frame.info.get("duration") or 100))
+    with Image.open(io.BytesIO(data)) as im:
+        n_frames = getattr(im, "n_frames", 1)
+        if n_frames <= 1:
+            return None
+        total_ms = 0
+        for frame in ImageSequence.Iterator(im):
+            total_ms += max(20, int(frame.info.get("duration") or 100))
+        im_w, im_h = im.size
     dur_s = max(0.1, total_ms / 1000.0)
     out_dur = min(TG_VIDEO_STICKER_MAX_SECONDS, dur_s)
     target_fps = min(TG_VIDEO_STICKER_MAX_FPS, max(1, round(n_frames / dur_s)))
-    out_w, out_h = _fit_size(im.size[0], im.size[1], TG_STICKER_SIZE, even=True, upscale=True)
+    out_w, out_h = _fit_size(im_w, im_h, TG_STICKER_SIZE, even=True, upscale=True)
     with tempfile.TemporaryDirectory() as tmp:
         src = os.path.join(tmp, "in.gif")
         with open(src, "wb") as f:
@@ -1799,48 +1996,100 @@ def _encode_tg_webm(ffmpeg: str, input_args: list[str], filter_args: list[str], 
     return None
 
 
-def from_wechat_sticker(data: bytes, mime: str) -> tuple[str, bytes, dict] | None:
+def set_default_reverse_sticker_cache(cache: StickerDiskCache | None) -> None:
+    """Configure an optional module-level disk cache for `from_wechat_sticker`."""
+    global _DEFAULT_REVERSE_CACHE
+    _DEFAULT_REVERSE_CACHE = cache
+
+
+def _pack_reverse_sticker(kind: str, payload: bytes, meta: dict) -> bytes:
+    header = json.dumps({"kind": kind, "meta": meta}, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    return _REVERSE_CACHE_MAGIC + header + b"\n" + payload
+
+
+def _unpack_reverse_sticker(blob: bytes) -> tuple[str, bytes, dict] | None:
+    if not blob.startswith(_REVERSE_CACHE_MAGIC):
+        return None
+    nl = blob.find(b"\n", len(_REVERSE_CACHE_MAGIC))
+    if nl <= len(_REVERSE_CACHE_MAGIC):
+        return None
+    try:
+        obj = json.loads(blob[len(_REVERSE_CACHE_MAGIC):nl].decode("ascii"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    kind = obj.get("kind")
+    meta = obj.get("meta")
+    payload = blob[nl + 1:]
+    if kind in ("static", "video") and isinstance(meta, dict) and payload:
+        return kind, payload, meta
+    return None
+
+
+def from_wechat_sticker(
+    data: bytes,
+    mime: str,
+    *,
+    cache: StickerDiskCache | None = None,
+) -> tuple[str, bytes, dict] | None:
     """Convert a downloaded WeChat sticker to a Telegram static (.webp) or video (.webm) sticker.
 
     Returns ("static", bytes, {"w", "h"}) or ("video", bytes, {"w", "h", "duration"}) or None.
     """
+    eff_cache = cache if cache is not None else _DEFAULT_REVERSE_CACHE
+    cache_key = ""
+    if eff_cache is not None and data:
+        cache_key = f"from_wx:{mime}:{hashlib.sha256(data).hexdigest()}"
+        if cached_blob := eff_cache.get(cache_key):
+            if unpacked := _unpack_reverse_sticker(cached_blob):
+                log.debug("Reverse sticker cache hit for %s (%d B)", mime, len(unpacked[1]))
+                return unpacked
+
     ffmpeg = find_ffmpeg()
+    result: tuple[str, bytes, dict] | None = None
     try:
         if mime == "image/x-wxgf":
             if not ffmpeg:
                 return None
             try:
-                return wxgf_to_tg_sticker(data, ffmpeg)
+                result = wxgf_to_tg_sticker(data, ffmpeg)
             except WxgfUnsupportedError:
                 log.info("Unsupported wxgf sticker layout (grid-tiled or VVC)")
                 return None
             except Exception as e:
                 log.info("Could not decode wxgf sticker animation (%s); sending its first frame", e)
-            webp, w, h = wechat_image_to_tg_webp(wxgf_to_image(data, ffmpeg))
-            return "static", webp, {"w": w, "h": h}
-        if mime == "image/gif":
+                webp, w, h = wechat_image_to_tg_webp(wxgf_to_image(data, ffmpeg))
+                result = ("static", webp, {"w": w, "h": h})
+        elif mime == "image/gif":
             _ensure_pil()
-            im = Image.open(io.BytesIO(data))
-            if getattr(im, "n_frames", 1) > 1:
+            with Image.open(io.BytesIO(data)) as im:
+                n_frames = getattr(im, "n_frames", 1)
+                if n_frames <= 1:
+                    im.load()
+                    webp, w, h = wechat_image_to_tg_webp(im)
+                    result = ("static", webp, {"w": w, "h": h})
+            if result is None:
                 if not ffmpeg:
                     return None
                 res = wechat_gif_to_tg_webm(data, ffmpeg)
                 if not res:
                     return None
                 webm, w, h, dur = res
-                return "video", webm, {"w": w, "h": h, "duration": dur}
-            im.load()
-            webp, w, h = wechat_image_to_tg_webp(im)
-            return "static", webp, {"w": w, "h": h}
-        if mime in ("image/png", "image/jpeg", "image/webp"):
+                result = ("video", webm, {"w": w, "h": h, "duration": dur})
+        elif mime in ("image/png", "image/jpeg", "image/webp"):
             _ensure_pil()
-            im = Image.open(io.BytesIO(data))
-            im.load()
-            webp, w, h = wechat_image_to_tg_webp(im)
-            return "static", webp, {"w": w, "h": h}
+            with Image.open(io.BytesIO(data)) as im:
+                im.load()
+                webp, w, h = wechat_image_to_tg_webp(im)
+            result = ("static", webp, {"w": w, "h": h})
     except Exception as e:
         log.info("Could not convert WeChat sticker (%s) to Telegram sticker: %s", mime, e)
-    return None
+        return None
+
+    if result is not None and eff_cache is not None and cache_key:
+        eff_cache.put(cache_key, _pack_reverse_sticker(result[0], result[1], result[2]))
+    return result
 
 
 _FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")

@@ -1374,7 +1374,6 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         # 2) _discover_contact_with_context retries with remembered @chatroom on wecom_context_required
         target_wc = "25984000011@openim"
         self.b.names[("888@chatroom", target_wc)] = "群企微"
-        orig_discover = self.b.wx.discover_contact
         seen_calls: list[tuple[str, str | None]] = []
 
         async def mock_discover(q: str, *, group_id: str | None = None):

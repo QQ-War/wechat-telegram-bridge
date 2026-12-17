@@ -204,9 +204,10 @@ WX_PUA_EMOJIS: dict[str, str] = {
     "\ue52a": "🐺", "\ue52b": "🐮", "\ue52c": "🐰", "\ue52d": "🐍", "\ue52e": "🐔", "\ue52f": "🐗", "\ue531": "🐸", "\ue537": "™️",
 }
 
+_URL_RE_PART = r"https?://[^\s<>\[\]\u2014\u2018-\u201f\u2026\u3000-\u303f\uff00-\uffef]+"
 _WX_BRACKET_RE = re.compile(r"\[(" + "|".join(re.escape(k) for k in WX_EMOJIS) + r")\]")
 _WX_SLASH_RE = re.compile(
-    r"(https?://[^\s<>]+)|("
+    r"(" + _URL_RE_PART + r")|("
     + "|".join(re.escape(k) for k in sorted(WX_SLASH_EMOJIS, key=len, reverse=True))
     + r")"
 )
@@ -293,7 +294,7 @@ for _emo, _wx_code in sorted(TG_TO_WX_EMOJIS.items(), key=lambda kv: len(kv[0]),
     _TG_TO_WX_PARTS.append(_pat)
 
 _TG_TO_WX_RE = re.compile(
-    r"(https?://[^\s<>]+)|(?<!\u200d)("
+    r"(" + _URL_RE_PART + r")|(?<!\u200d)("
     + "|".join(_TG_TO_WX_PARTS)
     + r")(?![\ufe0f\u200d\U0001f3fb-\U0001f3ff\u20e3])"
 )

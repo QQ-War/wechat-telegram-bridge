@@ -8,6 +8,7 @@ import time
 
 from telethon import Button, errors, functions, types, utils
 
+from . import tghtml
 from .formatting import (
     HELP,
     MEDIA_REASONS,
@@ -303,11 +304,23 @@ class CommandsMixin:
         header = f"<b>群成员</b>（{len(members)} 人，点按可复制）：\n也可直接发送 <code>@所有人</code>\n\n"
         pages: list[str] = []
         cur = header
+        cur_u16 = tghtml.utf16_len(cur)
         for line in lines:
-            if len(cur) + len(line) + 1 > TG_TEXT_LIMIT:
+            line_u16 = tghtml.utf16_len(line)
+            if cur and cur_u16 + line_u16 + 1 > TG_TEXT_LIMIT:
                 pages.append(cur.rstrip())
                 cur = ""
-            cur += line + "\n"
+                cur_u16 = 0
+            if line_u16 > TG_TEXT_LIMIT:
+                parts = tghtml.split_html(line, TG_TEXT_LIMIT)
+                for p in parts[:-1]:
+                    if p.rstrip():
+                        pages.append(p.rstrip())
+                cur = parts[-1] + "\n"
+                cur_u16 = tghtml.utf16_len(cur)
+            else:
+                cur += line + "\n"
+                cur_u16 += line_u16 + 1
         if cur:
             pages.append(cur.rstrip())
         deleted = await self._delete_cmd_msg(chat_id, cmd_msg_id)

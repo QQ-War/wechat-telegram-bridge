@@ -405,8 +405,9 @@ class LoginMixin:
             qr_btn = [[Button.inline("💬 改用验证码登录", b"tg:phone")]]
             for _ in range(6):
                 await self._clear_login_msgs(chat_id)
+                qr_img = await asyncio.to_thread(qr_png, qr.url)
                 msg = await self.bot.send_file(
-                    chat_id, qr_png(qr.url),
+                    chat_id, qr_img,
                     caption="📱 请用手机 Telegram「设置 → 设备 → 关联桌面设备」扫描此二维码（过期会自动刷新）。",
                     buttons=qr_btn)
                 self.login_msgs.append(msg.id)

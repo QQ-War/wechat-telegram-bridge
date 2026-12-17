@@ -129,16 +129,16 @@ def wav_voice_meta(data: bytes = b"", *, path: str | None = None, bars: int = 63
                     arr.frombytes(raw[:usable])
                     if sys.byteorder != "little":
                         arr.byteswap()
-                    peak = max((abs(v) for v in arr), default=0)
+                    peak = max(abs(min(arr)), abs(max(arr))) if arr else 0
                 elif sampwidth == 1:
-                    peak = max((abs(b - 128) for b in raw), default=0)
+                    peak = max(abs(min(raw) - 128), abs(max(raw) - 128)) if raw else 0
                 elif sampwidth == 4:
                     usable = len(raw) - (len(raw) % 4)
                     arr4 = array.array("i")
                     arr4.frombytes(raw[:usable])
                     if sys.byteorder != "little":
                         arr4.byteswap()
-                    peak = max((abs(v) for v in arr4), default=0)
+                    peak = max(abs(min(arr4)), abs(max(arr4))) if arr4 else 0
                 else:
                     usable = len(raw) - (len(raw) % 3)
                     peak = max(
@@ -885,9 +885,7 @@ def extract_channels_meta(msg: dict | None) -> dict:
 
 
 _CHANNELS_HASH_RE = re.compile(r"(?<![A-Za-z0-9_/:.?&=])#(?=[A-Za-z0-9_\u4e00-\u9fff])")
-_CHANNELS_TRAILING_TAGS_RE = re.compile(
-    r"(?:[ \t\r\n]+)(#[A-Za-z0-9_\u4e00-\u9fff][^\s#]{0,30}(?:[ \t]+#[A-Za-z0-9_\u4e00-\u9fff][^\s#]{0,30})*)\s*$"
-)
+_CHANNELS_SINGLE_TAG_RE = re.compile(r"^#[A-Za-z0-9_\u4e00-\u9fff][^\s#]{0,30}$")
 _CHANNELS_MULTI_NL_RE = re.compile(r"\n{3,}")
 _CHANNELS_EXPAND_CHARS = 70
 _CHANNELS_EXPAND_LINES = 2
@@ -904,14 +902,38 @@ def _split_channels_trailing_tags(text: str) -> tuple[str, str]:
     """Separate a pure trailing `#tag1 #tag2` cluster onto its own subtle footer line when body text precedes it."""
     if not text or "#" not in text:
         return text, ""
-    m = _CHANNELS_TRAILING_TAGS_RE.search(text)
-    if not m:
+    stripped = text.rstrip()
+    if not stripped:
         return text, ""
-    head = text[:m.start()].rstrip()
+    pos = len(stripped)
+    rev_tags: list[str] = []
+    split_at = pos
+    while pos > 0:
+        tok_start = pos
+        while tok_start > 0 and not stripped[tok_start - 1].isspace():
+            tok_start -= 1
+        tok = stripped[tok_start:pos]
+        if not _CHANNELS_SINGLE_TAG_RE.match(tok):
+            break
+        ws_start = tok_start
+        has_newline = False
+        while ws_start > 0 and stripped[ws_start - 1] in " \t\r\n":
+            if stripped[ws_start - 1] in "\r\n":
+                has_newline = True
+            ws_start -= 1
+        if ws_start == tok_start:
+            break
+        rev_tags.append(tok)
+        split_at = ws_start
+        if has_newline:
+            break
+        pos = ws_start
+    if not rev_tags:
+        return text, ""
+    head = stripped[:split_at].rstrip()
     if not head:
         return text, ""
-    tags = re.sub(r"[ \t]+", " ", m.group(1).strip())
-    return head, tags
+    return head, " ".join(reversed(rev_tags))
 
 
 def _wrap_channels_quote(html_lines: list[str], plain_lines: list[str]) -> str:
@@ -1764,7 +1786,7 @@ def enrich_history_items_from_sources(items: list[ChatHistoryItem], sources: lis
     """Enrich structured `ChatHistoryItem`s (e.g. Channels metadata stripped by upstream 49/19) from `sources`."""
     if not items or not sources or len(items) != len(sources):
         return
-    for it, src in zip(items, sources):
+    for it, src in zip(items, sources, strict=True):
         if isinstance(src, dict) and it.kind == "channels":
             _apply_channels_source_meta(it, src)
 
@@ -1944,10 +1966,17 @@ def format_chat_history_chunks(
     close_tag = "</blockquote>"
     first_head = f"{header}{prefix}{title_line}\n"
     cont_head = f"{_history_head_html(parsed, suffix='（续）')}\n"
+    first_overhead = tghtml.utf16_len(first_head) + len(open_tag) + len(close_tag)
+    cont_overhead = tghtml.utf16_len(cont_head) + len(open_tag) + len(close_tag)
+    min_body = min(200, max(20, limit // 2))
 
     chunks: list[str] = []
     cur_lines: list[str] = []
     cur_len = 0
+
+    def _cur_max_body() -> int:
+        overhead = first_overhead if not chunks else cont_overhead
+        return max(min_body, limit - overhead)
 
     def flush() -> None:
         nonlocal cur_lines, cur_len
@@ -1959,20 +1988,17 @@ def format_chat_history_chunks(
         cur_len = 0
 
     for line in item_lines:
-        head = first_head if not chunks else cont_head
-        overhead = len(head) + len(open_tag) + len(close_tag)
-        max_body = max(200, limit - overhead)
-        # Guard against a single huge item exceeding max_body
-        sub_lines = _chunks(line, max_body) if len(line) > max_body else [line]
+        max_body = _cur_max_body()
+        # Guard against a single huge item exceeding max_body (counted in Telegram UTF-16 code units).
+        sub_lines = _chunks(line, max_body) if tghtml.utf16_len(line) > max_body else [line]
         for sub in sub_lines:
-            head = first_head if not chunks else cont_head
-            overhead = len(head) + len(open_tag) + len(close_tag)
-            max_body = max(200, limit - overhead)
-            add_len = len(sub) + (1 if cur_lines else 0)
+            max_body = _cur_max_body()
+            sub_len = tghtml.utf16_len(sub)
+            add_len = sub_len + (1 if cur_lines else 0)
             if cur_lines and cur_len + add_len > max_body:
                 flush()
             cur_lines.append(sub)
-            cur_len += len(sub) + (1 if len(cur_lines) > 1 else 0)
+            cur_len += sub_len + (1 if len(cur_lines) > 1 else 0)
     flush()
     return chunks or [f"{header}{prefix}{title_line}"]
 
@@ -2309,6 +2335,8 @@ def _safe_mention_label(label: str, fallback: str) -> str:
 
 def _find_mention_hits(text: str, members: list[dict]) -> list[tuple[int, int, bool, list[str]]]:
     """Scan `text` for @all/@所有人 and @memberName occurrences -> [(start, end, is_all, uids)]."""
+    if not text or "@" not in text:
+        return []
     candidates: list[tuple[str, str]] = []
     for m in members:
         uid = m.get("id")

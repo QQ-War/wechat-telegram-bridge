@@ -1352,3 +1352,70 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
             plain2, _ = TG_HTML.parse(rendered)
             self.assertEqual(plain, plain2)
             self.assertTrue(any(isinstance(e, tl_types.MessageEntityBlockquote) for e in ents))
+
+    async def test_deep_html_note_utf16_chunking_channels_tags_and_tghtml_guards(self):
+        import time
+        from unittest import mock
+        from telethon import types as tl_types
+        from bridge import favorites, formatting, tghtml
+
+        # 1) Deeply nested WeNoteHtmlFile parses iteratively without RecursionError and caps AST depth <= 64
+        depth = 1500
+        deep_html = ("<div>" * depth) + "深层笔记内容" + ("</div>" * depth)
+        parsed_note = favorites.parse_fav_note_html(deep_html, [])
+        self.assertEqual(parsed_note["plainText"], "深层笔记内容")
+        self.assertTrue(parsed_note["hasVisibleContent"])
+        max_depth = 0
+        stack = [(parsed_note["nodes"], 1)]
+        while stack:
+            nodes, d = stack.pop()
+            for n in nodes:
+                if n.get("type") == "el":
+                    max_depth = max(max_depth, d)
+                    stack.append((n.get("children") or [], d + 1))
+        self.assertLessEqual(max_depth, favorites._NOTE_HTML_MAX_DEPTH)
+
+        # 2) format_chat_history_chunks budgets by UTF-16 code units (astral emojis count as 2)
+        items = [
+            formatting.ChatHistoryItem(sender="Alice", text="😀" * 1200),
+            formatting.ChatHistoryItem(sender="Bob", text="🎉" * 1200),
+        ]
+        hist = formatting.ParsedChatHistory(title="表情记录", items=items)
+        chunks = formatting.format_chat_history_chunks(hist, limit=formatting.TG_TEXT_LIMIT)
+        self.assertGreaterEqual(len(chunks), 2)
+        for ch in chunks:
+            plain, _ = tghtml.HTML.parse(ch)
+            self.assertLessEqual(tghtml.utf16_len(plain), formatting.TG_TEXT_LIMIT)
+
+        # 3) _send_members splits by UTF-16 code units so astral emoji names never exceed 4096 UTF-16 units
+        self.b.tg_ready.set()
+        self.b.owner_id = 999
+        self.b.wx_ready = True
+        self.b.bot.sent.clear()
+        emoji_members = [
+            {"id": f"wxid_m{i}", "displayName": f"{'🚀' * 25}{i}", "nickname": f"m{i}"}
+            for i in range(80)
+        ]
+        with mock.patch.object(self.b.wx, "group_members", new=mock.AsyncMock(return_value=emoji_members)):
+            await self.b._send_members(-5001, None, "grp@chatroom", "")
+        self.assertGreaterEqual(len(self.b.bot.sent), 2)
+        for sent in self.b.bot.sent:
+            plain, _ = tghtml.HTML.parse(sent.text)
+            self.assertLessEqual(tghtml.utf16_len(plain), formatting.TG_TEXT_LIMIT)
+
+        # 4) _split_channels_trailing_tags is linear-time (no O(N^2) regex backtracking)
+        t0 = time.monotonic()
+        adv = " #a" * 2000 + " !"
+        self.assertEqual(formatting._split_channels_trailing_tags(adv), (adv, ""))
+        self.assertLess(time.monotonic() - t0, 0.2)
+        self.assertEqual(formatting._split_channels_trailing_tags("正文内容 #标签1 #标签2  "), ("正文内容", "#标签1 #标签2"))
+
+        # 5) tghtml validates tg_time fmt and keeps _open_tags balanced on invalid <tg-time unix="bad">
+        self.assertEqual(tghtml.tg_time(1700000000, "12:00", "dt"), '<tg-time unix="1700000000" format="dt">12:00</tg-time>')
+        with self.assertRaises(ValueError):
+            tghtml.tg_time(1700000000, "12:00", 't" onclick="x')
+        plain_ok, ents_ok = tghtml.HTML.parse('<b>前<tg-time unix="notanint">12:00</tg-time>后</b>')
+        self.assertEqual(plain_ok, "前12:00后")
+        self.assertEqual(len(ents_ok), 1)
+        self.assertIsInstance(ents_ok[0], tl_types.MessageEntityBold)
+        self.assertEqual((ents_ok[0].offset, ents_ok[0].length), (0, len("前12:00后")))

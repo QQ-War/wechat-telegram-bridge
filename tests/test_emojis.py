@@ -171,10 +171,17 @@ class WeChatEmojiTests(unittest.TestCase):
             ("🎲 4 🎯 🏀 ⚽ 🎳 🎰 🚀", "🎲 4 🎯 🏀 ⚽ 🎳 🎰 🚀"),
             # URLs stay untouched
             ("看 https://example.com/❤️/😁 哈哈😁", "看 https://example.com/❤️/😁 哈哈[呲牙]"),
+            # URLs must not swallow trailing CJK punctuation or bracket tokens
+            ("链接 https://example.com/a，😁", "链接 https://example.com/a，[呲牙]"),
+            ("链接 https://example.com/a[微笑]😁", "链接 https://example.com/a[微笑][呲牙]"),
         ]
         for raw, want in cases:
             with self.subTest(raw=raw):
                 self.assertEqual(unicode_to_wx_emojis(raw), want)
+
+        # Forward replacement: URLs must not swallow trailing [微笑] or CJK punctuation before /:codes
+        self.assertEqual(_normalize_wx_text("https://example.com/a/:v[微笑]"), "https://example.com/a/:v🙂")
+        self.assertEqual(_normalize_wx_text("https://example.com/a，/::)"), "https://example.com/a，🙂")
 
 
 if __name__ == "__main__":

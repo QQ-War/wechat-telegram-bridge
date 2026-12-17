@@ -1,6 +1,7 @@
 """Tests for bidirectional WeChat media groups and Telegram albums (agent-wechat >= 4.8.0)."""
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 import httpx
@@ -227,8 +228,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def _drain_bg(self) -> None:
-        import asyncio
-
         while True:
             pending = [t for t in list(self.b._bg_tasks) if not t.done()]
             if not pending:
@@ -273,8 +272,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.b.store.claim_echo("wxid_alice", "88101", "local-batch-1-1"))
 
     async def test_tg_2_item_album_sends_media_batch_without_as_set(self):
-        import asyncio
-
         await self.b.on_tg_message(_tg_media_event(-1001, 111, kind="photo", grouped_id=9002))
         await self.b.on_tg_message(_tg_media_event(-1001, 112, kind="photo", grouped_id=9002))
         await self._drain_bg()
@@ -297,8 +294,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.daemon.sends[1][0]["text"], "紧跟着的文字")
 
     async def test_tg_document_album_falls_back_to_individual_file_sends(self):
-        import asyncio
-
         await self.b.on_tg_message(_tg_media_event(-1001, 131, kind="file", filename="a.pdf", grouped_id=9004))
         await self.b.on_tg_message(_tg_media_event(-1001, 132, kind="file", filename="b.pdf", grouped_id=9004))
         await self._drain_bg()
@@ -307,8 +302,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([b["kind"] for b, _ in self.daemon.sends], ["file", "file"])
 
     async def test_tg_album_partial_failure_shows_retry_button_and_retries_in_place(self):
-        import asyncio
-
         self.daemon.media_batch_override = {
             "state": "partial",
             "result": {
@@ -371,8 +364,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
     # Direction B: WeChat -> Telegram (mediaGroup)
     # ------------------------------------------------------------------
     async def test_wx_3_item_mixed_media_group_merges_into_one_album_sorted_by_server_id(self):
-        import asyncio
-
         # Out-of-order SSE delivery: serverId 202, 201, 203
         self.daemon.add_message(
             "m2", "12345@chatroom", "", type_=43, sender="wxid_bob", server="202",
@@ -411,8 +402,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.store.tg_for_wx("12345@chatroom", "m3", "203"), (-1002, self.bot.sent[2].id))
 
     async def test_wx_12_item_media_group_splits_into_10_plus_2_albums(self):
-        import asyncio
-
         for i in range(12):
             mid = f"mg12-{i}"
             aid = f"a12-{i}"
@@ -432,8 +421,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.b.store.tg_for_wx("wxid_alice", f"mg12-{i}", str(300 + i)), (-1001, self.bot.sent[i].id))
 
     async def test_wx_incomplete_media_group_flushes_on_idle_timeout_and_non_group_order(self):
-        import asyncio
-
         for i in range(2):
             mid = f"mgi-{i}"
             aid = f"ai-{i}"
@@ -455,8 +442,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("后发文字", self.bot.sent[2].text)
 
     async def test_wx_media_group_partial_download_failure_sends_valid_album_plus_notice(self):
-        import asyncio
-
         for i in range(3):
             mid = f"mgf-{i}"
             self.daemon.add_message(
@@ -479,7 +464,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("已过期", self.bot.sent[2].text)
 
     async def test_wx_media_group_album_rpc_error_falls_back_to_individual_forwards(self):
-        import asyncio
         from telethon import errors
 
         self.bot.album_send_errors.append(errors.BadRequestError(request=None, message="PHOTO_INVALID_DIMENSIONS"))
@@ -503,8 +487,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.store.tg_for_wx("wxid_alice", "mgfb-1", "601"), (-1001, self.bot.sent[1].id))
 
     async def test_wx_recall_flushes_buffered_media_group_and_targets_exact_member(self):
-        import asyncio
-
         for i in range(2):
             mid = f"mgrc-{i}"
             aid = f"arc-{i}"
@@ -528,8 +510,6 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recall_msg.kwargs.get("reply_to"), self.bot.sent[1].id)
 
     async def test_tg_album_pure_retryable_partial_succeeds_cleanly_on_retry(self):
-        import asyncio
-
         self.daemon.media_batch_override = {
             "state": "partial",
             "result": {

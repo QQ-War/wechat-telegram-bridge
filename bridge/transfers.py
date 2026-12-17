@@ -27,6 +27,7 @@ from .formatting import (
     _short,
     _transfer_status_label,
 )
+from .red_packets import _COMMON_PAY_ERRORS, _cb_msg_id, _resolve_bridged_pay_targets
 from .wechat import (
     _CHINA_TZ,
     Media,
@@ -42,36 +43,18 @@ PENDING_TRANSFER_STATUSES = frozenset({"pending", "pending_delayed"})
 TRANSFERS_PAGE_SIZE = 10
 
 TRANSFER_ERRORS = {
+    **_COMMON_PAY_ERRORS,
     "forbidden": "daemon 令牌没有 admin 权限，无法执行收款或退还（请给桥接用的令牌加上 admin 范围）",
     "insufficient_scope": "daemon 令牌没有 admin 权限，无法执行收款或退还（请给桥接用的令牌加上 admin 范围）",
     "transfer_status_unavailable": "暂时无法向微信查询转账状态，未执行收退操作，请稍后重试",
     "transfer_target_unavailable": "该消息不是当前可处理的待收款转账（可能已处理、已过期或不是发给你的）",
-    "real_name_required": (
-        "当前微信账号未完成微信支付实名认证，请在手机微信「我 → 服务 → 钱包 → 身份信息」完成认证后再试"
-    ),
-    "auth_required": "微信尚未登录，请先完成登录再试",
-    "account_identity_mismatch": "微信账号状态异常，请重新确认登录后再试",
     "operation_in_progress": "当前已有另一笔转账正在处理中，请稍候再试",
-    "mutation_in_progress": "当前已有另一笔操作正在处理中，请稍候再试",
-    "service_stopping": "agent-wechat 服务正在停止或重启，请稍后再试",
-    "session_superseded": "微信登录会话已更新，请稍后再试",
-    "push_session_superseded": "微信连接状态已更新，请稍后再试",
-    "authorization_generation_changed": "微信登录状态已变更，请重试",
     "not_found": "找不到该转账记录（可能尚未同步）",
 }
 
 _DIR_RECEIVED = frozenset({"received", "in", "recv", "收", "收款", "待收", "待收款"})
 _DIR_SENT = frozenset({"sent", "out", "发", "发出", "待对方", "待对方收款"})
 _DIR_ALL = frozenset({"", "all", "全部"})
-
-
-def _cb_msg_id(event) -> int | None:
-    mid = (
-        getattr(event, "message_id", None)
-        or getattr(event, "msg_id", None)
-        or getattr(getattr(event, "original_update", None), "msg_id", None)
-    )
-    return mid if isinstance(mid, int) else None
 
 
 def _transfer_api_error(e: WeChatError) -> str:
@@ -331,27 +314,9 @@ class TransfersMixin:
 
         thread_id = str(updated_msg.get("threadId") or "")
         server_id = updated_msg.get("serverId")
-        targets: list[tuple[int, list[int], str]] = []
-        dest = self._dest_for_thread(thread_id) if thread_id else None
-        if thread_id:
-            if hit := self.store.tg_msgs_for_wx(
-                thread_id, mid, server_id, side="bot", tg_chat=dest[0] if dest else None,
-            ):
-                actual_side = "bot"
-                if (
-                    hit[0] < -1000000000000
-                    and hit[1]
-                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="bot") is None
-                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="user") is not None
-                ):
-                    actual_side = "user"
-                targets.append((hit[0], hit[1], actual_side))
-            elif hit_u := self.store.tg_msgs_for_wx(
-                thread_id, mid, server_id, side="user", tg_chat=dest[0] if dest else None,
-            ):
-                targets.append((hit_u[0], hit_u[1], "user"))
-        if not targets and chat_id is not None and msg_id is not None:
-            targets.append((chat_id, [msg_id], "bot"))
+        targets, _ = _resolve_bridged_pay_targets(
+            self, thread_id, mid, server_id, chat_id=chat_id, msg_id=msg_id,
+        )
         if not targets:
             return
 
@@ -563,20 +528,38 @@ class TransfersMixin:
         lines = [f"💸 <b>待处理的微信转账{dir_tag}{scope_tag}</b>（共 {len(items)} 笔）"]
         buttons = []
 
+        slice_recv: list[dict] = []
+        pages = 1
+        start = 0
         if received:
             pages = max(1, (len(received) + TRANSFERS_PAGE_SIZE - 1) // TRANSFERS_PAGE_SIZE)
             page = max(0, min(page, pages - 1))
             start = page * TRANSFERS_PAGE_SIZE
             slice_recv = received[start:start + TRANSFERS_PAGE_SIZE]
+        slice_sent = sent[:10] if sent else []
+
+        visible_items = [*slice_recv, *slice_sent]
+        peer_labels: list[tuple[str, str]] = []
+        if visible_items:
+            sem = asyncio.Semaphore(4)
+
+            async def _resolve_one(item: dict) -> tuple[str, str]:
+                async with sem:
+                    return await self._resolve_transfer_peer_labels(item)
+
+            peer_labels = list(await asyncio.gather(*(_resolve_one(it) for it in visible_items)))
+        recv_labels = peer_labels[:len(slice_recv)]
+        sent_labels = peer_labels[len(slice_recv):]
+
+        if received:
             lines += ["", f"<b>📥 待我收款（{len(received)} 笔）</b>"]
-            for offset, it in enumerate(slice_recv, start + 1):
+            for offset, (it, (who, group_name)) in enumerate(zip(slice_recv, recv_labels, strict=True), start + 1):
                 msg = it.get("message") or {}
                 summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
                 mid = str(msg.get("id") or "")
                 amount = str(summary.get("amountText") or "转账").strip()
                 memo = str(summary.get("memo") or "").strip()
                 delayed = " · 延迟到账" if summary.get("status") == "pending_delayed" else ""
-                who, group_name = await self._resolve_transfer_peer_labels(it)
                 who_text = f"{who}（{group_name}）" if (group_name and who != group_name) else who
                 exp = _format_transfer_expiry(it.get("expiresAt"))
                 row = f"{offset}. <b>{_esc(amount)}</b> · {_esc(who_text)}{delayed}"
@@ -605,13 +588,12 @@ class TransfersMixin:
 
         if sent:
             lines += ["", f"<b>📤 等待对方收款（{len(sent)} 笔）</b>"]
-            for it in sent[:10]:
+            for it, (who, group_name) in zip(slice_sent, sent_labels, strict=True):
                 msg = it.get("message") or {}
                 summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
                 amount = str(summary.get("amountText") or "转账").strip()
                 memo = str(summary.get("memo") or "").strip()
                 delayed = " · 延迟到账" if summary.get("status") == "pending_delayed" else ""
-                who, group_name = await self._resolve_transfer_peer_labels(it)
                 who_text = f"{who}（{group_name}）" if (group_name and who != group_name) else who
                 exp = _format_transfer_expiry(it.get("expiresAt"))
                 row = f"• <b>{_esc(amount)}</b> → {_esc(who_text)}{delayed}"

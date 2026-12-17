@@ -12,7 +12,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import embed
-from .article import Article, ArticleError
+from .article import Article, ArticleError, _clean_https_host
 
 SHARE_HOSTS = ("bilibili.com", "b23.tv", "bili2233.cn")
 SHORT_HOSTS = ("b23.tv", "bili2233.cn")
@@ -29,8 +29,8 @@ def video_ref(url: str | None) -> tuple[str, int]:
         parts = urlsplit((url or "").strip())
     except ValueError:
         return "", 0
-    host = (parts.hostname or "").lower()
-    if parts.scheme not in ("http", "https") or not embed.on_host(host, "bilibili.com"):
+    host = _clean_https_host(parts)
+    if parts.scheme.lower() not in ("http", "https") or not host or not embed.on_host(host, "bilibili.com"):
         return "", 0
     m = _VIDEO_PATH_RE.match(parts.path)
     if not m:
@@ -49,7 +49,7 @@ def _is_short_link(url: str) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return (parts.scheme in ("http", "https") and (parts.hostname or "").lower() in SHORT_HOSTS
+    return (parts.scheme.lower() in ("http", "https") and _clean_https_host(parts) in SHORT_HOSTS
             and bool(_SHORT_PATH_RE.match(parts.path)))
 
 

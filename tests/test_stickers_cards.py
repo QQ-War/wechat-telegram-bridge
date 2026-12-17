@@ -1,7 +1,6 @@
 """Tests for sticker conversion/forwarding (WebP/TGS/WebM/GIF/WXGF) and link card rendering."""
 from __future__ import annotations
 
-import asyncio
 import json
 import tempfile
 import unittest
@@ -14,7 +13,6 @@ from telethon import errors, types
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
 from bridge.core import Bridge
 from tests.fakes import (
-    ACC,
     AVATAR,
     BridgeTestMixin,
     FakeBot,
@@ -22,7 +20,6 @@ from tests.fakes import (
     FakeUser,
     _png,
     _wxgf_sample,
-    tg_event,
 )
 
 
@@ -704,7 +701,8 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def tgs() -> bytes:
         import gzip
-        still = lambda v: {"a": 0, "k": v}
+        def still(v):
+            return {"a": 0, "k": v}
         lottie = {"v": "5.5.2", "fr": 30, "ip": 0, "op": 30, "w": 512, "h": 512, "layers": [{
             "ty": 4, "ip": 0, "op": 30, "st": 0,
             "ks": {"o": still(100), "p": still([256, 256, 0]), "a": still([0, 0, 0]), "s": still([100, 100, 100]),
@@ -720,7 +718,7 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         return gzip.compress(json.dumps(lottie).encode())
 
     def assertColor(self, got, want):
-        self.assertTrue(all(abs(a - b) <= 12 for a, b in zip(got, want)), f"{got} != {want}")
+        self.assertTrue(all(abs(a - b) <= 12 for a, b in zip(got, want, strict=True)), f"{got} != {want}")
 
     async def test_bridge_sends_static_sticker_as_png_and_animated_as_gif(self):
         b = Bridge.__new__(Bridge)
@@ -822,7 +820,8 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         import io
         from PIL import Image
 
-        still = lambda v: {"a": 0, "k": v}
+        def still(v):
+            return {"a": 0, "k": v}
         # 512x256 non-square white shape at 55% opacity -> collapsed static PNG keeps white RGB AND ~55% alpha
         lottie = {"v": "5.5.2", "fr": 30, "ip": 0, "op": 20, "w": 512, "h": 256, "layers": [{
             "ty": 4, "ip": 0, "op": 20, "st": 0,
@@ -1385,7 +1384,8 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wim.convert("RGBA").getpixel((5, 5))[3], 0)
 
         # 1) Static 1-frame .tgs -> 512px RGBA PNG
-        still = lambda v: {"a": 0, "k": v}
+        def still(v):
+            return {"a": 0, "k": v}
         one_frame_tgs = gzip.compress(json.dumps({
             "v": "5.5.2", "fr": 30, "ip": 0, "op": 1, "w": 512, "h": 512, "layers": [{
                 "ty": 4, "ip": 0, "op": 1, "st": 0,
@@ -1405,7 +1405,8 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((static_im.format, static_im.size), ("PNG", (512, 512)))
 
         # 2) Animated .tgs with static first half (0..14) + moving second half (15..23) at 24fps (1000ms)
-        still = lambda v: {"a": 0, "k": v}
+        def still(v):
+            return {"a": 0, "k": v}
         lottie = {"v": "5.5.2", "fr": 24, "ip": 0, "op": 24, "w": 512, "h": 512, "layers": [{
             "ty": 4, "ip": 0, "op": 24, "st": 0,
             "ks": {"o": still(100),
@@ -1740,7 +1741,8 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
         from unittest import mock
 
         # 3s 60fps animated Lottie (180 frames -> 50 base frames at 16.67fps)
-        still = lambda v: {"a": 0, "k": v}
+        def still(v):
+            return {"a": 0, "k": v}
         lottie = {"v": "5.5.2", "fr": 60, "ip": 0, "op": 180, "w": 512, "h": 512, "layers": [{
             "ty": 4, "ip": 0, "op": 180, "st": 0,
             "ks": {"o": still(100),
@@ -1815,6 +1817,129 @@ class StickerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sleeps[0], 0.05)
         finally:
             await wx.close()
+
+    async def test_tgs_gzip_bomb_rejected_and_disk_path_and_caches(self) -> None:
+        import gzip
+        import io
+        import os
+        import subprocess
+        import time
+        from unittest import mock
+        from PIL import Image
+
+        # 1) .tgs gzip decompression bomb is rejected before rlottie parses it
+        bomb = gzip.compress(b" " * (self.stickers.MAX_TGS_JSON_BYTES + 4096))
+        self.assertLess(len(bomb), 50_000)
+        with self.assertRaisesRegex(ValueError, "tgs_too_large"):
+            self.stickers.tgs_to_wechat_gif(bomb, None)
+        res_err = await self.stickers.to_wechat_sticker(bomb, "application/x-tgsticker")
+        self.assertIsInstance(res_err, str)
+        self.assertIn("贴纸转换失败", res_err)
+
+        # 2) find_ffmpeg / find_gifsicle cache hits per (shutil.which, PATH) without stale test mock hits
+        with mock.patch("shutil.which", return_value="/mock/bin/ffmpeg") as m_which1:
+            self.assertEqual(self.stickers.find_ffmpeg(), "/mock/bin/ffmpeg")
+            self.assertEqual(self.stickers.find_ffmpeg(), "/mock/bin/ffmpeg")
+            self.assertEqual(m_which1.call_count, 1)
+        with mock.patch("shutil.which", return_value="/mock/bin/gifsicle") as m_which2:
+            self.assertEqual(self.stickers.find_gifsicle(), "/mock/bin/gifsicle")
+            self.assertEqual(self.stickers.find_gifsicle(), "/mock/bin/gifsicle")
+            self.assertEqual(m_which2.call_count, 1)
+
+        # 3) StickerDiskCache._prune removes orphaned .tmp-*.bin older than 3600s, keeps fresh ones
+        orphan_dir = Path(self.tmp.name, "orphan_cache")
+        orphan_dir.mkdir(parents=True, exist_ok=True)
+        old_tmp = orphan_dir / ".tmp-stale.bin"
+        fresh_tmp = orphan_dir / ".tmp-fresh.bin"
+        old_tmp.write_bytes(b"stale")
+        fresh_tmp.write_bytes(b"fresh")
+        old_ts = time.time() - 7200
+        os.utime(old_tmp, (old_ts, old_ts))
+        ocache = self.stickers.StickerDiskCache(orphan_dir, max_bytes=1024 * 1024)
+        ocache.put("k1", b"X" * 16)
+        self.assertFalse(old_tmp.exists())
+        self.assertTrue(fresh_tmp.exists())
+
+        # 4) gif_to_wechat_sticker(..., path=...) passes disk MP4 directly to ffmpeg and caches result
+        if self.ffmpeg:
+            mp4 = Path(self.tmp.name, "disk_gif.mp4")
+            subprocess.run(
+                [self.ffmpeg, "-y", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=160x160:d=0.6:r=10",
+                 "-pix_fmt", "yuv420p", "-c:v", "mpeg4", str(mp4)],
+                check=True,
+            )
+            disk_cache = self.stickers.StickerDiskCache(Path(self.tmp.name, "disk_gif_cache"))
+            seen_paths: list[str | Path | None] = []
+            orig_decode = self.stickers._decode_video_rgba_frames
+
+            def spy_decode(*args, **kwargs):
+                seen_paths.append(kwargs.get("path"))
+                return orig_decode(*args, **kwargs)
+
+            with mock.patch.object(self.stickers, "_decode_video_rgba_frames", side_effect=spy_decode):
+                kind, out = await self.stickers.gif_to_wechat_sticker(b"", "video/mp4", cache=disk_cache, path=mp4)
+            self.assertEqual(kind, "sticker")
+            self.assertTrue(out.startswith(b"GIF8"))
+            self.assertEqual(seen_paths, [mp4])
+            with mock.patch.object(
+                self.stickers, "gif_media_to_wechat_gif", side_effect=AssertionError("expected cache hit"),
+            ):
+                kind2, out2 = await self.stickers.gif_to_wechat_sticker(b"", "video/mp4", cache=disk_cache, path=mp4)
+            self.assertEqual((kind2, out2), (kind, out))
+
+        # 5) Reverse sticker disk cache in from_wechat_sticker avoids reconversion
+        rev_cache = self.stickers.StickerDiskCache(Path(self.tmp.name, "rev_cache"))
+        pbuf = io.BytesIO()
+        Image.new("RGBA", (128, 128), (10, 200, 120, 255)).save(pbuf, "PNG")
+        png_bytes = pbuf.getvalue()
+        r1 = self.stickers.from_wechat_sticker(png_bytes, "image/png", cache=rev_cache)
+        self.assertIsNotNone(r1)
+        with mock.patch.object(
+            self.stickers, "wechat_image_to_tg_webp", side_effect=AssertionError("expected reverse cache hit"),
+        ):
+            r2 = self.stickers.from_wechat_sticker(png_bytes, "image/png", cache=rev_cache)
+        self.assertEqual(r2, r1)
+
+        # 6) WXGF container explicit frame duration derives FPS without spawning ffmpeg probe
+        def _hevc_au(tag: bytes) -> bytes:
+            return (
+                b"\x00\x00\x00\x01\x40\x01" + tag
+                + b"\x00\x00\x00\x01\x42\x01" + tag
+                + b"\x00\x00\x00\x01\x44\x01" + tag
+                + b"\x00\x00\x00\x01\x26\x01" + tag
+            )
+
+        bits = 0
+        nbits = 0
+
+        def put(val: int, width: int) -> None:
+            nonlocal bits, nbits
+            bits = (bits << width) | val
+            nbits += width
+
+        put(2, 16)       # version = 2
+        put(120, 16)     # width
+        put(120, 16)     # height
+        put(1, 16)       # frame_count - 1 => 2 frames
+        put(0, 8)        # progressive = False
+        put(0, 16)       # loop_count
+        put(0, 1)        # has_alpha = False
+        put(1, 1)        # fixed_duration = True
+        put(80, 16)      # 80ms/frame => 12.5 fps
+        put(1, 1)        # fixed_disposal = True
+        put(0, 2)        # disposal
+        put(0, 1)        # has_palette = False
+        pad = (8 - (nbits % 8)) % 8
+        put(0, pad)
+        hdr_body = bits.to_bytes(nbits // 8, "big")
+        c0, c1 = _hevc_au(b"a"), _hevc_au(b"b")
+        frame_hdr = b"\x00\x02\x00\x00\x02"
+        wxgf_v2 = (
+            b"wxgf" + bytes([5 + len(hdr_body)]) + hdr_body
+            + frame_hdr + len(c0).to_bytes(4, "big") + c0
+            + frame_hdr + len(c1).to_bytes(4, "big") + c1
+        )
+        self.assertAlmostEqual(self.stickers._wxgf_container_fps(wxgf_v2), 12.5, places=3)
 
 
 class LinkCardTests(unittest.IsolatedAsyncioTestCase):

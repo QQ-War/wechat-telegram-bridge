@@ -73,7 +73,7 @@ _GROUP_OPEN_PROMPT = "点击下方按钮在 Mini App 中打开"
 
 
 def _esc(s) -> str:
-    return html.escape(str(s or ""), quote=False)
+    return html.escape(str(s or ""), quote=True)
 
 
 def group_error(code: str | None) -> str:

@@ -1,8 +1,10 @@
 """WeChat Favorites browsing, search, details, tag editing, and deletion (agent-wechat >= 4.1.0)."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
+import time
 from datetime import datetime
 from html.parser import HTMLParser
 from typing import Any
@@ -331,6 +333,11 @@ _NOTE_HTML_ALLOWED_TAGS = frozenset({
 _NOTE_HTML_BLOCK_TAGS = frozenset({
     "p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "blockquote", "pre",
 })
+_NOTE_HTML_MAX_DEPTH = 64
+_NOTE_HTML_MAX_TAG_STACK = 256
+_FAV_THREAD_TITLE_TTL = 300.0
+_FAV_THREAD_TITLE_MISS_TTL = 30.0
+_FAV_THREAD_TITLE_MAX = 256
 
 
 class _FavNoteHtmlParser(HTMLParser):
@@ -343,15 +350,23 @@ class _FavNoteHtmlParser(HTMLParser):
         self.referenced_ids: list[str] = []
         self._referenced_set: set[str] = set()
         self.links: list[str] = []
-        # Each stack entry: (tag_name, node_or_None)
-        self._stack: list[tuple[str, dict[str, Any] | None]] = []
+        # AST element stack (strictly capped at `_NOTE_HTML_MAX_DEPTH`)
+        self._node_stack: list[dict[str, Any]] = []
+        # Tag stack entries: (tag_name, pushed_ast_node); capped to prevent pathological O(N^2) endtag scans.
+        self._stack: list[tuple[str, bool]] = []
+        self._overflow_depth: int = 0
         self._skip_depth: int = 0
 
     def _current_children(self) -> list[dict[str, Any]]:
-        for _, node in reversed(self._stack):
-            if node is not None:
-                return node["children"]
-        return self.root_children
+        return self._node_stack[-1]["children"] if self._node_stack else self.root_children
+
+    def _push_tag(self, tag: str, node: dict[str, Any] | None) -> None:
+        if node is not None:
+            self._node_stack.append(node)
+        if len(self._stack) < _NOTE_HTML_MAX_TAG_STACK:
+            self._stack.append((tag, node is not None))
+        else:
+            self._overflow_depth += 1
 
     def _match_placeholder(self, tag: str, attr_map: dict[str, str]) -> str | None:
         id_val = (attr_map.get("id") or "").strip()
@@ -393,29 +408,37 @@ class _FavNoteHtmlParser(HTMLParser):
             self._current_children().append({"type": "el", "tag": t, "children": []})
             return
 
+        can_nest = len(self._node_stack) < _NOTE_HTML_MAX_DEPTH and self._overflow_depth == 0
+
         if t == "a":
             href = (attr_map.get("href") or "").strip()
             if href.lower().startswith(("http://", "https://")):
-                node: dict[str, Any] = {"type": "el", "tag": "a", "href": href, "children": []}
                 if href not in self.links:
                     self.links.append(href)
-                self._current_children().append(node)
-                if not is_void:
-                    self._stack.append((t, node))
+                if can_nest:
+                    node: dict[str, Any] = {"type": "el", "tag": "a", "href": href, "children": []}
+                    self._current_children().append(node)
+                    if not is_void:
+                        self._push_tag(t, node)
+                elif not is_void:
+                    self._push_tag(t, None)
             elif not is_void:
-                self._stack.append((t, None))
+                self._push_tag(t, None)
             return
 
         if t in _NOTE_HTML_ALLOWED_TAGS:
-            node = {"type": "el", "tag": t, "children": []}
-            self._current_children().append(node)
-            if not is_void:
-                self._stack.append((t, node))
+            if can_nest:
+                node = {"type": "el", "tag": t, "children": []}
+                self._current_children().append(node)
+                if not is_void:
+                    self._push_tag(t, node)
+            elif not is_void:
+                self._push_tag(t, None)
             return
 
         # Unknown non-dangerous wrapper tags (html, body, section, font, etc.): unwrap children.
         if not is_void:
-            self._stack.append((t, None))
+            self._push_tag(t, None)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self._open_tag(tag, attrs, self_closing=False)
@@ -430,9 +453,15 @@ class _FavNoteHtmlParser(HTMLParser):
         if self._skip_depth > 0:
             self._skip_depth -= 1
             return
+        if self._overflow_depth > 0:
+            self._overflow_depth -= 1
+            return
         for idx in range(len(self._stack) - 1, -1, -1):
             if self._stack[idx][0] == t:
+                popped_nodes = sum(1 for _, has_node in self._stack[idx:] if has_node)
                 del self._stack[idx:]
+                if popped_nodes:
+                    del self._node_stack[-popped_nodes:]
                 break
 
     def handle_data(self, data: str) -> None:
@@ -449,7 +478,7 @@ class _FavNoteHtmlParser(HTMLParser):
 
 
 def _extract_plain_text_from_note_nodes(nodes: list[dict[str, Any]]) -> str:
-    """Recover lossless plain text from sanitized WeChat note AST nodes."""
+    """Recover lossless plain text from sanitized WeChat note AST nodes iteratively."""
     lines: list[str] = []
     inline_buf: list[str] = []
 
@@ -459,42 +488,50 @@ def _extract_plain_text_from_note_nodes(nodes: list[dict[str, Any]]) -> str:
             lines.extend(chunk.split("\n"))
             inline_buf.clear()
 
-    def walk(items: list[dict[str, Any]]) -> None:
-        for n in items:
-            ntype = n.get("type")
-            if ntype == "attachment":
-                continue
-            if ntype == "text":
-                txt = str(n.get("text") or "").replace("\ufffc", "")
-                if txt:
-                    inline_buf.append(txt)
-                continue
-            if ntype != "el":
-                continue
-            tag = str(n.get("tag") or "")
-            if tag == "br":
-                if inline_buf:
-                    flush_inline()
-                else:
-                    lines.append("")
-                continue
-            if tag == "hr":
-                flush_inline()
-                continue
-            if tag in _NOTE_HTML_BLOCK_TAGS:
-                flush_inline()
-                walk(n.get("children") or [])
+    stack: list[tuple[bool, Any]] = [(False, n) for n in reversed(nodes)]
+    while stack:
+        is_exit, item = stack.pop()
+        if is_exit:
+            flush_inline()
+            continue
+        ntype = item.get("type")
+        if ntype == "attachment":
+            continue
+        if ntype == "text":
+            txt = str(item.get("text") or "").replace("\ufffc", "")
+            if txt:
+                inline_buf.append(txt)
+            continue
+        if ntype != "el":
+            continue
+        tag = str(item.get("tag") or "")
+        if tag == "br":
+            if inline_buf:
                 flush_inline()
             else:
-                walk(n.get("children") or [])
+                lines.append("")
+            continue
+        if tag == "hr":
+            flush_inline()
+            continue
+        children = item.get("children") or []
+        if tag in _NOTE_HTML_BLOCK_TAGS:
+            flush_inline()
+            stack.append((True, None))
+            for child in reversed(children):
+                stack.append((False, child))
+        else:
+            for child in reversed(children):
+                stack.append((False, child))
 
-    walk(nodes)
     flush_inline()
     return "\n".join(lines)
 
 
 def _nodes_have_visible_content(nodes: list[dict[str, Any]]) -> bool:
-    for n in nodes:
+    stack: list[dict[str, Any]] = list(reversed(nodes))
+    while stack:
+        n = stack.pop()
         ntype = n.get("type")
         if ntype == "attachment":
             return True
@@ -503,8 +540,9 @@ def _nodes_have_visible_content(nodes: list[dict[str, Any]]) -> bool:
         if ntype == "el":
             if n.get("tag") == "hr":
                 return True
-            if _nodes_have_visible_content(n.get("children") or []):
-                return True
+            children = n.get("children")
+            if children:
+                stack.extend(reversed(children))
     return False
 
 
@@ -729,13 +767,29 @@ class FavoritesMixin:
             if is_group_id(uid):
                 if title := self._link_title(uid):
                     return title[2:].strip() if title.startswith("👥 ") else title
+                cache = getattr(self, "_fav_thread_title_cache", None)
+                if cache is None:
+                    cache = {}
+                    self._fav_thread_title_cache = cache
+                now = time.monotonic()
+                if hit := cache.get(uid):
+                    exp, cached_title = hit
+                    if now < exp:
+                        return cached_title or uid
+                    cache.pop(uid, None)
+                dname = ""
+                ttl = _FAV_THREAD_TITLE_MISS_TTL
                 try:
                     th = await self.wx.thread(uid)
-                    if dname := str(th.get("displayName") or "").strip():
-                        return dname
+                    dname = str(th.get("displayName") or "").strip()
+                    if dname:
+                        ttl = _FAV_THREAD_TITLE_TTL
                 except WeChatError:
                     pass
-                return uid
+                if len(cache) >= _FAV_THREAD_TITLE_MAX:
+                    cache.pop(next(iter(cache)))
+                cache[uid] = (now + ttl, dname)
+                return dname or uid
             remark, nick = await self._contact_names(uid)
             return remark or nick or uid
 
@@ -800,22 +854,36 @@ class FavoritesMixin:
                 lines.append("<i>首次读取会在后台向微信同步收藏，稍后点「🔄 刷新」再看。</i>")
         else:
             lines.append("")
-            for idx, it in enumerate(items, 1):
-                fid = int(it.get("id") or 0)
-                icon, _ = _fav_type_meta(it.get("type"))
-                preview_item = it
+            hydrate_fids = [
+                int(it.get("id") or 0)
+                for it in items
                 if (
                     it.get("type") == "note"
                     and not str(it.get("title") or "").strip()
                     and not str(it.get("description") or "").strip()
                     and it.get("status") != "pending"
                     and "dataItems" not in it
-                    and fid > 0
-                ):
-                    try:
-                        preview_item = await self.wx.favorite(fid)
-                    except WeChatError:
-                        preview_item = it
+                    and int(it.get("id") or 0) > 0
+                )
+            ]
+            hydrated: dict[int, dict] = {}
+            if hydrate_fids:
+                sem = asyncio.Semaphore(4)
+
+                async def _fetch_note(note_fid: int) -> tuple[int, dict | None]:
+                    async with sem:
+                        try:
+                            return note_fid, await self.wx.favorite(note_fid)
+                        except WeChatError:
+                            return note_fid, None
+
+                for note_fid, detail in await asyncio.gather(*(_fetch_note(f) for f in hydrate_fids)):
+                    if detail is not None:
+                        hydrated[note_fid] = detail
+            for idx, it in enumerate(items, 1):
+                fid = int(it.get("id") or 0)
+                icon, _ = _fav_type_meta(it.get("type"))
+                preview_item = hydrated.get(fid, it)
                 preview = _short(_fav_preview_title(preview_item), 36)
                 when = _fmt_fav_time(it.get("updatedAt") or it.get("createdAt"))
                 tag_list = [str(t.get("name")) for t in (it.get("tags") or []) if isinstance(t, dict) and t.get("name")]

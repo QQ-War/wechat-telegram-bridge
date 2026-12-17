@@ -54,8 +54,6 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("微信已登录", texts[-1])
 
     async def test_startup_without_telegram_login_waits_for_pairing(self):
-        from telethon import errors
-
         class Client:
             def __init__(self, authorized):
                 self.authorized = authorized
@@ -785,8 +783,6 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("微信已登录", self.b.bot.sent[-1].text)
 
     async def test_telegram_code_login_keypad_one_tap_phone_and_2fa(self):
-        from telethon import errors, types
-
         deleted_events = []
 
         class AuthUser(FakeUser):
@@ -924,7 +920,6 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_telegram_login_method_switching_and_text_code_fallback(self):
         from datetime import datetime, timedelta, timezone
-        from telethon import types
 
         qr_wait_started = asyncio.Event()
         qr_cancelled = False

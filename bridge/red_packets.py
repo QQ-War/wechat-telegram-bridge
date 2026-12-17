@@ -54,23 +54,27 @@ _POST_SEND_TRANSPORT_ERRORS = (
     httpx.RemoteProtocolError,
 )
 
-RED_PACKET_ERRORS = {
-    "forbidden": "daemon 令牌没有 admin 权限，无法拆开红包（请给桥接用的令牌加上 admin 范围）",
-    "insufficient_scope": "daemon 令牌没有 admin 权限，无法拆开红包（请给桥接用的令牌加上 admin 范围）",
-    "red_packet_status_unavailable": "暂时无法向微信查询红包状态，未执行拆红包操作，请稍后重试",
-    "red_packet_target_unavailable": "该消息不是当前可处理的普通微信红包（可能缺少元数据或已失效）",
+_COMMON_PAY_ERRORS = {
     "real_name_required": (
         "当前微信账号未完成微信支付实名认证，请在手机微信「我 → 服务 → 钱包 → 身份信息」完成认证后再试"
     ),
     "auth_required": "微信尚未登录，请先完成登录再试",
     "account_identity_mismatch": "微信账号状态异常，请重新确认登录后再试",
-    "operation_in_progress": "当前已有另一笔红包或资金操作正在处理中，请稍候再试",
     "mutation_in_progress": "当前已有另一笔操作正在处理中，请稍候再试",
     "service_stopping": "agent-wechat 服务正在停止或重启，请稍后再试",
-    "media_disconnected": "微信连接暂时中断，请稍后重试",
     "session_superseded": "微信登录会话已更新，请稍后再试",
     "push_session_superseded": "微信连接状态已更新，请稍后再试",
     "authorization_generation_changed": "微信登录状态已变更，请重试",
+}
+
+RED_PACKET_ERRORS = {
+    **_COMMON_PAY_ERRORS,
+    "forbidden": "daemon 令牌没有 admin 权限，无法拆开红包（请给桥接用的令牌加上 admin 范围）",
+    "insufficient_scope": "daemon 令牌没有 admin 权限，无法拆开红包（请给桥接用的令牌加上 admin 范围）",
+    "red_packet_status_unavailable": "暂时无法向微信查询红包状态，未执行拆红包操作，请稍后重试",
+    "red_packet_target_unavailable": "该消息不是当前可处理的普通微信红包（可能缺少元数据或已失效）",
+    "operation_in_progress": "当前已有另一笔红包或资金操作正在处理中，请稍候再试",
+    "media_disconnected": "微信连接暂时中断，请稍后重试",
     "invalid_request": "请求参数无效，请重新打开后再试",
     "not_found": "找不到该红包记录（可能尚未同步）",
 }
@@ -85,6 +89,42 @@ _SETTLED_HINTS = {
     "all_opened": "手慢了，红包派完了",
     "expired": "该红包已超过 24 小时过期",
 }
+
+
+def _resolve_bridged_pay_targets(
+    bridge,
+    thread_id: str,
+    mid: str,
+    server_id,
+    *,
+    chat_id: int | None = None,
+    msg_id: int | None = None,
+) -> tuple[list[tuple[int, list[int], str]], tuple | None]:
+    """Collect mapped Telegram targets `(chat_id, msg_ids, side)` for a bridged WeChat Pay message."""
+    targets: list[tuple[int, list[int], str]] = []
+    dest = bridge._dest_for_thread(thread_id) if thread_id else None
+    if thread_id:
+        if hit := bridge.store.tg_msgs_for_wx(
+            thread_id, mid, server_id, side="bot", tg_chat=dest[0] if dest else None,
+        ):
+            # In supergroups (`chat < -1000000000000`), `tg_msgs_for_wx(side="bot")` also falls back to `side="user"`;
+            # detect whether the row is actually user-only so we don't mistakenly try bot.edit_message on it.
+            actual_side = "bot"
+            if (
+                hit[0] < -1000000000000
+                and hit[1]
+                and bridge.store.wx_entry_for_tg(hit[0], hit[1][0], side="bot") is None
+                and bridge.store.wx_entry_for_tg(hit[0], hit[1][0], side="user") is not None
+            ):
+                actual_side = "user"
+            targets.append((hit[0], hit[1], actual_side))
+        elif hit_u := bridge.store.tg_msgs_for_wx(
+            thread_id, mid, server_id, side="user", tg_chat=dest[0] if dest else None,
+        ):
+            targets.append((hit_u[0], hit_u[1], "user"))
+    if not targets and chat_id is not None and msg_id is not None:
+        targets.append((chat_id, [msg_id], "bot"))
+    return targets, dest
 
 
 def _cb_msg_id(event) -> int | None:
@@ -821,29 +861,9 @@ class RedPacketsMixin:
         )
 
         # Collect mapped targets: `(chat_id, msg_ids, side)` — distinguish user-sent right-aligned vs bot-sent.
-        targets: list[tuple[int, list[int], str]] = []
-        dest = self._dest_for_thread(thread_id) if thread_id else None
-        if thread_id:
-            if hit := self.store.tg_msgs_for_wx(
-                thread_id, mid, server_id, side="bot", tg_chat=dest[0] if dest else None,
-            ):
-                # In supergroups (`chat < -1000000000000`), `tg_msgs_for_wx(side="bot")` also falls back to `side="user"`;
-                # detect whether the row is actually user-only so we don't mistakenly try bot.edit_message on it.
-                actual_side = "bot"
-                if (
-                    hit[0] < -1000000000000
-                    and hit[1]
-                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="bot") is None
-                    and self.store.wx_entry_for_tg(hit[0], hit[1][0], side="user") is not None
-                ):
-                    actual_side = "user"
-                targets.append((hit[0], hit[1], actual_side))
-            elif hit_u := self.store.tg_msgs_for_wx(
-                thread_id, mid, server_id, side="user", tg_chat=dest[0] if dest else None,
-            ):
-                targets.append((hit_u[0], hit_u[1], "user"))
-        if not targets and chat_id is not None and msg_id is not None:
-            targets.append((chat_id, [msg_id], "bot"))
+        targets, dest = _resolve_bridged_pay_targets(
+            self, thread_id, mid, server_id, chat_id=chat_id, msg_id=msg_id,
+        )
         if not targets and eff_inline is None:
             return False
 

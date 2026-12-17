@@ -7,13 +7,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
-from telethon import errors, types
+from telethon import errors
 
 from bridge import tghtml
-from bridge.botapi import BotApiClient, BotApiFileTooBigError
+from bridge.botapi import BotApiClient
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig, load_config
 from bridge.core import Bridge
 from bridge.stt import (

@@ -72,8 +72,16 @@ class UrlTests(unittest.TestCase):
             self.assertTrue(xhs.is_note_url(good), good)
         for bad in ("https://www.xiaohongshu.com/explore", "https://www.xiaohongshu.com/login",
                     "https://xhslink.com/", "https://evil.com/explore/" + NOTE_ID,
-                    "https://xiaohongshu.com.evil.com/explore/" + NOTE_ID, "javascript:alert(1)", None):
+                    "https://xiaohongshu.com.evil.com/explore/" + NOTE_ID, "javascript:alert(1)",
+                    f"https://user:pass@www.xiaohongshu.com/explore/{NOTE_ID}",
+                    f"https://www.xiaohongshu.com:8443/explore/{NOTE_ID}", None):
             self.assertFalse(xhs.is_note_url(bad), bad)
+        self.assertEqual(
+            xhs._https_media("http://sns-bak-v1.xhscdn.com:80/stream/v.mp4"),
+            "https://sns-bak-v1.xhscdn.com/stream/v.mp4",
+        )
+        self.assertEqual(xhs._https_media("https://user@sns-bak-v1.xhscdn.com/stream/v.mp4"), "")
+        self.assertEqual(xhs._https_media("https://sns-bak-v1.xhscdn.com:8443/stream/v.mp4"), "")
 
     def test_clean_text(self):
         self.assertEqual(xhs.clean_text("散步#城市漫步[话题]# #周末日常[话题]#  好[笑哭R]看"),
@@ -621,6 +629,46 @@ class DirectBridgeTests(unittest.IsolatedAsyncioTestCase):
         ):
             await b.forward_to_tg(-1001, daemon.threads["wxid_alice"], daemon.messages["m_xhs_off"])
         self.assertEqual(bot.sent[-1].file.name, "link-card.png")
+
+    async def test_download_video_cancellation_cleans_up_temp_dir(self):
+        created_dirs: list[Path] = []
+        orig_mkdtemp = xhs.tempfile.mkdtemp
+        spool_ready = asyncio.Event()
+
+        def track_mkdtemp(*args, **kwargs):
+            d = orig_mkdtemp(*args, **kwargs)
+            created_dirs.append(Path(d))
+            return d
+
+        class _CancellingStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"A" * 2048
+                spool_ready.set()
+                await asyncio.sleep(10)
+
+        def handler(_req: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, headers={"content-type": "video/mp4"}, stream=_CancellingStream())
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with (
+                mock.patch.object(xhs, "_SPOOL_MEDIA_BYTES", 512),
+                mock.patch.object(xhs.tempfile, "mkdtemp", side_effect=track_mkdtemp),
+            ):
+                task = asyncio.create_task(
+                    xhs.download_video(["https://sns-bak-v1.xhscdn.com/stream/v.mp4"], 10 * 1024 * 1024, client=client)
+                )
+                await asyncio.wait_for(spool_ready.wait(), timeout=5.0)
+                # Give one tick so the spool file is created on disk before cancelling
+                for _ in range(50):
+                    if created_dirs:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertEqual(len(created_dirs), 1)
+                self.assertTrue(created_dirs[0].exists())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+        self.assertFalse(created_dirs[0].exists())
 
 
 if __name__ == "__main__":

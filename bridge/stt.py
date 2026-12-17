@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import logging
 from typing import Any
 from urllib.parse import quote
@@ -19,6 +20,20 @@ API_BASE = "https://api.cloudflare.com/client/v4"
 REQUEST_TIMEOUT = 60.0
 MAX_AUDIO_BYTES = 20 * 1024 * 1024
 MAX_CONCURRENCY = 2
+_STT_OFFLOAD_BYTES = 256 * 1024
+
+
+def _encode_stt_body(audio: bytes, eff_lang: str, eff_prompt: str) -> bytes:
+    payload: dict[str, Any] = {
+        "audio": base64.b64encode(audio).decode("ascii"),
+        "task": "transcribe",
+        "vad_filter": True,
+    }
+    if eff_lang:
+        payload["language"] = eff_lang
+    if eff_prompt:
+        payload["initial_prompt"] = eff_prompt
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
 class STTError(Exception):
@@ -118,17 +133,12 @@ class CloudflareWhisperClient:
         model_seg = quote(self.model.lstrip("/"), safe="@/")
         url = f"{self.api_base}/accounts/{account_seg}/ai/run/{model_seg}"
 
-        payload: dict[str, Any] = {
-            "audio": base64.b64encode(audio).decode("ascii"),
-            "task": "transcribe",
-            "vad_filter": True,
-        }
         eff_lang = (self.language if language is None else language).strip()
-        if eff_lang:
-            payload["language"] = eff_lang
         eff_prompt = (self.prompt if prompt is None else prompt).strip()
-        if eff_prompt:
-            payload["initial_prompt"] = eff_prompt
+        if len(audio) >= _STT_OFFLOAD_BYTES:
+            body = await asyncio.to_thread(_encode_stt_body, audio, eff_lang, eff_prompt)
+        else:
+            body = _encode_stt_body(audio, eff_lang, eff_prompt)
 
         headers = {
             "Authorization": f"Bearer {self.api_token}",
@@ -139,7 +149,7 @@ class CloudflareWhisperClient:
         sem = self._ensure_sem()
         async with sem:
             try:
-                resp = await http.post(url, headers=headers, json=payload)
+                resp = await http.post(url, headers=headers, content=body)
             except httpx.TimeoutException:
                 raise STTError("语音转写超时，请稍后重试", code="timeout") from None
             except httpx.HTTPError as e:

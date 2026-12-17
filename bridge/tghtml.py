@@ -24,11 +24,14 @@ from telethon.tl.types import MessageEntityFormattedDate
 # Bot API `date_time_format`: "r" (relative) or "w?[dD]?[tT]?".
 _FLAGS = {"r": "relative", "w": "day_of_week", "d": "short_date", "D": "long_date",
           "t": "short_time", "T": "long_time"}
+_VALID_FMT_RE = re.compile(r"^(?:r|w?[dD]?[tT]?)$")
 _TIME_TAG = re.compile(r"</?tg-time\b[^>]*>")
 
 
 def tg_time(when: float, fallback: str, fmt: str = "t") -> str:
     """Markup for a moment shown in the reader's own timezone; `fallback` must already be escaped."""
+    if not isinstance(fmt, str) or not _VALID_FMT_RE.fullmatch(fmt):
+        raise ValueError(f"invalid tg-time format: {fmt!r}")
     return f'<tg-time unix="{int(when)}" format="{fmt}">{fallback}</tg-time>'
 
 
@@ -164,7 +167,7 @@ def _render_html(surr_text: str, entities: Iterable) -> str:
 
         if opening := starts.get(pos):
             # Longer spans wrap shorter spans at the same start offset.
-            for s, e, idx, open_tag, close_tag in sorted(opening, key=lambda x: (-(x[1] - x[0]), x[2])):
+            for _s, _e, idx, open_tag, close_tag in sorted(opening, key=lambda x: (-(x[1] - x[0]), x[2])):
                 out.append(open_tag)
                 active.append((idx, open_tag, close_tag))
 
@@ -303,19 +306,24 @@ class _Parser(tl_html.HTMLToTelegramParser):
     def handle_starttag(self, tag, attrs):
         if tag != "tg-time":
             return super().handle_starttag(tag, attrs)
-        self._open_tags.appendleft(tag)
-        self._open_tags_meta.appendleft(None)
         a = dict(attrs)
         try:
             when = datetime.fromtimestamp(int(a.get("unix") or ""), tz=timezone.utc)
         except (ValueError, OverflowError, OSError):
             return
+        self._open_tags.appendleft(tag)
+        self._open_tags_meta.appendleft(None)
         flags = {_FLAGS[c]: True for c in (a.get("format") or "") if c in _FLAGS}
         if flags.get("relative"):
             flags = {"relative": True}
         if tag not in self._building_entities:
             self._building_entities[tag] = MessageEntityFormattedDate(
                 offset=len(self.text), length=0, date=when, **flags)
+
+    def handle_endtag(self, tag):
+        if tag == "tg-time" and (not self._open_tags or self._open_tags[0] != "tg-time"):
+            return
+        super().handle_endtag(tag)
 
 
 class _HtmlPlus:

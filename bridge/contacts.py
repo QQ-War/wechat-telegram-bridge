@@ -118,7 +118,7 @@ CONTACT_SOURCE_LABELS = {
 
 
 def _esc(s) -> str:
-    return html.escape(str(s or ""), quote=False)
+    return html.escape(str(s or ""), quote=True)
 
 
 def friendly(code: str | None) -> str:
@@ -650,7 +650,7 @@ class ContactsMixin:
                     return await self.wx.discover_contact(query, group_id=rid)
                 except WeChatError as e2:
                     last_err = e2
-            raise last_err
+            raise last_err from e
 
     async def cmd_add(self, event, arg: str) -> None:
         query, _, greeting = arg.strip().partition(" ")

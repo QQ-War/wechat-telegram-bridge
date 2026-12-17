@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from . import embed
-from .article import Article, ArticleError
+from .article import Article, ArticleError, _clean_https_host
 
 SHARE_HOSTS = ("douyin.com", "iesdouyin.com")
 # width/height: the player otherwise draws a fixed 324x672 box (it accepts %, vw/vh or px > 324)
@@ -32,7 +32,8 @@ def video_id(url: str | None) -> str:
         parts = urlsplit((url or "").strip())
     except ValueError:
         return ""
-    if parts.scheme not in ("http", "https") or not embed.on_host((parts.hostname or "").lower(), *SHARE_HOSTS):
+    host = _clean_https_host(parts)
+    if parts.scheme.lower() not in ("http", "https") or not host or not embed.on_host(host, *SHARE_HOSTS):
         return ""
     if m := _VIDEO_PATH_RE.match(parts.path):
         return m.group(1)
@@ -45,7 +46,7 @@ def _is_short_link(url: str) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    return (parts.scheme in ("http", "https") and (parts.hostname or "").lower() == "v.douyin.com"
+    return (parts.scheme.lower() in ("http", "https") and _clean_https_host(parts) == "v.douyin.com"
             and bool(_SHORT_PATH_RE.match(parts.path)))
 
 

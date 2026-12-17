@@ -180,7 +180,7 @@ class MediaGroupsMixin:
         """Buffer a Telegram grouped media message for `media_batch`. Returns True if intercepted."""
         if not self._is_tg_album_msg(msg):
             return False
-        gid = str(getattr(msg, "grouped_id"))
+        gid = str(msg.grouped_id)
         key = (chat_id, thread_id)
         existing = self._tg_album_batches.get(key)
         if existing is not None and existing["grouped_id"] != gid:
@@ -611,8 +611,8 @@ class MediaGroupsMixin:
         await event.answer("正在原组内重试失败项…")
         try:
             await event.edit("🔄 正在原组内重试失败项…", buttons=None, parse_mode="html", link_preview=False)
-        except Exception:
-            pass
+        except Exception as edit_err:
+            log.debug("media_batch retry progress edit failed: %s", edit_err)
         self.pending_sends[thread_id] += 1
         try:
             res = await self.wx.retry_media_job(job_id)
@@ -627,13 +627,13 @@ class MediaGroupsMixin:
                 self._media_batch_retries.pop(token, None)
             try:
                 await event.edit(
-                    f"⚠️ 批量媒体重试失败：{_format_reason_zh(e.code)}",
+                    f"⚠️ 批量媒体重试失败：{_esc(_format_reason_zh(e.code))}",
                     buttons=keep_btn,
                     parse_mode="html",
                     link_preview=False,
                 )
-            except Exception:
-                pass
+            except Exception as edit_err:
+                log.debug("media_batch retry error edit failed: %s", edit_err)
             return
         except Exception as e:
             log.exception("media_batch retry %s raised", job_id)
@@ -644,8 +644,8 @@ class MediaGroupsMixin:
                     parse_mode="html",
                     link_preview=False,
                 )
-            except Exception:
-                pass
+            except Exception as edit_err:
+                log.debug("media_batch retry exception edit failed: %s", edit_err)
             return
         finally:
             self.pending_sends[thread_id] -= 1

@@ -19,11 +19,20 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from collections.abc import Sequence
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
-from .article import USER_AGENT, Article, ArticleError, MAX_PAGE_BYTES, MAX_REDIRECTS
+from .article import (
+    MAX_PAGE_BYTES,
+    MAX_REDIRECTS,
+    USER_AGENT,
+    Article,
+    ArticleError,
+    _clean_https_host,
+    normalize_url,
+)
 from .mem import maybe_trim_memory
 from .wechat import Media
 
@@ -69,18 +78,14 @@ def is_note_url(url: str | None) -> bool:
         parts = urlsplit(url)
     except ValueError:
         return False
-    host = (parts.hostname or "").lower()
-    if parts.scheme not in ("http", "https"):
+    if parts.scheme.lower() not in ("http", "https"):
+        return False
+    host = _clean_https_host(parts)
+    if not host:
         return False
     if _on_host(host, "xhslink.com", "xhslink.cn"):
         return len(parts.path.strip("/")) >= 3
     return _on_host(host, *SITE_HOSTS) and bool(_NOTE_PATH_RE.match(parts.path))
-
-
-def normalize_url(url: str) -> str:
-    """https, no fragment; the query (xsec_token) is kept because the note page needs it."""
-    parts = urlsplit(html.unescape(url.strip()))
-    return urlunsplit(("https", parts.netloc.lower(), parts.path, parts.query, ""))
 
 
 def clean_text(text: str) -> str:
@@ -99,12 +104,19 @@ def _image_url(file_id: str, width: int = 1080) -> str:
 
 
 def _https_media(url: str) -> str:
-    url = (url or "").strip()
-    if url.startswith("//"):
-        url = "https:" + url
-    elif url.startswith("http://"):
-        url = "https://" + url[len("http://"):]
-    return url if url.startswith("https://") and _on_host(_host(url), "xhscdn.com") else ""
+    raw = (url or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https"):
+        return ""
+    host = _clean_https_host(parts)
+    if not host or not _on_host(host, "xhscdn.com"):
+        return ""
+    return urlunsplit(("https", host, parts.path, parts.query, ""))
 
 
 def _int(value: Any) -> int:
@@ -501,6 +513,49 @@ async def download_images(
             await sess.aclose()
 
 
+class _VideoSpool:
+    """Thread-safe temporary file spool for large XHS video downloads with guaranteed cleanup."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.tmp_dir: str | None = None
+        self.tmp_path: str | None = None
+        self._fp: Any = None
+        self.handed_off = False
+
+    def open_and_write(self, initial: bytes, chunk: bytes) -> None:
+        with self._lock:
+            d = tempfile.mkdtemp(prefix="xhs-vid-")
+            p = os.path.join(d, "xhs-video.mp4")
+            self.tmp_dir, self.tmp_path = d, p
+            fp = open(p, "wb")
+            self._fp = fp
+            if initial:
+                fp.write(initial)
+            if chunk:
+                fp.write(chunk)
+
+    def write(self, chunk: bytes) -> None:
+        with self._lock:
+            if self._fp is not None:
+                self._fp.write(chunk)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._fp is not None:
+                try:
+                    self._fp.close()
+                finally:
+                    self._fp = None
+
+    def cleanup_if_unclaimed(self) -> None:
+        self.close()
+        if not self.handed_off and self.tmp_dir:
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+            self.tmp_dir = None
+            self.tmp_path = None
+
+
 async def download_video(
     sources: Sequence[str],
     max_bytes: int,
@@ -527,9 +582,8 @@ async def download_video(
             host = _host(u)
             if host and host in failed_connect_hosts:
                 continue
-            tmp_dir: str | None = None
-            tmp_path: str | None = None
-            tmp_fp = None
+            spool = _VideoSpool()
+            spooled = False
             try:
                 opened = await _open_cdn_stream(sess, u)
                 if opened is None:
@@ -555,44 +609,33 @@ async def download_video(
                         if total > max_bytes:
                             too_big = True
                             break
-                        if tmp_fp is None and total > _SPOOL_MEDIA_BYTES:
-                            tmp_dir = tempfile.mkdtemp(prefix="xhs-vid-")
-                            tmp_path = os.path.join(tmp_dir, "xhs-video.mp4")
-                            tmp_fp = open(tmp_path, "wb")
-                            if buf:
-                                tmp_fp.write(buf)
-                                buf.clear()
-                        if tmp_fp is not None:
-                            tmp_fp.write(chunk)
+                        if not spooled and total > _SPOOL_MEDIA_BYTES:
+                            initial = bytes(buf)
+                            buf.clear()
+                            spooled = True
+                            await asyncio.to_thread(spool.open_and_write, initial, chunk)
+                        elif spooled:
+                            await asyncio.to_thread(spool.write, chunk)
                         else:
                             buf += chunk
                 finally:
                     await cm.__aexit__(None, None, None)
 
                 if too_big or total == 0:
-                    if tmp_fp is not None:
-                        tmp_fp.close()
-                        tmp_fp = None
-                    if tmp_dir:
-                        shutil.rmtree(tmp_dir, ignore_errors=True)
-                        tmp_dir = None
-                        tmp_path = None
                     continue
 
-                if tmp_fp is not None:
-                    tmp_fp.close()
-                    tmp_fp = None
-                    return Media(b"", "video/mp4", "xhs-video.mp4", path=tmp_path)
+                if spooled:
+                    await asyncio.to_thread(spool.close)
+                    spool.handed_off = True
+                    return Media(b"", "video/mp4", "xhs-video.mp4", path=spool.tmp_path)
                 return Media(bytes(buf), "video/mp4", "xhs-video.mp4")
             except httpx.HTTPError as e:
                 log.info("Xiaohongshu video stream failed %s", _format_http_error(e, u, via_proxy=via_proxy))
                 if isinstance(e, _CONNECT_ERRORS) and host:
                     failed_connect_hosts.add(host)
-                if tmp_fp is not None:
-                    tmp_fp.close()
-                if tmp_dir:
-                    shutil.rmtree(tmp_dir, ignore_errors=True)
                 continue
+            finally:
+                spool.cleanup_if_unclaimed()
         return None
     finally:
         if own:
@@ -619,12 +662,16 @@ async def fetch_note(url: str, session: Any, *, uses_curl: bool, net_errors: tup
                         log.info("Xiaohongshu redirected %s to another site: %s%s", urlsplit(current).path,
                                  host, urlsplit(nxt).path)
                         raise ArticleError(_FALLBACK, code="xhs_off_host", fallback_original=True)
-                    path = urlsplit(nxt).path
+                    try:
+                        nxt_norm = normalize_url(nxt)
+                    except ValueError as e:
+                        raise ArticleError(_FALLBACK, code="xhs_off_host", fallback_original=True) from e
+                    path = urlsplit(nxt_norm).path
                     if _on_host(host, *SITE_HOSTS) and not _NOTE_PATH_RE.match(path):
                         # login wall, captcha, 404 page or the home page (expired token)
                         log.info("Xiaohongshu redirected %s to %s", urlsplit(current).path, path)
                         raise ArticleError(_FALLBACK, code="xhs_blocked", fallback_original=True)
-                    current = normalize_url(nxt)
+                    current = nxt_norm
                     continue
                 if resp.status_code != 200:
                     log.info("Xiaohongshu answered HTTP %s for %s", resp.status_code, urlsplit(current).path)
@@ -636,10 +683,15 @@ async def fetch_note(url: str, session: Any, *, uses_curl: bool, net_errors: tup
                     if len(buf) > MAX_PAGE_BYTES:
                         raise ArticleError("笔记页面过大", code="too_large", fallback_original=True)
                 raw_len = len(buf)
-                page = buf.decode(getattr(resp, "encoding", None) or "utf-8", errors="replace")
+                enc = getattr(resp, "encoding", None) or "utf-8"
+                page = (
+                    await asyncio.to_thread(buf.decode, enc, "replace")
+                    if raw_len >= 64 * 1024
+                    else buf.decode(enc, errors="replace")
+                )
                 buf.clear()
                 try:
-                    return parse_note(page, current)
+                    return await asyncio.to_thread(parse_note, page, current)
                 except ArticleError as e:
                     m = _TITLE_RE.search(page)
                     log.info("Xiaohongshu page not usable [%s] (%d bytes, title %r)", e.code, len(page),
@@ -648,7 +700,7 @@ async def fetch_note(url: str, session: Any, *, uses_curl: bool, net_errors: tup
                 finally:
                     page = ""
                     if raw_len >= 1024 * 1024:
-                        maybe_trim_memory()
+                        await asyncio.to_thread(maybe_trim_memory)
         raise ArticleError(_FALLBACK, code="too_many_redirects", fallback_original=True)
     except (httpx.HTTPError, *net_errors) as e:
         raise ArticleError(f"无法连接小红书（{type(e).__name__}），正在打开原笔记…", code="network",

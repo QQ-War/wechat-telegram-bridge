@@ -51,6 +51,34 @@ class UrlTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             douyin.player_url('1"><script>')
 
+    def test_embed_single_pass_and_url_smuggling_rejected(self):
+        from bridge import bilibili, embed
+
+        page = embed.render_player(
+            f"https://open.douyin.com/player/video?vid={VID}&x=__NONCE__",
+            title="Title __NONCE__ __SRC_JS__",
+            nonce="CSP_NONCE_999",
+        )
+        self.assertEqual(page.count("CSP_NONCE_999"), 1)
+        self.assertIn("Title __NONCE__ __SRC_JS__", page)
+
+        bad_page = embed.render_player("javascript:alert(1)", title="t", nonce="N1")
+        self.assertNotIn("javascript:", bad_page)
+
+        for bad in (
+            f"https://user:pass@www.douyin.com/video/{VID}",
+            f"https://www.douyin.com:8443/video/{VID}",
+            "https://user@v.douyin.com/DemoVid0001/",
+            "https://v.douyin.com:8443/DemoVid0001/",
+        ):
+            self.assertFalse(douyin.is_video_url(bad), bad)
+        for bad in (
+            "https://user@www.bilibili.com/video/BV1xx411c7mD",
+            "https://www.bilibili.com:8443/video/BV1xx411c7mD",
+            "https://b23.tv:8443/AbCdEf",
+        ):
+            self.assertFalse(bilibili.is_video_url(bad), bad)
+
 
 class FetchTests(unittest.IsolatedAsyncioTestCase):
     async def test_share_links(self):

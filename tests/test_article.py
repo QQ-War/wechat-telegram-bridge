@@ -30,6 +30,47 @@ class ReaderPageTests(unittest.TestCase):
     def test_normalize(self):
         self.assertEqual(A.normalize_url("http://WWW.Xiaohongshu.com/explore/1?a=1&amp;b=2#frag"),
                          "https://www.xiaohongshu.com/explore/1?a=1&b=2")
+        self.assertEqual(A.normalize_url("http://WWW.Xiaohongshu.com:80/explore/1"),
+                         "https://www.xiaohongshu.com/explore/1")
+        for bad in (
+            "https://user:pass@www.xiaohongshu.com/explore/1",
+            "https://www.xiaohongshu.com:8443/explore/1",
+            "javascript:alert(1)",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                A.normalize_url(bad)
+
+    def test_single_pass_placeholder_and_scheme_safety(self):
+        nonce = "SECRET_NONCE_XYZ"
+        art = A.Article(
+            url=NOTE_URL,
+            title="Exploit __NONCE__ __BAR__ __BODY__",
+            account="Acc __NONCE__",
+            content="<p>Body __NONCE__</p>",
+        )
+        page = A.render_page(art, nonce=nonce)
+        # Nonce must only appear in script nonce attribute, never leaked into title/heading/body
+        self.assertEqual(page.count(nonce), 1)
+        self.assertIn("Exploit __NONCE__ __BAR__ __BODY__", page)
+
+        redir = A.render_redirect_page(
+            "https://www.xiaohongshu.com/explore/1?q=__NONCE__&x=__OPEN__",
+            reason="Reason __NONCE__ __RETRY__",
+            retry_url="/read/abc?retry=1",
+            nonce=nonce,
+            open_label="Open __NONCE__",
+        )
+        self.assertEqual(redir.count(nonce), 1)
+        self.assertIn("Reason __NONCE__ __RETRY__", redir)
+
+        # Dangerous URL schemes must never enter href/src/JS redirect
+        bad_page = A.render_page(
+            None, error="err", source_url="javascript:alert(1)", retry_url="javascript:alert(2)", nonce=nonce,
+        )
+        self.assertNotIn("javascript:", bad_page)
+        bad_redir = A.render_redirect_page("javascript:alert(1)", retry_url="//evil.example/x", nonce=nonce)
+        self.assertNotIn("javascript:", bad_redir)
+        self.assertNotIn("//evil.example/x", bad_redir)
 
     def test_render_escapes(self):
         art = A.Article(url=NOTE_URL, title="<b>x</b>", account="号", content="<p>正文</p>")
