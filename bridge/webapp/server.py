@@ -14,6 +14,7 @@ and public HTTPS reverse proxy (`web_app_url`):
 from __future__ import annotations
 
 import asyncio
+import gzip
 import logging
 from collections import OrderedDict
 from typing import TYPE_CHECKING
@@ -49,6 +50,50 @@ if TYPE_CHECKING:  # pragma: no cover
     from ..core import Bridge
 
 log = logging.getLogger(__name__)
+
+_GZIP_MIN_BYTES = 1024
+_GZIP_OFFLOAD_BYTES = 64 * 1024
+_GZIP_CONTENT_TYPES = frozenset({
+    "text/html",
+    "application/json",
+    "application/javascript",
+    "text/javascript",
+    "text/css",
+})
+
+
+@web.middleware
+async def _gzip_middleware(request: web.Request, handler):
+    resp = await handler(request)
+    if (
+        not isinstance(resp, web.Response)
+        or resp.prepared
+        or resp.status != 200
+        or request.method == "HEAD"
+        or "Content-Encoding" in resp.headers
+        or "gzip" not in (request.headers.get("Accept-Encoding") or "").lower()
+    ):
+        return resp
+    ctype = (resp.content_type or "").split(";")[0].strip().lower()
+    if ctype not in _GZIP_CONTENT_TYPES:
+        return resp
+    body = resp.body
+    if not isinstance(body, (bytes, bytearray, memoryview)) or len(body) < _GZIP_MIN_BYTES:
+        return resp
+    raw = bytes(body)
+    if len(raw) >= _GZIP_OFFLOAD_BYTES:
+        compressed = await asyncio.to_thread(gzip.compress, raw, 5)
+    else:
+        compressed = gzip.compress(raw, compresslevel=5)
+    if len(compressed) >= len(raw):
+        return resp
+    resp.headers.pop("Content-Length", None)
+    resp.body = compressed
+    resp.headers["Content-Encoding"] = "gzip"
+    vary = resp.headers.get("Vary", "")
+    if "accept-encoding" not in vary.lower():
+        resp.headers["Vary"] = f"{vary}, Accept-Encoding" if vary else "Accept-Encoding"
+    return resp
 
 
 class WebApp(
@@ -87,6 +132,9 @@ class WebApp(
         self.article_cache = articles.ArticleCache()
         self.article_fetcher = articles.ArticleFetcher(proxy=bridge.cfg.bridge.article_proxy)
         self._article_fetches: dict[str, asyncio.Task] = {}
+        self._article_retry_at: OrderedDict[str, float] = OrderedDict()
+        self._article_fetch_sem = asyncio.Semaphore(4)
+        self._upload_sem = asyncio.Semaphore(3)
         self._history_allowed: OrderedDict[
             str, tuple[set[str], dict[str, tuple[str, str, str]], dict[str, list[str]], dict[str, list[str]]]
         ] = OrderedDict()
@@ -99,8 +147,10 @@ class WebApp(
         self._avatar_versions: dict[str, int] = {}
         self._avatar_global_version: int = 0
         self._avatar_fetches: dict[tuple[str, str, bool], asyncio.Task] = {}
-        self._avatar_slots = asyncio.Semaphore(4)
+        self._avatar_slots = asyncio.Semaphore(8)
+        self._openim_discover_sem = asyncio.Semaphore(2)
         self._openim_rooms: OrderedDict[str, list[str]] = OrderedDict()
+        self._openim_rooms_missing: OrderedDict[str, float] = OrderedDict()
         self._member_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._moments_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._moments_allowed_avatars: OrderedDict[str, set[str]] = OrderedDict()
@@ -112,6 +162,7 @@ class WebApp(
         self._moments_media_inflight: dict[tuple[str, int, str], asyncio.Task] = {}
         self._moments_prewarm_sem: asyncio.Semaphore = asyncio.Semaphore(4)
         self._moments_share_drafts: OrderedDict[str, dict] = OrderedDict()
+        self._moments_share_draft_bytes: int = 0
         self._own_avatar_cache: tuple[str, str, bytes, str, float] | None = None
         self._own_avatar_inflight: dict[tuple[str, str], asyncio.Task] = {}
         self._own_cover_cache: tuple[str, str, bytes, str, float] | None = None
@@ -126,6 +177,7 @@ class WebApp(
         self._fav_note_html_cache: OrderedDict[tuple[int, int], dict] = OrderedDict()
         self._fav_media_cache: OrderedDict[tuple[int, str, str], tuple[bytes, str, str, float]] = OrderedDict()
         self._fav_media_cache_bytes: int = 0
+        self._fav_avail_types_cache: tuple[str, list[str], float] | None = None
         self._fav_item_locks: dict[tuple[int, str, str], asyncio.Lock] = {}
         self._contact_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._group_entries: OrderedDict[str, tuple[str, str]] = OrderedDict()
@@ -156,7 +208,7 @@ class WebApp(
 
     # ------------------------------------------------------------------ HTTP lifecycle & routing
     def make_app(self) -> web.Application:
-        app = web.Application(client_max_size=64 * 1024)
+        app = web.Application(client_max_size=64 * 1024, middlewares=[_gzip_middleware])
         p = self.prefix
         app.router.add_get(p + "/", self._page)
         if p:
@@ -344,6 +396,7 @@ class WebApp(
     def invalidate_all_caches(self) -> None:
         self._avatar_cache.clear()
         self._avatar_missing.clear()
+        self._openim_rooms_missing.clear()
         self._bump_avatar_version(None)
         self._directory_preview = None
         if self._directory_job is not None:
@@ -370,6 +423,7 @@ class WebApp(
         self._fav_note_html_cache.clear()
         self._fav_media_cache.clear()
         self._fav_media_cache_bytes = 0
+        self._fav_avail_types_cache = None
 
     async def _health(self, request: web.Request) -> web.Response:
         return web.Response(text="ok")

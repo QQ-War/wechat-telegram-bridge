@@ -1280,3 +1280,31 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(card.kwargs.get("silent"), f"entry card should be silent for {cmd_text}")
             await asyncio.wait_for(asyncio.gather(*list(self.b._notice_tasks)), timeout=2.0)
             self.assertIn(card.id, self.b.bot.deleted, f"entry card should auto-delete for {cmd_text}")
+
+    async def test_contact_stable_ticket_avatar_etag_304_and_413_json(self):
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/contact/u_{BOB}/data", json={"initData": owner_init}) as r1:
+            self.assertEqual(r1.status, 200)
+            d1 = await r1.json()
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data", json={"ticket": d1["ticket"]},
+        ) as r2:
+            self.assertEqual(r2.status, 200)
+            d2 = await r2.json()
+        self.assertEqual(d1["ticket"], d2["ticket"])
+        self.assertEqual(d1["contact"]["avatarUrl"], d2["contact"]["avatarUrl"])
+
+        av_url = f"http://127.0.0.1:{self.b.web_app.bound_port}{d1['contact']['avatarUrl']}"
+        async with self.http.get(av_url) as r_av1:
+            self.assertEqual(r_av1.status, 200)
+            etag = r_av1.headers.get("ETag", "")
+            self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        async with self.http.get(av_url, headers={"If-None-Match": etag}) as r_av2:
+            self.assertEqual(r_av2.status, 304)
+            self.assertEqual(r_av2.headers.get("ETag"), etag)
+
+        big = json.dumps({"ticket": d1["ticket"], "pad": "x" * (70 * 1024)}).encode("utf-8")
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data", data=big, headers={"Content-Type": "application/json"},
+        ) as r_big:
+            self.assertEqual(r_big.status, 413)

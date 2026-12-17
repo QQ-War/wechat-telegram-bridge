@@ -2300,6 +2300,55 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(probe.triggered, 0)
         self.assertEqual(probe.server_errors, [], f"unexpected aiohttp.server ERROR on spill: {probe.server_errors}")
 
+    async def test_favorites_stable_ticket_300s_margin_and_cached_media_etag_304(self):
+        from bridge.webapp.auth import make_handoff_ticket
+
+        app = self.b.web_app
+        now = time.time()
+        # Ticket with only 60s left (< 300s margin) rotates; ticket with 600s left stays stable
+        expiring_soon = make_handoff_ticket("f:list", self.bot_token, ttl=60.0, now=now)
+        rotated = app._stable_favorites_ticket("list", expiring_soon)
+        self.assertNotEqual(rotated, expiring_soon)
+
+        plenty_left = make_handoff_ticket("f:list", self.bot_token, ttl=600.0, now=now)
+        reused = app._stable_favorites_ticket("list", plenty_left)
+        self.assertEqual(reused, plenty_left)
+
+        # Cached favorite image returns strong ETag and 304 Not Modified on If-None-Match
+        jpeg_bytes = b"\xff\xd8\xff\xe0" + b"\x11" * 48
+        self.daemon.add_fav(
+            770,
+            "image",
+            title="etag_pic.jpg",
+            data_items=[{"type": "image", "dataId": "img_770", "title": "etag_pic.jpg", "format": "jpg", "size": len(jpeg_bytes)}],
+        )
+        self.daemon.fav_item_assets[(770, "img_770")] = [
+            {
+                "id": "a_770_o", "kind": "image", "variant": "original", "actualVariant": "original",
+                "state": "available", "retryable": False, "contentType": "image/jpeg",
+                "byteLength": len(jpeg_bytes), "filename": "etag_pic.jpg",
+            }
+        ]
+        self.daemon.fav_media_blobs["a_770_o"] = (jpeg_bytes, "image/jpeg", None, None)
+
+        good_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(
+            f"{self.base}/favorites/list/data",
+            json={"action": "detail", "favId": 770, "initData": good_init},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            det = await r.json()
+        media_url = f"http://127.0.0.1:{app.bound_port}{det['item']['dataItems'][0]['mediaUrl']}"
+        async with self.http.get(media_url) as r1:
+            self.assertEqual(r1.status, 200)
+            etag = r1.headers.get("ETag", "")
+            self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+            self.assertEqual(await r1.read(), jpeg_bytes)
+        # Second request hits in-memory fav_media_cache and returns 304 on matching If-None-Match
+        async with self.http.get(media_url, headers={"If-None-Match": etag}) as r2:
+            self.assertEqual(r2.status, 304)
+            self.assertEqual(r2.headers.get("ETag"), etag)
+
 
 if __name__ == "__main__":
     unittest.main()

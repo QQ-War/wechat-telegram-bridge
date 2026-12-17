@@ -42,9 +42,9 @@ def _btn_url(btn) -> str | None:
     return getattr(btn, "url", None) or getattr(getattr(btn, "type", None), "url", None)
 
 
-def _make_init_data(bot_token: str, user_id: int) -> str:
+def _make_init_data(bot_token: str, user_id: int, *, auth_date: int | None = None) -> str:
     pairs = {
-        "auth_date": str(int(time.time())),
+        "auth_date": str(int(time.time()) if auth_date is None else int(auth_date)),
         "user": json.dumps({"id": user_id, "first_name": "Owner"}, separators=(",", ":")),
     }
     check = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
@@ -1592,7 +1592,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("found_u", app._avatar_cache)
         self.assertTrue(self.daemon.http_calls)
 
-        # 4) Burst of 100 concurrent cache_only lookups is strictly bounded (peak <= 4, inflight <= 8, singleflight)
+        # 4) Burst of 100 concurrent cache_only lookups is strictly bounded (peak <= 8, inflight <= 8, singleflight)
         app._avatar_cache.clear()
         app._avatar_missing.clear()
         active = peak = 0
@@ -1612,7 +1612,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         try:
             ids = ["same_u"] * 10 + [f"burst_{i}" for i in range(90)]
             await asyncio.gather(*(app._get_history_avatar(uid, cache_only=True) for uid in ids))
-            self.assertLessEqual(peak, 4)
+            self.assertLessEqual(peak, 8)
             self.assertEqual(fetched.count("same_u"), 1)
             self.assertLessEqual(len(fetched), 8)
             self.assertFalse(app._avatar_fetches)
@@ -1626,12 +1626,12 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         from bridge.webapp.auth import make_handoff_ticket
 
         app = self.b.web_app
-        owner_init = _make_init_data(self.bot_token, 999)
         url = f"{self.base}/directory/main/data"
         base_t = float((int(_time.time()) // 600) * 600)
         t1 = base_t + 20.0
         t2 = base_t + 55.0
         t3 = base_t + 650.0
+        owner_init = _make_init_data(self.bot_token, 999, auth_date=int(t1))
 
         # 1) Repeated loads within the same 10-minute bucket (even with empty incoming ticket)
         #    reuse the exact same ticket and avatar URLs so browser HTTP cache hits on Back navigation
@@ -1875,6 +1875,83 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         ):
             self.assertIn(needle, dir_html)
         self.assertNotIn("backdrop-filter", dir_html)
+
+    async def test_directory_o1_dest_lookup_gzip_middleware_and_413_json_limit(self):
+        from unittest.mock import patch
+
+        app = self.b.web_app
+
+        # 1) O(1) _build_dest_lookup matches Bridge._dest_for_thread across both groups & topics modes
+        self.b.store.link(FRIEND_A, -10010, "Alice")
+        self.b.store.link(OA_ID, -10011, "TechOA")
+        self.b.store.link_topic(FRIEND_Z, -20001, 11, "ZengTopic")
+        self.b.store.link_topic(OA_ID, -20002, 22, "OATopic")
+        self.b.store.link_topic_group(FRIEND_L, -30001, "LinGroup")
+        self.b.store.link_topic_group(FRIEND_C, -20001, "ForumZeroInvalid")
+
+        sample_ids = [FRIEND_A, FRIEND_Z, FRIEND_L, FRIEND_C, OA_ID, "wxid_unlinked"]
+        saved_topics = self.b.topics
+        saved_forum = self.b.forum_chat
+        saved_oa_forum = self.b.oa_forum_chat
+        try:
+            for topics_flag, fchat, oachat in (
+                (False, None, None),
+                (False, None, -20002),
+                (True, -20001, None),
+                (True, -20001, -20002),
+            ):
+                self.b.topics = topics_flag
+                self.b.forum_chat = fchat
+                self.b.oa_forum_chat = oachat
+                fast_dest = app._build_dest_lookup()
+                for cid in sample_ids:
+                    self.assertEqual(
+                        fast_dest(cid),
+                        self.b._dest_for_thread(cid),
+                        f"mismatch for {cid} under topics={topics_flag}, forum={fchat}, oa={oachat}",
+                    )
+        finally:
+            self.b.topics = saved_topics
+            self.b.forum_chat = saved_forum
+            self.b.oa_forum_chat = saved_oa_forum
+
+        # Materialization uses bulk lookup (zero per-row topic_for_thread / chat_for_thread SQLite queries)
+        owner_init = _make_init_data(self.bot_token, 999)
+        with (
+            patch.object(self.b.store, "topic_for_thread", side_effect=AssertionError("N+1 topic query")),
+            patch.object(self.b.store, "chat_for_thread", side_effect=AssertionError("N+1 chat query")),
+        ):
+            async with self.http.post(
+                f"{self.base}/directory/main/data", json={"initData": owner_init},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                data = await r.json()
+        by_id = {f["id"]: f for f in data["friends"]}
+        self.assertTrue(by_id[FRIEND_A]["hasChat"])
+        self.assertFalse(by_id[FRIEND_Z]["hasChat"])
+
+        # 2) Gzip middleware compresses Mini App HTML shells & adds frame-ancestors CSP
+        async with self.http.get(
+            f"{self.base}/directory/main", headers={"Accept-Encoding": "gzip"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+            self.assertIn("Accept-Encoding", r.headers.get("Vary", ""))
+            self.assertIn("frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;",
+                          r.headers.get("Content-Security-Policy", ""))
+            html_body = await r.text()
+        self.assertIn("DIRECTORY_LOAD_TIMEOUT_MS", html_body)
+
+        # 3) Oversized JSON payload (>64 KiB) returns clean HTTP 413 instead of false 403
+        big_body = json.dumps({"initData": owner_init, "pad": "x" * (70 * 1024)}).encode("utf-8")
+        async with self.http.post(
+            f"{self.base}/directory/main/data",
+            data=big_body,
+            headers={"Content-Type": "application/json"},
+        ) as r:
+            self.assertEqual(r.status, 413)
+            err = await r.json()
+        self.assertIn("过大", err["error"])
 
 
 if __name__ == "__main__":

@@ -1,11 +1,7 @@
 """WeChat Personal Profile (Me / 我) Mini App routes, inline editing, avatar/cover upload, and QR code."""
 from __future__ import annotations
 
-import json
 import logging
-import math
-import secrets
-import time
 from urllib.parse import quote
 
 import httpx
@@ -16,12 +12,20 @@ from ..web import load_text
 from ..wechat import WeChatError
 from .auth import (
     ME_PREFIX,
-    make_handoff_ticket,
     make_me_sig,
+    make_stable_handoff_ticket,
+    read_json_payload,
+    render_miniapp_shell,
     should_sign_inapp_nav,
     verify_handoff_ticket,
     verify_init_data,
     verify_me_sig,
+)
+from .media import (
+    _sniff_upload_image_mime,
+    cached_binary_response,
+    parse_cover_offset,
+    read_bounded_upload,
 )
 
 log = logging.getLogger(__name__)
@@ -69,16 +73,7 @@ def _halfwidth_units(text: str) -> int:
     return sum(1 if ord(ch) < 128 else 2 for ch in text)
 
 
-def _sniff_profile_image_mime(raw: bytes) -> str | None:
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if raw.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if raw[:6] in (b"GIF87a", b"GIF89a"):
-        return "image/gif"
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return "image/webp"
-    return None
+_sniff_profile_image_mime = _sniff_upload_image_mime
 
 
 def _validate_profile_patch(payload: dict) -> tuple[dict, str]:
@@ -138,15 +133,13 @@ class MeWebMixin:
         return f"{self.base_url}/me/{_ME_EID}?sig={sig}"
 
     def _stable_me_ticket(self, eid: str, incoming: str = "") -> str:
-        bot_token = self.bridge.cfg.telegram.bot_token
-        token = f"u:{eid}"
-        now = time.time()
-        if incoming and verify_handoff_ticket(incoming, token, bot_token, now=now):
-            exp_s, _, _ = incoming.partition(".")
-            if exp_s.isdigit() and int(exp_s) - now >= _ME_TICKET_MIN_REMAIN:
-                return incoming
-        bucket_now = float((int(now) // _ME_TICKET_BUCKET_SECS) * _ME_TICKET_BUCKET_SECS)
-        return make_handoff_ticket(token, bot_token, ttl=1800.0, now=bucket_now)
+        return make_stable_handoff_ticket(
+            f"u:{eid}",
+            self.bridge.cfg.telegram.bot_token,
+            incoming,
+            bucket_secs=_ME_TICKET_BUCKET_SECS,
+            min_remain=_ME_TICKET_MIN_REMAIN,
+        )
 
     def _authorize_me(
         self, eid: str, *, init_data: str = "", ticket: str = "", sig: str = "",
@@ -157,7 +150,7 @@ class MeWebMixin:
         if init_data:
             uid = verify_init_data(init_data, bot_token)
             if uid is not None:
-                if self.bridge.owner_id and uid != self.bridge.owner_id:
+                if not self.bridge.owner_id or uid != self.bridge.owner_id:
                     return "只有桥接账号本人可以查看或编辑个人资料"
                 return ""
         if ticket and verify_handoff_ticket(ticket, f"u:{eid}", bot_token):
@@ -245,33 +238,12 @@ class MeWebMixin:
         }
 
     def _me_shell(self, eid: str, *, sig: str = "") -> web.Response:
-        nonce = secrets.token_urlsafe(12)
         safe_eid = eid if eid == _ME_EID else ""
         if safe_eid:
             self._prewarm_own_hero()
-        cfg = json.dumps(
+        return render_miniapp_shell(
+            ME_HTML,
             {"base": self.prefix, "eid": safe_eid, "sig": sig},
-            ensure_ascii=False,
-        ).replace("<", "\\u003c").replace(">", "\\u003e")
-        body = ME_HTML.replace("__NONCE__", nonce).replace("__CFG__", cfg)
-        return web.Response(
-            text=body,
-            content_type="text/html",
-            charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; "
-                    f"script-src 'nonce-{nonce}' 'self'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self'; "
-                    "img-src 'self' data: blob:; "
-                    "base-uri 'none'; "
-                    "form-action 'none'"
-                ),
-            },
         )
 
     async def _me_page(self, request: web.Request) -> web.Response:
@@ -279,12 +251,9 @@ class MeWebMixin:
 
     async def _me_data(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload, err_resp = await read_json_payload(request)
+        if err_resp is not None:
+            return err_resp
         init_data = str(payload.get("initData") or "")
         sig = str(payload.get("sig") or "")
         err = self._authorize_me(
@@ -371,11 +340,7 @@ class MeWebMixin:
             return web.Response(status=404, text="not found")
         raw, mime = got
         cache_ctl = "private, max-age=3600, immutable" if ver else "private, max-age=300"
-        return web.Response(
-            body=raw,
-            content_type=mime,
-            headers={"Cache-Control": cache_ctl, "X-Content-Type-Options": "nosniff"},
-        )
+        return cached_binary_response(request, raw, mime, cache_control=cache_ctl)
 
     async def _me_set_avatar(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
@@ -400,49 +365,36 @@ class MeWebMixin:
                 headers={"Cache-Control": "no-store"},
             )
 
-        cl_hdr = request.headers.get("Content-Length")
-        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > _ME_IMAGE_MAX_BYTES:
-            return web.json_response(
-                {"error": OWN_PROFILE_ERRORS["image_size_limit"]},
-                status=413,
-                headers={"Cache-Control": "no-store"},
+        async with self._upload_sem:
+            raw, read_err = await read_bounded_upload(
+                request,
+                max_bytes=_ME_IMAGE_MAX_BYTES,
+                too_large_error=OWN_PROFILE_ERRORS["image_size_limit"],
+                empty_error="上传的头像图片为空",
             )
-        buf = bytearray()
-        async for chunk in request.content.iter_chunked(256 * 1024):
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > _ME_IMAGE_MAX_BYTES:
+            if read_err is not None:
+                return read_err
+            assert raw is not None
+            mime = _sniff_upload_image_mime(raw)
+            if mime is None:
                 return web.json_response(
-                    {"error": OWN_PROFILE_ERRORS["image_size_limit"]},
-                    status=413,
+                    {"error": OWN_PROFILE_ERRORS["invalid_own_profile_image"]},
+                    status=400,
                     headers={"Cache-Control": "no-store"},
                 )
-            buf.extend(chunk)
-        if not buf:
-            return web.json_response(
-                {"error": "上传的头像图片为空"}, status=400, headers={"Cache-Control": "no-store"},
-            )
-        raw = bytes(buf)
-        mime = _sniff_profile_image_mime(raw)
-        if mime is None:
-            return web.json_response(
-                {"error": OWN_PROFILE_ERRORS["invalid_own_profile_image"]},
-                status=400,
-                headers={"Cache-Control": "no-store"},
-            )
 
-        try:
-            updated = await self.bridge.wx.upload_own_avatar(raw, content_type=mime)
-        except WeChatError as e:
-            return web.json_response(
-                {"error": own_profile_api_error(e), "code": e.code},
-                status=e.status if 400 <= e.status < 600 else 502,
-                headers={"Cache-Control": "no-store"},
-            )
-        except httpx.HTTPError as e:
-            return web.json_response(
-                {"error": f"更换头像失败：{e}"}, status=502, headers={"Cache-Control": "no-store"},
-            )
+            try:
+                updated = await self.bridge.wx.upload_own_avatar(raw, content_type=mime)
+            except WeChatError as e:
+                return web.json_response(
+                    {"error": own_profile_api_error(e), "code": e.code},
+                    status=e.status if 400 <= e.status < 600 else 502,
+                    headers={"Cache-Control": "no-store"},
+                )
+            except httpx.HTTPError as e:
+                return web.json_response(
+                    {"error": f"更换头像失败：{e}"}, status=502, headers={"Cache-Control": "no-store"},
+                )
 
         self_id = str(updated.get("username") or getattr(self.bridge, "_self_wxid", "") or "").strip()
         self._own_avatar_cache = None
@@ -474,11 +426,7 @@ class MeWebMixin:
             return web.Response(status=404, text="not found")
         raw, mime = got
         cache_ctl = "private, max-age=3600, immutable" if ver else "private, max-age=300"
-        return web.Response(
-            body=raw,
-            content_type=mime,
-            headers={"Cache-Control": cache_ctl, "X-Content-Type-Options": "nosniff"},
-        )
+        return cached_binary_response(request, raw, mime, cache_control=cache_ctl)
 
     async def _me_set_cover(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
@@ -503,61 +451,42 @@ class MeWebMixin:
                 headers={"Cache-Control": "no-store"},
             )
 
-        offset: float | None = None
-        raw_offset = str(request.query.get("offset") or "").strip()
-        if raw_offset:
-            try:
-                offset = float(raw_offset)
-            except ValueError:
-                offset = math.nan
-            if not math.isfinite(offset) or offset < -1.0 or offset > 1.0:
-                return web.json_response(
-                    {"error": "封面位置偏移参数无效"}, status=400, headers={"Cache-Control": "no-store"},
-                )
-
-        cl_hdr = request.headers.get("Content-Length")
-        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > _ME_IMAGE_MAX_BYTES:
+        offset, offset_err = parse_cover_offset(str(request.query.get("offset") or ""))
+        if offset_err:
             return web.json_response(
-                {"error": OWN_PROFILE_ERRORS["image_size_limit"]},
-                status=413,
-                headers={"Cache-Control": "no-store"},
+                {"error": offset_err}, status=400, headers={"Cache-Control": "no-store"},
             )
-        buf = bytearray()
-        async for chunk in request.content.iter_chunked(256 * 1024):
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > _ME_IMAGE_MAX_BYTES:
+
+        async with self._upload_sem:
+            raw, read_err = await read_bounded_upload(
+                request,
+                max_bytes=_ME_IMAGE_MAX_BYTES,
+                too_large_error=OWN_PROFILE_ERRORS["image_size_limit"],
+                empty_error="上传的封面图片为空",
+            )
+            if read_err is not None:
+                return read_err
+            assert raw is not None
+            mime = _sniff_upload_image_mime(raw)
+            if mime is None:
                 return web.json_response(
-                    {"error": OWN_PROFILE_ERRORS["image_size_limit"]},
-                    status=413,
+                    {"error": OWN_PROFILE_ERRORS["invalid_own_profile_image"]},
+                    status=400,
                     headers={"Cache-Control": "no-store"},
                 )
-            buf.extend(chunk)
-        if not buf:
-            return web.json_response(
-                {"error": "上传的封面图片为空"}, status=400, headers={"Cache-Control": "no-store"},
-            )
-        raw = bytes(buf)
-        mime = _sniff_profile_image_mime(raw)
-        if mime is None:
-            return web.json_response(
-                {"error": OWN_PROFILE_ERRORS["invalid_own_profile_image"]},
-                status=400,
-                headers={"Cache-Control": "no-store"},
-            )
 
-        try:
-            updated = await self.bridge.wx.upload_own_cover(raw, content_type=mime, offset=offset)
-        except WeChatError as e:
-            return web.json_response(
-                {"error": own_profile_api_error(e), "code": e.code},
-                status=e.status if 400 <= e.status < 600 else 502,
-                headers={"Cache-Control": "no-store"},
-            )
-        except httpx.HTTPError as e:
-            return web.json_response(
-                {"error": f"更换封面失败：{e}"}, status=502, headers={"Cache-Control": "no-store"},
-            )
+            try:
+                updated = await self.bridge.wx.upload_own_cover(raw, content_type=mime, offset=offset)
+            except WeChatError as e:
+                return web.json_response(
+                    {"error": own_profile_api_error(e), "code": e.code},
+                    status=e.status if 400 <= e.status < 600 else 502,
+                    headers={"Cache-Control": "no-store"},
+                )
+            except httpx.HTTPError as e:
+                return web.json_response(
+                    {"error": f"更换封面失败：{e}"}, status=502, headers={"Cache-Control": "no-store"},
+                )
 
         self._own_cover_cache = None
         ticket = self._stable_me_ticket(

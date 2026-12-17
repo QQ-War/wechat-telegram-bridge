@@ -2666,9 +2666,9 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
         # 3) Remote sync contact.updated invalidates own avatar cache & bypasses saturated friend semaphore
         self.daemon.own_avatar = (own_png_v2, "image/png")
         self.b.web_app.invalidate_contact("wxid_me")
-        # Saturate all 4 friend avatar semaphore slots to prove own avatar is never starved
+        # Saturate all 8 friend avatar semaphore slots to prove own avatar is never starved
         acquired = []
-        for _ in range(4):
+        for _ in range(8):
             await self.b.web_app._avatar_slots.acquire()
             acquired.append(True)
         try:
@@ -2679,6 +2679,126 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
                 self.b.web_app._avatar_slots.release()
         self.assertEqual(self.daemon.own_avatar_get_requests, 2)
         self.assertEqual(self.daemon.avatar_refresh_requests, [])
+
+    async def test_moments_ssrf_via_proxy_cover_url_413_singleflight_budget_and_etag_304(self):
+        from unittest.mock import AsyncMock
+        from bridge.webapp.moments import _MOMENT_SHARE_DRAFT_MAX_BYTES, _validate_public_url
+
+        # 1) SSRF guard validates hosts & local DNS even when via_proxy=True
+        for bad in (
+            "http://127.0.0.1/secret",
+            "http://localhost/admin",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://printer.local/status",
+            "http://169.254.169.254/latest/meta-data/",
+        ):
+            clean, err = await _validate_public_url(bad, via_proxy=True)
+            self.assertEqual(clean, "", bad)
+            self.assertTrue(err, bad)
+
+        loop = asyncio.get_running_loop()
+        fake_private_dns = [(2, 1, 6, "", ("10.0.0.5", 443))]
+        with patch.object(loop, "getaddrinfo", new=AsyncMock(return_value=fake_private_dns)):
+            clean, err = await _validate_public_url("https://rebind.example.com/a", via_proxy=True)
+            self.assertEqual(clean, "")
+            self.assertIn("内网", err)
+
+        # 2) create_post rejects private/internal coverUrl before forwarding to daemon
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            feed = await r.json()
+        ticket = feed["ticket"]
+
+        for bad_cover in (
+            "http://127.0.0.1:6174/v1/status",
+            "http://169.254.169.254/latest/meta-data/",
+            "file:///etc/passwd",
+        ):
+            async with self.http.post(
+                f"{self.base}/moments/feed/data",
+                json={
+                    "ticket": ticket,
+                    "action": "create_post",
+                    "content": {
+                        "kind": "link",
+                        "title": "SSRF test",
+                        "url": "https://example.com/post",
+                        "coverUrl": bad_cover,
+                    },
+                },
+            ) as r:
+                self.assertEqual(r.status, 400, bad_cover)
+
+        # 3) /moments/{eid}/data allows >64 KiB JSON (up to 256 KiB) and rejects >256 KiB with clean 413
+        mid_body = json.dumps({"ticket": ticket, "action": "notices", "pad": "a" * (80 * 1024)}).encode("utf-8")
+        async with self.http.post(
+            f"{self.base}/moments/feed/data",
+            data=mid_body,
+            headers={"Content-Type": "application/json"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+
+        huge_body = json.dumps({"ticket": ticket, "pad": "a" * (270 * 1024)}).encode("utf-8")
+        async with self.http.post(
+            f"{self.base}/moments/feed/data",
+            data=huge_body,
+            headers={"Content-Type": "application/json"},
+        ) as r:
+            self.assertEqual(r.status, 413)
+            self.assertIn("过大", (await r.json())["error"])
+
+        # 4) Singleflight name deduplication across concurrent lookups
+        calls: list[str] = []
+
+        async def slow_name(uid: str | None, fallback: str | None = None) -> str:
+            calls.append(str(uid))
+            await asyncio.sleep(0.02)
+            return f"Name({uid})"
+
+        shared_cache: dict = {}
+        with patch.object(self.b, "_moment_person_name", side_effect=slow_name):
+            res = await asyncio.gather(*(
+                self.b.web_app._resolve_moment_name(shared_cache, "wxid_same")
+                for _ in range(8)
+            ))
+        self.assertEqual(res, ["Name(wxid_same)"] * 8)
+        self.assertEqual(calls, ["wxid_same"])
+
+        # 5) _moments_share_drafts enforces total byte budget cap
+        self.b.web_app._moments_share_drafts.clear()
+        self.b.web_app._moments_share_draft_bytes = 0
+        chunk_img = b"\xff\xd8\xff\xe0" + b"0" * (9 * 1024 * 1024)
+        dids = [
+            self.b.web_app.create_moments_share_draft(
+                url=f"https://example.com/{i}", title=f"T{i}", cover_bytes=chunk_img,
+            )
+            for i in range(5)
+        ]
+        self.assertLessEqual(self.b.web_app._moments_share_draft_bytes, _MOMENT_SHARE_DRAFT_MAX_BYTES)
+        self.assertNotIn(dids[0], self.b.web_app._moments_share_drafts)
+        self.assertIn(dids[-1], self.b.web_app._moments_share_drafts)
+        self.b.web_app._moments_share_drafts.clear()
+        self.b.web_app._moments_share_draft_bytes = 0
+
+        # 6) Moments avatar and cover return strong ETag and 304 Not Modified on If-None-Match
+        own_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 40
+        self.daemon.own_avatar = (own_png, "image/png")
+        self.daemon.own_cover = (own_png, "image/png")
+        self.b.web_app._own_avatar_cache = None
+        self.b.web_app._own_cover_cache = None
+        self.b._self_wxid = "wxid_me"
+        for ep in (
+            f"{self.base}/moments/feed/avatar/wxid_me?ticket={ticket}",
+            f"{self.base}/moments/feed/cover?ticket={ticket}",
+        ):
+            async with self.http.get(ep) as r1:
+                self.assertEqual(r1.status, 200)
+                etag = r1.headers.get("ETag", "")
+                self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+            async with self.http.get(ep, headers={"If-None-Match": etag}) as r2:
+                self.assertEqual(r2.status, 304)
+                self.assertEqual(r2.headers.get("ETag"), etag)
 
 
 if __name__ == "__main__":

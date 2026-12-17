@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
+import math
 import os
 import re
 import time
@@ -23,6 +25,13 @@ _OWN_AVATAR_CACHE_TTL = 3600.0
 _AVATAR_NEGATIVE_MAX = 10000
 _AVATAR_NEGATIVE_TTL = 600.0
 _AVATAR_MAX_CACHE_ONLY_INFLIGHT = 8
+_AVATAR_OPENIM_BUDGET = 12.0
+_AVATAR_OPENIM_ATTEMPT_WAIT = 5.0
+_AVATAR_DEFAULT_WAIT = 10.0
+_OPENIM_DISCOVER_MAX_PROBES = 16
+_OPENIM_DISCOVER_BATCH_SIZE = 4
+_OPENIM_DISCOVER_NEGATIVE_TTL = 300.0
+_OPENIM_DISCOVER_NEGATIVE_MAX = 512
 
 
 def _sniff_web_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
@@ -36,6 +45,92 @@ def _sniff_web_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
         return "image/jpeg"
     fb = (fallback or "").split(";")[0].strip().lower()
     return fb if fb.startswith("image/") and fb != "image/x-wxgf" else "image/jpeg"
+
+
+def _sniff_upload_image_mime(raw: bytes) -> str | None:
+    """Return canonical image MIME for supported profile/cover uploads (JPEG/PNG/GIF/WebP), else `None`."""
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def parse_cover_offset(raw_offset: str) -> tuple[float | None, str]:
+    """Validate optional cover vertical offset query parameter (`[-1.0, 1.0]`)."""
+    s = (raw_offset or "").strip()
+    if not s:
+        return None, ""
+    try:
+        offset = float(s)
+    except ValueError:
+        offset = math.nan
+    if not math.isfinite(offset) or offset < -1.0 or offset > 1.0:
+        return None, "封面位置偏移参数无效"
+    return offset, ""
+
+
+async def read_bounded_upload(
+    request: web.Request,
+    *,
+    max_bytes: int,
+    too_large_error: str,
+    empty_error: str,
+) -> tuple[bytes | None, web.Response | None]:
+    """Read a bounded binary upload into memory; return `(bytes, None)` or `(None, JSON error response)`."""
+    cl_hdr = request.headers.get("Content-Length")
+    if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > max_bytes:
+        return None, web.json_response(
+            {"error": too_large_error}, status=413, headers={"Cache-Control": "no-store"},
+        )
+    buf = bytearray()
+    async for chunk in request.content.iter_chunked(256 * 1024):
+        if not chunk:
+            continue
+        if len(buf) + len(chunk) > max_bytes:
+            return None, web.json_response(
+                {"error": too_large_error}, status=413, headers={"Cache-Control": "no-store"},
+            )
+        buf.extend(chunk)
+    if not buf:
+        return None, web.json_response(
+            {"error": empty_error}, status=400, headers={"Cache-Control": "no-store"},
+        )
+    return bytes(buf), None
+
+
+def cached_binary_response(
+    request: web.Request,
+    raw: bytes,
+    content_type: str,
+    *,
+    cache_control: str = "private, max-age=300",
+    etag: str = "",
+    extra_headers: dict[str, str] | None = None,
+    allow_range_skip_304: bool = False,
+) -> web.Response:
+    """Build a binary `web.Response` with strong `ETag` and `If-None-Match` -> `304 Not Modified`."""
+    tag = etag or f'"{hashlib.sha256(raw).hexdigest()[:20]}"'
+    headers = {
+        "Cache-Control": cache_control,
+        "ETag": tag,
+        "X-Content-Type-Options": "nosniff",
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+    inm = (request.headers.get("If-None-Match") or "").strip()
+    if inm and not (allow_range_skip_304 and request.headers.get("Range")):
+        matched = inm == "*" or any(
+            part.strip().removeprefix("W/") == tag
+            for part in inm.split(",")
+        )
+        if matched:
+            return web.Response(status=304, headers=headers)
+    return web.Response(body=raw, content_type=content_type, headers=headers)
 
 
 def _parse_single_range(header: str | None, total: int) -> tuple[int, int] | None | str:
@@ -147,6 +242,9 @@ class WebAvatarMixin:
     def _remember_openim_room(self, uid: str, room_id: str) -> None:
         if not uid or not uid.endswith("@openim") or not is_group_id(room_id):
             return
+        missing = getattr(self, "_openim_rooms_missing", None)
+        if missing is not None:
+            missing.pop(uid, None)
         cur = [r for r in self._openim_rooms.get(uid, ()) if r != room_id]
         cur.insert(0, room_id)
         self._openim_rooms[uid] = cur[:4]
@@ -165,7 +263,12 @@ class WebAvatarMixin:
             self._member_rooms.popitem(last=False)
 
     async def _discover_openim_rooms(self, uid: str, *, exclude: set[str] | None = None) -> list[str]:
-        """Find group chats (`@im.chatroom` / `@chatroom`) that contain OpenIM member `uid`."""
+        """Find group chats (`@im.chatroom` / `@chatroom`) that contain OpenIM member `uid`.
+
+        Runs under its own bounded semaphore (`_openim_discover_sem`) outside `_avatar_slots`,
+        probes at most `_OPENIM_DISCOVER_MAX_PROBES` candidates in small parallel batches, and
+        caches negative hits so missing WeCom contacts cannot trigger repeated probe storms.
+        """
         skip = set(exclude or ())
         found: list[str] = []
 
@@ -179,50 +282,81 @@ class WebAvatarMixin:
         if found:
             return found
 
-        cand_im: list[str] = []
-        cand_std: list[str] = []
-        seen_cands: set[str] = set(skip)
+        missing = getattr(self, "_openim_rooms_missing", None)
+        if missing is not None and time.monotonic() < missing.get(uid, 0.0):
+            return []
 
-        def add_cand(room: str) -> None:
-            if not room or not is_group_id(room) or room in seen_cands:
-                return
-            seen_cands.add(room)
-            if is_wecom_group_id(room):
-                cand_im.append(room)
-            else:
-                cand_std.append(room)
+        sem = getattr(self, "_openim_discover_sem", None)
+        if sem is None:
+            sem = asyncio.Semaphore(2)
+            self._openim_discover_sem = sem
 
-        try:
-            for tid, _, _ in self.bridge._link_rows():
-                add_cand(tid)
-        except Exception:
-            pass
-        try:
-            for th in await self.bridge.wx.list_threads(limit=100):
-                if isinstance(th, dict):
-                    add_cand(str(th.get("id") or "").strip())
-        except Exception:
-            pass
-        if len(cand_im) + len(cand_std) < 25:
+        async with sem:
+            if missing is not None and time.monotonic() < missing.get(uid, 0.0):
+                return []
+
+            cand_im: list[str] = []
+            cand_std: list[str] = []
+            seen_cands: set[str] = set(skip)
+
+            def add_cand(room: str) -> None:
+                if not room or not is_group_id(room) or room in seen_cands:
+                    return
+                seen_cands.add(room)
+                if is_wecom_group_id(room):
+                    cand_im.append(room)
+                else:
+                    cand_std.append(room)
+
             try:
-                for grp in await self.bridge.wx.search_groups("", limit=50):
-                    if isinstance(grp, dict):
-                        add_cand(str(grp.get("id") or grp.get("roomId") or "").strip())
+                for tid, _, _ in self.bridge._link_rows():
+                    add_cand(tid)
             except Exception:
                 pass
-
-        for room in (cand_im + cand_std)[:30]:
             try:
-                member = await self.bridge.wx.group_member(room, uid)
+                for th in await self.bridge.wx.list_threads(limit=100):
+                    if isinstance(th, dict):
+                        add_cand(str(th.get("id") or "").strip())
             except Exception:
-                member = None
-            if isinstance(member, dict):
-                mid = str(member.get("id") or member.get("username") or "").strip()
-                if not mid or mid == uid:
-                    add_found(room)
-                    if len(found) >= 2:
-                        break
-        return found
+                pass
+            if len(cand_im) + len(cand_std) < _OPENIM_DISCOVER_MAX_PROBES:
+                try:
+                    for grp in await self.bridge.wx.search_groups("", limit=50):
+                        if isinstance(grp, dict):
+                            add_cand(str(grp.get("id") or grp.get("roomId") or "").strip())
+                except Exception:
+                    pass
+
+            probe_list = (cand_im + cand_std)[:_OPENIM_DISCOVER_MAX_PROBES]
+
+            async def _probe_room(room: str) -> str | None:
+                try:
+                    member = await self.bridge.wx.group_member(room, uid)
+                except Exception:
+                    return None
+                if isinstance(member, dict):
+                    mid = str(member.get("id") or member.get("username") or "").strip()
+                    if not mid or mid == uid:
+                        return room
+                return None
+
+            for idx in range(0, len(probe_list), _OPENIM_DISCOVER_BATCH_SIZE):
+                batch = probe_list[idx:idx + _OPENIM_DISCOVER_BATCH_SIZE]
+                hits = await asyncio.gather(*(_probe_room(r) for r in batch))
+                for hit in hits:
+                    if hit:
+                        add_found(hit)
+                        if len(found) >= 2:
+                            break
+                if len(found) >= 2:
+                    break
+
+            if not found and missing is not None:
+                missing[uid] = time.monotonic() + _OPENIM_DISCOVER_NEGATIVE_TTL
+                missing.move_to_end(uid)
+                while len(missing) > _OPENIM_DISCOVER_NEGATIVE_MAX:
+                    missing.popitem(last=False)
+            return found
 
     def _remember_avatar(self, uid: str, result: tuple[bytes, str] | None, ttl: float) -> None:
         expires = time.monotonic() + ttl
@@ -312,6 +446,9 @@ class WebAvatarMixin:
         if owner != self._avatar_owner:
             self._avatar_cache.clear()
             self._avatar_missing.clear()
+            missing_openim = getattr(self, "_openim_rooms_missing", None)
+            if missing_openim is not None:
+                missing_openim.clear()
             self._avatar_owner = owner
         now = time.monotonic()
         cached = self._avatar_cache.get(uid)
@@ -331,24 +468,23 @@ class WebAvatarMixin:
                 return None
 
             async def _run() -> tuple[bytes, str] | None:
-                async with self._avatar_slots:
-                    if owner != self._directory_identity():
-                        return None
-                    try:
-                        res = await self._fetch_and_decode_avatar(
-                            uid,
-                            cache_only=cache_only,
-                            room_ids=room_ids,
-                            source_msg_ids=source_msg_ids,
-                        )
-                    except (httpx.HTTPError, WeChatError, asyncio.TimeoutError):
-                        # Transient failures must neither break the page nor poison the 404 negative cache.
-                        return None
-                    if owner != self._directory_identity():
-                        return None
-                    if res is not None:
-                        self._remember_avatar(uid, res, _AVATAR_CACHE_TTL)
-                    return res
+                if owner != self._directory_identity():
+                    return None
+                try:
+                    res = await self._fetch_and_decode_avatar(
+                        uid,
+                        cache_only=cache_only,
+                        room_ids=room_ids,
+                        source_msg_ids=source_msg_ids,
+                    )
+                except (httpx.HTTPError, WeChatError, asyncio.TimeoutError):
+                    # Transient failures must neither break the page nor poison the 404 negative cache.
+                    return None
+                if owner != self._directory_identity():
+                    return None
+                if res is not None:
+                    self._remember_avatar(uid, res, _AVATAR_CACHE_TTL)
+                return res
 
             task = asyncio.create_task(_run())
             self._avatar_fetches[key] = task
@@ -370,76 +506,95 @@ class WebAvatarMixin:
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
-        if cache_only:
-            owner = self._directory_identity()
-            raw = await self.bridge.wx.cached_avatar(uid)
-            if raw is None and owner == self._directory_identity():
-                self._remember_avatar(uid, None, _AVATAR_NEGATIVE_TTL)
-                return None
-            if not raw:
-                return None
-            last_why = ""
-        else:
-            raw = await self.bridge.wx.avatar(uid)
-            last_why = ""
-        if not cache_only and not raw and getattr(self.bridge, "wx_ready", True):
-            if uid.endswith("@openim"):
-                candidates: list[str] = []
+        last_why = ""
+        tried_rooms: set[str] = set()
+        budget_deadline = time.monotonic() + _AVATAR_OPENIM_BUDGET
 
-                def add_room(rid: str) -> None:
-                    if rid and is_group_id(rid) and rid not in candidates:
-                        candidates.append(rid)
+        async def _try_fetch_openim(rid: str | None) -> tuple[bytes | None, str]:
+            rem = budget_deadline - time.monotonic()
+            if rem <= 0.2:
+                return None, "avatar_retry_budget_exhausted"
+            wait_s = min(_AVATAR_OPENIM_ATTEMPT_WAIT, rem)
+            if rid:
+                return await self.bridge.wx.fetch_avatar(
+                    uid, wait=wait_s, retry_delays=(0.3, 0.7), room_id=rid,
+                )
+            return await self.bridge.wx.fetch_avatar(
+                uid, wait=wait_s, retry_delays=(0.3, 0.7),
+            )
 
-                for rid in room_ids:
-                    add_room(rid)
-                for rid in self._openim_rooms.get(uid, ()):
-                    add_room(rid)
-                for tid, cached_uid in list(getattr(self.bridge, "names", {}).keys()):
-                    if cached_uid == uid and is_group_id(tid):
-                        add_room(tid)
-                if not candidates and source_msg_ids:
-                    for mid in source_msg_ids[:2]:
-                        try:
-                            src_msg = await self.bridge.wx.message(mid)
-                        except Exception:
-                            continue
-                        if isinstance(src_msg, dict):
-                            add_room(str(src_msg.get("threadId") or "").strip())
-                            if candidates:
+        async with self._avatar_slots:
+            if cache_only:
+                owner = self._directory_identity()
+                raw = await self.bridge.wx.cached_avatar(uid)
+                if raw is None and owner == self._directory_identity():
+                    self._remember_avatar(uid, None, _AVATAR_NEGATIVE_TTL)
+                    return None
+                if not raw:
+                    return None
+            else:
+                raw = await self.bridge.wx.avatar(uid)
+
+            if not cache_only and not raw and getattr(self.bridge, "wx_ready", True):
+                if uid.endswith("@openim"):
+                    candidates: list[str] = []
+
+                    def add_room(rid: str) -> None:
+                        if rid and is_group_id(rid) and rid not in candidates:
+                            candidates.append(rid)
+
+                    for rid in room_ids:
+                        add_room(rid)
+                    for rid in self._openim_rooms.get(uid, ()):
+                        add_room(rid)
+                    for tid, cached_uid in list(getattr(self.bridge, "names", {}).keys()):
+                        if cached_uid == uid and is_group_id(tid):
+                            add_room(tid)
+                    if not candidates and source_msg_ids:
+                        for mid in source_msg_ids[:2]:
+                            try:
+                                src_msg = await self.bridge.wx.message(mid)
+                            except Exception:
+                                continue
+                            if isinstance(src_msg, dict):
+                                add_room(str(src_msg.get("threadId") or "").strip())
+                                if candidates:
+                                    break
+
+                    if candidates:
+                        for rid in candidates[:2]:
+                            tried_rooms.add(rid)
+                            raw, last_why = await _try_fetch_openim(rid)
+                            if raw:
+                                self._remember_openim_room(uid, rid)
                                 break
-
-                tried_rooms: set[str] = set()
-                if candidates:
-                    for rid in candidates[:2]:
-                        tried_rooms.add(rid)
-                        raw, last_why = await self.bridge.wx.fetch_avatar(
-                            uid, wait=15.0, retry_delays=(0.4, 0.8, 1.5), room_id=rid,
-                        )
-                        if raw:
-                            self._remember_openim_room(uid, rid)
-                            break
-                    if not raw:
-                        raw, last_why = await self.bridge.wx.fetch_avatar(
-                            uid, wait=15.0, retry_delays=(0.4, 0.8, 1.5),
-                        )
+                        if not raw and time.monotonic() < budget_deadline:
+                            raw, last_why = await _try_fetch_openim(None)
+                    else:
+                        raw, last_why = await _try_fetch_openim(None)
                 else:
                     raw, last_why = await self.bridge.wx.fetch_avatar(
-                        uid, wait=15.0, retry_delays=(0.4, 0.8, 1.5),
+                        uid, wait=_AVATAR_DEFAULT_WAIT, retry_delays=(0.4, 0.8, 1.5),
                     )
 
-                if not raw:
-                    for rid in (await self._discover_openim_rooms(uid, exclude=tried_rooms))[:2]:
+        # OpenIM room discovery runs OUTSIDE `_avatar_slots` so missing WeCom avatars never starve global avatars.
+        if (
+            not cache_only
+            and not raw
+            and uid.endswith("@openim")
+            and getattr(self.bridge, "wx_ready", True)
+            and time.monotonic() < budget_deadline
+        ):
+            discovered = await self._discover_openim_rooms(uid, exclude=tried_rooms)
+            if discovered and time.monotonic() < budget_deadline:
+                async with self._avatar_slots:
+                    for rid in discovered[:2]:
                         tried_rooms.add(rid)
-                        raw, last_why = await self.bridge.wx.fetch_avatar(
-                            uid, wait=15.0, retry_delays=(0.4, 0.8, 1.5), room_id=rid,
-                        )
+                        raw, last_why = await _try_fetch_openim(rid)
                         if raw:
                             self._remember_openim_room(uid, rid)
                             break
-            else:
-                raw, last_why = await self.bridge.wx.fetch_avatar(
-                    uid, wait=15.0, retry_delays=(0.4, 0.8, 1.5),
-                )
+
         if not raw:
             if last_why:
                 log.info("History avatar unavailable for %s: %s", uid, last_why)

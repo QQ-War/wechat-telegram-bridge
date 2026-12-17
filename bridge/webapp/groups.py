@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import secrets
@@ -31,12 +30,15 @@ from ..wechat import WeChatError, is_group_id, is_wecom_group_id
 from .auth import (
     GROUP_PREFIX,
     make_group_sig,
-    make_handoff_ticket,
+    make_stable_handoff_ticket,
+    read_json_payload,
+    render_miniapp_shell,
     should_sign_inapp_nav,
     verify_group_sig,
     verify_handoff_ticket,
     verify_init_data,
 )
+from .media import cached_binary_response
 
 log = logging.getLogger(__name__)
 
@@ -107,37 +109,16 @@ class GroupsWebMixin:
         return None
 
     def _group_shell(self, eid: str, *, sig: str = "") -> web.Response:
-        nonce = secrets.token_urlsafe(12)
         resolved = self._resolve_group_entry(eid)
         safe_eid = eid if resolved is not None else ""
         init_tab = resolved[1] if resolved is not None else ""
-        cfg = json.dumps(
+        return render_miniapp_shell(
+            GROUP_HTML,
             {
                 "base": self.prefix,
                 "eid": safe_eid,
                 "sig": sig,
                 "initialTab": init_tab,
-            },
-            ensure_ascii=False,
-        ).replace("<", "\\u003c").replace(">", "\\u003e")
-        body = GROUP_HTML.replace("__NONCE__", nonce).replace("__CFG__", cfg)
-        return web.Response(
-            text=body,
-            content_type="text/html",
-            charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; "
-                    f"script-src 'nonce-{nonce}' 'self'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self'; "
-                    "img-src 'self' data: blob:; "
-                    "base-uri 'none'; "
-                    "form-action 'none'"
-                ),
             },
         )
 
@@ -153,7 +134,7 @@ class GroupsWebMixin:
         if init_data:
             uid = verify_init_data(init_data, bot_token)
             if uid is not None:
-                if self.bridge.owner_id and uid != self.bridge.owner_id:
+                if not self.bridge.owner_id or uid != self.bridge.owner_id:
                     return "只有桥接账号本人可以查看或管理群聊"
                 return ""
             if not (ticket and verify_handoff_ticket(ticket, f"g:{eid}", bot_token)) and not (
@@ -410,12 +391,9 @@ class GroupsWebMixin:
 
     async def _group_data(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload, err_resp = await read_json_payload(request)
+        if err_resp is not None:
+            return err_resp
         init_data = str(payload.get("initData") or "")
         ticket_in = str(payload.get("ticket") or "")
         sig_in = str(payload.get("sig") or "")
@@ -441,7 +419,7 @@ class GroupsWebMixin:
         resolved = self._resolve_group_entry(eid)
         assert resolved is not None
         room, _ = resolved
-        ticket = make_handoff_ticket(f"g:{eid}", self.bridge.cfg.telegram.bot_token)
+        ticket = make_stable_handoff_ticket(f"g:{eid}", self.bridge.cfg.telegram.bot_token, ticket_in)
         action = str(payload.get("action") or "get").strip()
 
         try:
@@ -902,14 +880,7 @@ class GroupsWebMixin:
         if got is None:
             return web.Response(status=404, text="not found")
         raw, content_type = got
-        return web.Response(
-            body=raw,
-            content_type=content_type,
-            headers={
-                "Cache-Control": "private, max-age=300",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return cached_binary_response(request, raw, content_type, cache_control="private, max-age=300")
 
     async def _group_qr(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]

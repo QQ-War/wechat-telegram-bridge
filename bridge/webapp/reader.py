@@ -5,6 +5,7 @@ import asyncio
 import logging
 import re
 import secrets
+import time
 from collections.abc import Iterable
 from urllib.parse import quote, urlsplit
 
@@ -12,13 +13,15 @@ from aiohttp import web
 
 from .. import article as articles
 from .. import bilibili, douyin, xhs
-from .auth import READER_PREFIX, _ARTICLE_ID_RE
+from .auth import READER_PREFIX, _ARTICLE_ID_RE, _MINIAPP_FRAME_ANCESTORS
 
 log = logging.getLogger(__name__)
 
 # Telegram's own links already open natively; sending them through the Mini App would only get in the way.
 _NATIVE_HOSTS = ("t.me", "telegram.me", "telegram.dog", "telegram.org")
 MAX_LINK_LEN = 4096
+_ARTICLE_RETRY_COOLDOWN = 15.0
+_ARTICLE_RETRY_TRACK_MAX = 512
 _INLINE_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？、；：（）【】《》“”‘’]+")
 _MD_LINK_RE = re.compile(r"\[[^\]\n]+\]\((https?://[^)\s]+)\)")
 
@@ -156,7 +159,8 @@ class ReaderWebMixin:
             page = articles.render_redirect_page(url, reason="正在打开链接…", nonce=nonce, open_label="立即打开")
         else:
             retry_url = f"{self.prefix}/read/{aid}?retry=1" + ("&back=1" if back else "")
-            result = await self._load_article(url, force_refresh=force_refresh)
+            effective_retry = force_refresh and self._allow_article_retry(aid, url)
+            result = await self._load_article(url, force_refresh=effective_retry)
             if isinstance(result, articles.Article):
                 # embedded videos hand over to the official player page; everything else is rendered here
                 page = douyin.render_player(result, nonce=nonce) or bilibili.render_player(result, nonce=nonce)
@@ -175,11 +179,28 @@ class ReaderWebMixin:
                      "Content-Security-Policy": (
                          "default-src 'none'; img-src https: data:; media-src https:; font-src https: data:; "
                          f"frame-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'; "
-                         "base-uri 'none'; form-action 'none'")},
+                         f"base-uri 'none'; form-action 'none'; {_MINIAPP_FRAME_ANCESTORS}")},
         )
 
+    def _allow_article_retry(self, aid: str, url: str) -> bool:
+        """Per-article cooldown & inflight guard so unauthenticated `?retry=1` cannot spam upstream scrapes."""
+        if url in self._article_fetches:
+            return False
+        retry_map = getattr(self, "_article_retry_at", None)
+        if retry_map is None:
+            return True
+        now = time.monotonic()
+        last = retry_map.get(aid, 0.0)
+        if last and (now - last) < _ARTICLE_RETRY_COOLDOWN:
+            return False
+        retry_map[aid] = now
+        retry_map.move_to_end(aid)
+        while len(retry_map) > _ARTICLE_RETRY_TRACK_MAX:
+            retry_map.popitem(last=False)
+        return True
+
     async def _load_article(self, url: str, *, force_refresh: bool = False) -> articles.Article | articles.ArticleError:
-        if force_refresh:
+        if force_refresh and url not in self._article_fetches:
             self.article_cache.delete(url)
             self.bridge.store.delete_cached_article(url)
         else:
@@ -203,9 +224,15 @@ class ReaderWebMixin:
         return await asyncio.shield(task)  # a closed page must not cancel the shared download
 
     async def _fetch_article(self, url: str) -> articles.Article | articles.ArticleError:
+        sem = getattr(self, "_article_fetch_sem", None)
         try:
-            with articles.use_fetcher(self.article_fetcher):
-                result: articles.Article | articles.ArticleError = await articles.fetch_article(url)
+            if sem is not None:
+                async with sem:
+                    with articles.use_fetcher(self.article_fetcher):
+                        result: articles.Article | articles.ArticleError = await articles.fetch_article(url)
+            else:
+                with articles.use_fetcher(self.article_fetcher):
+                    result = await articles.fetch_article(url)
         except articles.ArticleError as e:
             log.info("Reader could not load %s: [%s] %s", url, e.code, e)
             result = e

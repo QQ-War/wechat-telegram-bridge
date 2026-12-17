@@ -26,6 +26,7 @@ from ..wechat import (
     encode_wxcm_frame,
 )
 from .auth import (
+    _MINIAPP_FRAME_ANCESTORS,
     FAVORITES_PREFIX,
     HISTORY_PREFIX,
     MOMENTS_PREFIX,
@@ -1651,7 +1652,8 @@ class CallsWebMixin:
                     "media-src 'self' blob: mediastream:; "
                     "worker-src 'self' blob:; "
                     "base-uri 'none'; "
-                    "form-action 'none'"
+                    "form-action 'none'; "
+                    f"{_MINIAPP_FRAME_ANCESTORS}"
                 ),
             },
         )
@@ -1666,7 +1668,7 @@ class CallsWebMixin:
             uid = verify_init_data(init_data, bot_token)
             if uid is None:
                 return None, "Telegram 身份校验失败，请从机器人消息重新打开"
-            if uid != self.bridge.owner_id:
+            if not self.bridge.owner_id or uid != self.bridge.owner_id:
                 return None, "只有桥接账号本人可以接听"
             return token, ""
         if self.app_name:

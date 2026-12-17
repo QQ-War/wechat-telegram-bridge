@@ -2,10 +2,8 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
-import secrets
 import time
 from datetime import datetime
 from urllib.parse import quote
@@ -42,8 +40,10 @@ from .auth import (
     HISTORY_PREFIX,
     _ARTICLE_ID_RE,
     _CHINA_TZ,
-    make_handoff_ticket,
     make_history_sig,
+    make_stable_handoff_ticket,
+    read_json_payload,
+    render_miniapp_shell,
     verify_handoff_ticket,
     verify_history_sig,
     verify_init_data,
@@ -54,6 +54,7 @@ from .media import (
     _parse_single_range,
     _proxy_passthrough_stream,
     _sniff_web_image_mime,
+    cached_binary_response,
 )
 
 log = logging.getLogger(__name__)
@@ -233,31 +234,11 @@ class HistoryWebMixin:
         return f"{self.base_url}/history/{quote(hid)}?sig={sig}"
 
     def _history_shell(self, hid: str, *, sig: str = "") -> web.Response:
-        nonce = secrets.token_urlsafe(12)
         safe_hid = hid if _ARTICLE_ID_RE.fullmatch(hid) else ""
-        cfg = json.dumps({"base": self.prefix, "hid": safe_hid, "sig": sig}, ensure_ascii=False).replace(
-            "<", "\\u003c"
-        ).replace(">", "\\u003e")
-        body = HISTORY_HTML.replace("__NONCE__", nonce).replace("__CFG__", cfg)
-        return web.Response(
-            text=body,
-            content_type="text/html",
-            charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; "
-                    f"script-src 'nonce-{nonce}' 'self'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self'; "
-                    "img-src 'self' data: blob:; "
-                    "media-src 'self' blob:; "
-                    "base-uri 'none'; "
-                    "form-action 'none'"
-                ),
-            },
+        return render_miniapp_shell(
+            HISTORY_HTML,
+            {"base": self.prefix, "hid": safe_hid, "sig": sig},
+            allow_media=True,
         )
 
     async def _history_page(self, request: web.Request) -> web.Response:
@@ -275,7 +256,7 @@ class HistoryWebMixin:
         if init_data:
             uid = verify_init_data(init_data, bot_token)
             if uid is not None:
-                if self.bridge.owner_id and uid != self.bridge.owner_id:
+                if not self.bridge.owner_id or uid != self.bridge.owner_id:
                     return None, "只有桥接账号本人可以查看聊天记录"
                 return row, ""
             if not (ticket and verify_handoff_ticket(ticket, f"h:{hid}", bot_token)) and not (
@@ -1265,15 +1246,14 @@ class HistoryWebMixin:
 
     async def _history_data(self, request: web.Request) -> web.Response:
         hid = request.match_info["hid"]
-        try:
-            body = await request.json()
-        except ValueError:
-            body = {}
-        payload = body if isinstance(body, dict) else {}
+        payload, err_resp = await read_json_payload(request)
+        if err_resp is not None:
+            return err_resp
+        ticket_in = str(payload.get("ticket") or "")
         row, err = self._authorize_history(
             hid,
             init_data=str(payload.get("initData") or ""),
-            ticket=str(payload.get("ticket") or ""),
+            ticket=ticket_in,
             sig=str(payload.get("sig") or ""),
         )
         if row is None:
@@ -1282,7 +1262,7 @@ class HistoryWebMixin:
                 status=404 if "不存在" in err or "无效" in err else 403,
                 headers={"Cache-Control": "no-store"},
             )
-        ticket = make_handoff_ticket(f"h:{hid}", self.bridge.cfg.telegram.bot_token)
+        ticket = make_stable_handoff_ticket(f"h:{hid}", self.bridge.cfg.telegram.bot_token, ticket_in)
         data = await self._build_history_payload(row, ticket)
         return web.json_response(data, headers={"Cache-Control": "no-store"})
 
@@ -1302,14 +1282,7 @@ class HistoryWebMixin:
         if got is None:
             return web.Response(status=404, text="not found")
         raw, content_type = got
-        return web.Response(
-            body=raw,
-            content_type=content_type,
-            headers={
-                "Cache-Control": "private, max-age=300",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return cached_binary_response(request, raw, content_type, cache_control="private, max-age=300")
 
     async def _history_item_media(self, request: web.Request) -> web.StreamResponse:
         """Stream an embedded image, video, thumbnail, file, sticker, or Channels media from a chat-history item."""
@@ -1491,14 +1464,12 @@ class HistoryWebMixin:
         if item_kind == "sticker" and source_mid:
             if cached := self._get_cached_sticker(source_mid):
                 raw_c, mime_c = cached
-                return web.Response(
-                    body=raw_c,
-                    content_type=mime_c,
-                    headers={
-                        "Cache-Control": "private, max-age=300",
-                        "X-Content-Type-Options": "nosniff",
-                        "Accept-Ranges": "bytes",
-                    },
+                return cached_binary_response(
+                    request,
+                    raw_c,
+                    mime_c,
+                    cache_control="private, max-age=300",
+                    extra_headers={"Accept-Ranges": "bytes"},
                 )
 
         lock_key = (wx_msg or hid, item_id, want_thumb)
@@ -1685,14 +1656,12 @@ class HistoryWebMixin:
 
         if sticker_ready is not None:
             raw_s, mime_s = sticker_ready
-            return web.Response(
-                body=raw_s,
-                content_type=mime_s,
-                headers={
-                    "Cache-Control": "private, max-age=300",
-                    "X-Content-Type-Options": "nosniff",
-                    "Accept-Ranges": "bytes",
-                },
+            return cached_binary_response(
+                request,
+                raw_s,
+                mime_s,
+                cache_control="private, max-age=300",
+                extra_headers={"Accept-Ranges": "bytes"},
             )
 
         if not isinstance(media, Media):
@@ -1708,7 +1677,7 @@ class HistoryWebMixin:
         try:
             is_image_resp = want_thumb or item_kind == "image"
             if is_image_resp:
-                raw = media.read()
+                raw = await asyncio.to_thread(media.read) if media.path is not None else media.read()
                 mime = media.mime
                 if mime == "image/x-wxgf" or raw.startswith(b"wxgf"):
                     ffmpeg = stickers.find_ffmpeg()
@@ -1743,17 +1712,15 @@ class HistoryWebMixin:
                         )
                 else:
                     mime = _sniff_web_image_mime(raw, mime)
-                headers = {
-                    "Cache-Control": "private, max-age=300",
-                    "X-Content-Type-Options": "nosniff",
-                    "Accept-Ranges": "bytes",
-                }
+                extra_hdrs = {"Accept-Ranges": "bytes"}
                 if as_download:
-                    headers["Content-Disposition"] = _content_disposition_attachment(media.filename)
-                return web.Response(
-                    body=raw,
-                    content_type=mime,
-                    headers=headers,
+                    extra_hdrs["Content-Disposition"] = _content_disposition_attachment(media.filename)
+                return cached_binary_response(
+                    request,
+                    raw,
+                    mime,
+                    cache_control="private, max-age=300",
+                    extra_headers=extra_hdrs,
                 )
 
             if item_kind in ("video", "channels"):
@@ -1794,17 +1761,20 @@ class HistoryWebMixin:
             resp.content_length = length
             try:
                 await resp.prepare(request)
-                if not is_head:
-                    remaining = length
-                    with open(media.path, "rb") as fp:
+                if not is_head and length > 0:
+                    fp = await asyncio.to_thread(open, media.path, "rb")
+                    try:
                         if start > 0:
-                            fp.seek(start)
+                            await asyncio.to_thread(fp.seek, start)
+                        remaining = length
                         while remaining > 0:
-                            chunk = fp.read(min(65536, remaining))
+                            chunk = await asyncio.to_thread(fp.read, min(262144, remaining))
                             if not chunk:
                                 break
                             await resp.write(chunk)
                             remaining -= len(chunk)
+                    finally:
+                        await asyncio.to_thread(fp.close)
                 await resp.write_eof()
             except ConnectionError:
                 pass

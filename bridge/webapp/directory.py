@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from functools import lru_cache
 import gzip
-import hashlib
 import json
 import logging
 import re
@@ -25,12 +25,16 @@ from .auth import (
     DIRECTORY_PREFIX,
     make_directory_sig,
     make_handoff_ticket,
+    make_stable_handoff_ticket,
+    read_json_payload,
+    render_miniapp_shell,
     should_sign_inapp_nav,
     verify_directory_sig,
     verify_handoff_ticket,
     verify_init_data,
 )
 from .contacts import _CONTACT_CACHE_MAX
+from .media import cached_binary_response
 
 log = logging.getLogger(__name__)
 
@@ -627,36 +631,15 @@ class DirectoryWebMixin:
         return eid if eid in _DIR_TABS else None
 
     def _directory_shell(self, eid: str, *, sig: str = "") -> web.Response:
-        nonce = secrets.token_urlsafe(12)
         resolved = self._resolve_directory_entry(eid)
         safe_eid = resolved or ""
-        cfg = json.dumps(
+        return render_miniapp_shell(
+            DIRECTORY_HTML,
             {
                 "base": self.prefix,
                 "eid": safe_eid,
                 "sig": sig,
                 "initialTab": safe_eid or "main",
-            },
-            ensure_ascii=False,
-        ).replace("<", "\\u003c").replace(">", "\\u003e")
-        body = DIRECTORY_HTML.replace("__NONCE__", nonce).replace("__CFG__", cfg)
-        return web.Response(
-            text=body,
-            content_type="text/html",
-            charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; "
-                    f"script-src 'nonce-{nonce}' 'self'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self'; "
-                    "img-src 'self' data: blob:; "
-                    "base-uri 'none'; "
-                    "form-action 'none'"
-                ),
             },
         )
 
@@ -672,7 +655,7 @@ class DirectoryWebMixin:
         if init_data:
             uid = verify_init_data(init_data, bot_token)
             if uid is not None:
-                if self.bridge.owner_id and uid != self.bridge.owner_id:
+                if not self.bridge.owner_id or uid != self.bridge.owner_id:
                     return "只有桥接账号本人可以查看或管理通讯录"
                 return ""
             if not (ticket and verify_handoff_ticket(ticket, f"d:{eid}", bot_token)) and not (
@@ -718,15 +701,49 @@ class DirectoryWebMixin:
 
     def _stable_directory_ticket(self, eid: str, incoming: str = "") -> str:
         """Keep directory avatar URLs cache-stable across navigations/actions within a 10-minute bucket."""
-        bot_token = self.bridge.cfg.telegram.bot_token
-        token = f"d:{eid}"
-        now = time.time()
-        if incoming and verify_handoff_ticket(incoming, token, bot_token, now=now):
-            exp_s, _, _ = incoming.partition(".")
-            if exp_s.isdigit() and int(exp_s) - now >= _DIRECTORY_TICKET_MIN_REMAIN:
-                return incoming
-        bucket_now = float((int(now) // _DIRECTORY_TICKET_BUCKET_SECS) * _DIRECTORY_TICKET_BUCKET_SECS)
-        return make_handoff_ticket(token, bot_token, ttl=1800.0, now=bucket_now)
+        return make_stable_handoff_ticket(
+            f"d:{eid}",
+            self.bridge.cfg.telegram.bot_token,
+            incoming,
+            bucket_secs=_DIRECTORY_TICKET_BUCKET_SECS,
+            min_remain=_DIRECTORY_TICKET_MIN_REMAIN,
+        )
+
+    def _build_dest_lookup(self) -> Callable[[str], tuple[int, int | None] | None]:
+        """Build an O(1) lookup matching `Bridge._dest_for_thread` using 1-3 bulk SQLite queries."""
+        b = self.bridge
+        store = getattr(b, "store", None)
+        if store is None or not (
+            hasattr(store, "list_topics")
+            and hasattr(store, "list_topic_groups")
+            and hasattr(store, "list_threads")
+        ):
+            return b._dest_for_thread
+
+        dest_map: dict[str, tuple[int, int | None]] = {}
+        topics_mode = bool(getattr(b, "topics", False))
+        forum_chat = getattr(b, "forum_chat", None)
+        oa_forum_chat = getattr(b, "oa_forum_chat", None)
+
+        if topics_mode:
+            if oa_forum_chat:
+                for wx, tg_topic, _, _ in store.list_topics(oa_forum_chat):
+                    dest_map[wx] = (oa_forum_chat, tg_topic)
+            if forum_chat and forum_chat != oa_forum_chat:
+                for wx, tg_topic, _, _ in store.list_topics(forum_chat):
+                    if wx not in dest_map and not (oa_forum_chat and _is_official_account(wx)):
+                        dest_map[wx] = (forum_chat, tg_topic)
+            for wx, tg_chat, _, _ in store.list_topic_groups():
+                if wx not in dest_map and not b._is_forum_chat(tg_chat):
+                    dest_map[wx] = (tg_chat, None)
+        else:
+            if oa_forum_chat:
+                for wx, tg_topic, _, _ in store.list_topics(oa_forum_chat):
+                    dest_map[wx] = (oa_forum_chat, tg_topic)
+            for wx, tg_chat, _, _ in store.list_threads():
+                if wx not in dest_map and not (oa_forum_chat and _is_official_account(wx)):
+                    dest_map[wx] = (tg_chat, None)
+        return dest_map.get
 
     def _build_group_inapp_url(self, room: str, *, signed: bool = False) -> str:
         url = self.group_link(room, signed=signed)
@@ -1255,7 +1272,7 @@ class DirectoryWebMixin:
                     return snap_out
 
                 if seed_candidates:
-                    dest_for = self.bridge._dest_for_thread
+                    dest_for = self._build_dest_lookup()
                     hot_seeds: list[tuple[str, dict]] = []
                     cold_seeds: list[tuple[str, dict]] = []
                     for cid, rec in seed_candidates:
@@ -1392,7 +1409,7 @@ class DirectoryWebMixin:
         allowed = snap.get("allowedUids")
         if allowed:
             self._directory_snapshot_allowed = allowed
-        dest_for = self.bridge._dest_for_thread
+        dest_for = self._build_dest_lookup()
         t_q = quote(ticket, safe="")
         av_prefix = f"{self.prefix}/directory/{quote(eid)}/avatar/"
 
@@ -1447,19 +1464,8 @@ class DirectoryWebMixin:
         if got is None:
             return web.Response(status=204, headers={"Cache-Control": "no-store"})
         raw, content_type = got
-        etag = f'"{hashlib.sha256(raw).hexdigest()[:20]}"'
-        headers = {
-            "Cache-Control": "private, max-age=1800",
-            "ETag": etag,
-            "X-Content-Type-Options": "nosniff",
-        }
-        inm = (request.headers.get("If-None-Match") or "").strip()
-        if inm and (inm == etag or inm == "*"):
-            return web.Response(status=304, headers=headers)
-        return web.Response(
-            body=raw,
-            content_type=content_type,
-            headers=headers,
+        return cached_binary_response(
+            request, raw, content_type, cache_control="private, max-age=1800",
         )
 
     async def _directory_data(self, request: web.Request) -> web.Response:
@@ -1467,12 +1473,9 @@ class DirectoryWebMixin:
         resolved = self._resolve_directory_entry(eid)
         if resolved is None:
             return web.json_response({"error": "通讯录链接无效或已过期"}, status=404)
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        if not isinstance(body, dict):
-            body = {}
+        body, err_resp = await read_json_payload(request)
+        if err_resp is not None:
+            return err_resp
 
         init_data = str(body.get("initData") or "")
         ticket_in = str(body.get("ticket") or "")
@@ -1760,44 +1763,42 @@ class DirectoryWebMixin:
                 if len(ops_list) > _LABEL_BATCH_MAX:
                     return web.json_response({"error": f"单次最多调整 {_LABEL_BATCH_MAX} 位好友的标签"}, status=400)
 
-                ok_cnt = 0
-                fail_cnt = 0
-                for uid, want_in in ops_list:
+                sem = asyncio.Semaphore(4)
+
+                async def _apply_label_member(uid: str, want_in: bool) -> bool:
                     if is_group_id(uid) or _is_openim(uid):
-                        fail_cnt += 1
-                        continue
-                    try:
-                        c = await self.bridge.wx.contact(uid)
-                        for attempt in range(2):
-                            ver = str(c.get("privacyVersion") or "")
-                            if not ver:
-                                fail_cnt += 1
-                                break
-                            cur = _extract_label_ids(c)
-                            if want_in and lid not in cur:
-                                desired = [*cur, lid]
-                            elif not want_in and lid in cur:
-                                desired = [x for x in cur if x != lid]
-                            else:
-                                ok_cnt += 1
-                                break
-                            try:
-                                op = await self.bridge.wx.set_contact_labels(
-                                    uid, desired, ver, f"dir-lb-{secrets.token_hex(6)}",
-                                )
-                                if op.get("state") in OP_OK:
-                                    ok_cnt += 1
+                        return False
+                    async with sem:
+                        try:
+                            c = await self.bridge.wx.contact(uid)
+                            for attempt in range(2):
+                                ver = str(c.get("privacyVersion") or "")
+                                if not ver:
+                                    return False
+                                cur = _extract_label_ids(c)
+                                if want_in and lid not in cur:
+                                    desired = [*cur, lid]
+                                elif not want_in and lid in cur:
+                                    desired = [x for x in cur if x != lid]
                                 else:
-                                    fail_cnt += 1
-                                break
-                            except WeChatError as e:
-                                if e.code == "stale_contact_privacy" and attempt == 0:
-                                    c = await self.bridge.wx.contact(uid)
-                                    continue
-                                fail_cnt += 1
-                                break
-                    except WeChatError:
-                        fail_cnt += 1
+                                    return True
+                                try:
+                                    op = await self.bridge.wx.set_contact_labels(
+                                        uid, desired, ver, f"dir-lb-{secrets.token_hex(6)}",
+                                    )
+                                    return op.get("state") in OP_OK
+                                except WeChatError as e:
+                                    if e.code == "stale_contact_privacy" and attempt == 0:
+                                        c = await self.bridge.wx.contact(uid)
+                                        continue
+                                    return False
+                        except WeChatError:
+                            return False
+                    return False
+
+                results = await asyncio.gather(*(_apply_label_member(uid, want_in) for uid, want_in in ops_list))
+                ok_cnt = sum(1 for ok in results if ok)
+                fail_cnt = len(results) - ok_cnt
 
                 for uid, _ in ops_list:
                     self.invalidate_contact(uid)

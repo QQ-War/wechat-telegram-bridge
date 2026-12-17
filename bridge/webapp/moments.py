@@ -6,9 +6,7 @@ import hashlib
 import html as _html
 import io
 import ipaddress
-import json
 import logging
-import math
 import os
 import re
 import secrets
@@ -18,7 +16,8 @@ import time
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlsplit
+from typing import Any
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import httpx
 from aiohttp import web
@@ -36,13 +35,22 @@ from ..web import load_text
 from ..wechat import OP_OK, Media, WeChatError, is_group_id
 from .auth import (
     MOMENTS_PREFIX,
-    make_handoff_ticket,
     make_moments_sig,
+    make_stable_handoff_ticket,
+    read_json_payload,
+    render_miniapp_shell,
     verify_handoff_ticket,
     verify_init_data,
     verify_moments_sig,
 )
-from .media import _parse_single_range, _sniff_web_image_mime
+from .media import (
+    _parse_single_range,
+    _sniff_upload_image_mime,
+    _sniff_web_image_mime,
+    cached_binary_response,
+    parse_cover_offset,
+    read_bounded_upload,
+)
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +58,7 @@ _MOMENT_ENTRY_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 _MOMENT_ID_RE = re.compile(r"^[0-9]{1,32}$")
 _MOMENT_AUTHOR_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,56}$")
 _MOMENT_POST_TEXT_MAX_BYTES = 64 * 1024
+_MOMENTS_JSON_MAX_BYTES = 256 * 1024
 _MOMENT_POST_MAX_PHOTOS = 9
 _MOMENT_POST_MAX_MENTIONS = 10
 _MOMENT_POST_MAX_AUDIENCE = 5000
@@ -70,6 +79,7 @@ _MOMENTS_PREWARM_THUMBS_MAX = 18
 _MOMENTS_PREWARM_FULL_MAX = 2
 _MOMENT_SHARE_DRAFT_TTL = 7200.0
 _MOMENT_SHARE_DRAFT_MAX = 200
+_MOMENT_SHARE_DRAFT_MAX_BYTES = 32 * 1024 * 1024
 _MOMENT_SHARE_URL_MAX = 4096
 _MOMENT_SHARE_TITLE_MAX = 512
 _MOMENT_SHARE_HTML_MAX_BYTES = 512 * 1024
@@ -82,19 +92,6 @@ _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
 _OA_NICKNAME_RE = re.compile(r'var\s+nickname\s*=\s*htmlDecode\(\s*"([^"]+)"\s*\)')
 _OA_MSG_TITLE_RE = re.compile(r'var\s+msg_title\s*=\s*[\'"]([^\'"]+)[\'"]\.html\(false\)')
 _OA_MSG_CDN_RE = re.compile(r'var\s+msg_cdn_url\s*=\s*"(https?://[^"]+)"')
-
-
-def _sniff_cover_upload_mime(raw: bytes) -> str | None:
-    """Return canonical image MIME type for supported Moments cover uploads, else `None`."""
-    if raw.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if raw[:6] in (b"GIF87a", b"GIF89a"):
-        return "image/gif"
-    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
-        return "image/webp"
-    return None
 
 
 def _safe_http_url(raw: object) -> str:
@@ -124,43 +121,94 @@ def _is_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool
     return bool(ip_obj.is_global)
 
 
-async def _validate_public_url(url: str, *, via_proxy: bool = False) -> tuple[str, str]:
-    """Validate that `url` is a public HTTP(S) URL and reject private/loopback/local hosts (SSRF guard)."""
+async def _resolve_public_url(url: str, *, via_proxy: bool = False) -> tuple[str, str, str]:
+    """Validate public HTTP(S) URL and return `(clean_url, error, pinned_ip)`.
+
+    Rejects private/loopback/local hosts and any domain that resolves locally to a non-public IP,
+    even when `via_proxy=True`.
+    """
     clean = _safe_http_url(url)
     if not clean:
-        return "", "请输入有效的 http:// 或 https:// 网址"
+        return "", "请输入有效的 http:// 或 https:// 网址", ""
     parts = urlsplit(clean)
     host = (parts.hostname or "").lower().rstrip(".")
-    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".lan", ".home")):
-        return "", "不支持访问本地或内网地址"
+    if not host or host == "localhost" or host.endswith(
+        (".localhost", ".local", ".localdomain", ".internal", ".lan", ".home"),
+    ):
+        return "", "不支持访问本地或内网地址", ""
     try:
         lit_ip = ipaddress.ip_address(host)
     except ValueError:
         lit_ip = None
     if lit_ip is not None:
         if not _is_public_ip(lit_ip):
-            return "", "不支持访问本地或内网地址"
-        return clean, ""
+            return "", "不支持访问本地或内网地址", ""
+        return clean, "", str(lit_ip)
     if "." not in host:
-        return "", "请输入完整的公网域名链接"
-    if via_proxy:
-        return clean, ""
+        return "", "请输入完整的公网域名链接", ""
     port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
     try:
         infos = await asyncio.get_running_loop().getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except OSError:
-        return "", "无法解析该链接的域名"
+        if via_proxy:
+            return clean, "", ""
+        return "", "无法解析该链接的域名", ""
     if not infos:
-        return "", "无法解析该链接的域名"
+        if via_proxy:
+            return clean, "", ""
+        return "", "无法解析该链接的域名", ""
+    pinned_v4 = ""
+    pinned_v6 = ""
     for info in infos:
-        addr = info[4][0]
+        addr = str(info[4][0]).split("%", 1)[0]
         try:
             ip_obj = ipaddress.ip_address(addr)
         except ValueError:
-            return "", "链接域名解析地址无效"
+            return "", "链接域名解析地址无效", ""
         if not _is_public_ip(ip_obj):
-            return "", "不支持访问本地或内网地址"
-    return clean, ""
+            return "", "不支持访问本地或内网地址", ""
+        if isinstance(ip_obj, ipaddress.IPv4Address) and not pinned_v4:
+            pinned_v4 = str(ip_obj)
+        elif isinstance(ip_obj, ipaddress.IPv6Address) and not pinned_v6:
+            pinned_v6 = str(ip_obj)
+    return clean, "", (pinned_v4 or pinned_v6)
+
+
+async def _validate_public_url(url: str, *, via_proxy: bool = False) -> tuple[str, str]:
+    """Validate that `url` is a public HTTP(S) URL and reject private/loopback/local hosts (SSRF guard)."""
+    clean, err, _ = await _resolve_public_url(url, via_proxy=via_proxy)
+    return clean, err
+
+
+def _pin_url_to_ip(url: str, pinned_ip: str) -> tuple[str, str, str]:
+    """Rewrite URL netloc to `pinned_ip` for DNS-rebinding-safe connect; return `(req_url, host_hdr, orig_host)`."""
+    parts = urlsplit(url)
+    orig_host = (parts.hostname or "").strip()
+    if not orig_host or not pinned_ip:
+        return url, orig_host, orig_host
+    port = parts.port
+    default_port = 443 if parts.scheme.lower() == "https" else 80
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    netloc = f"{ip_host}:{port}" if (port is not None and port != default_port) else ip_host
+    host_hdr = f"{orig_host}:{port}" if (port is not None and port != default_port) else orig_host
+    pinned_url = urlunsplit((parts.scheme, netloc, parts.path, parts.query, ""))
+    return pinned_url, host_hdr, orig_host
+
+
+def _verify_public_peer_ip(resp: httpx.Response) -> None:
+    """Reject responses whose actual connected TCP peer IP is non-public (defense against DNS rebinding)."""
+    net_stream = resp.extensions.get("network_stream") if isinstance(resp.extensions, dict) else None
+    if net_stream is None or not hasattr(net_stream, "get_extra_info"):
+        return
+    peer = net_stream.get_extra_info("peername") or net_stream.get_extra_info("server_addr")
+    if isinstance(peer, tuple) and peer:
+        peer_raw = str(peer[0]).split("%", 1)[0]
+        try:
+            peer_ip = ipaddress.ip_address(peer_raw)
+        except ValueError:
+            raise ValueError("链接域名解析地址无效") from None
+        if not _is_public_ip(peer_ip):
+            raise ValueError("不支持访问本地或内网地址")
 
 
 class _LinkMetaParser(HTMLParser):
@@ -243,15 +291,15 @@ async def _fetch_public_bytes(
     referer: str = "",
     accept: str = "text/html,application/xhtml+xml,*/*;q=0.8",
 ) -> tuple[bytes, str, str]:
-    """Fetch a public HTTP(S) resource with per-hop SSRF validation and bounded body read."""
+    """Fetch a public HTTP(S) resource with per-hop SSRF validation, IP pinning, and bounded body read."""
     via_proxy = bool(proxy)
-    cur_url, err = await _validate_public_url(url, via_proxy=via_proxy)
+    cur_url, err, pinned_ip = await _resolve_public_url(url, via_proxy=via_proxy)
     if err:
         raise ValueError(err)
 
-    headers = {"User-Agent": _article.USER_AGENT, "Accept": accept}
+    base_headers = {"User-Agent": _article.USER_AGENT, "Accept": accept}
     if referer:
-        headers["Referer"] = referer
+        base_headers["Referer"] = referer
 
     timeout = httpx.Timeout(_MOMENT_SHARE_FETCH_TIMEOUT, connect=5.0)
     async with httpx.AsyncClient(
@@ -261,13 +309,24 @@ async def _fetch_public_bytes(
         trust_env=False,
     ) as client:
         for _ in range(_MOMENT_SHARE_MAX_REDIRECTS + 1):
-            async with client.stream("GET", cur_url, headers=headers) as resp:
+            req_url = cur_url
+            req_headers = dict(base_headers)
+            req_extensions: dict[str, Any] | None = None
+            if not via_proxy and pinned_ip:
+                req_url, host_hdr, orig_host = _pin_url_to_ip(cur_url, pinned_ip)
+                if host_hdr:
+                    req_headers["Host"] = host_hdr
+                if orig_host and urlsplit(cur_url).scheme.lower() == "https":
+                    req_extensions = {"sni_hostname": orig_host}
+            async with client.stream("GET", req_url, headers=req_headers, extensions=req_extensions) as resp:
+                if not via_proxy:
+                    _verify_public_peer_ip(resp)
                 if resp.status_code in (301, 302, 303, 307, 308):
                     loc = (resp.headers.get("location") or "").strip()
                     if not loc:
                         raise ValueError("网页重定向无效")
                     nxt = urljoin(cur_url, loc)
-                    cur_url, err = await _validate_public_url(nxt, via_proxy=via_proxy)
+                    cur_url, err, pinned_ip = await _resolve_public_url(nxt, via_proxy=via_proxy)
                     if err:
                         raise ValueError(err)
                     continue
@@ -302,8 +361,12 @@ def _has_disallowed_control_chars(text: str) -> bool:
     return any((ord(c) < 32 or ord(c) == 127) and c not in ("\n", "\t") for c in text)
 
 
-def _prepare_moment_image_upload(raw: bytes, filename: str, mime: str) -> tuple[bytes, str, str] | None:
+def _prepare_moment_image_upload(raw_or_path: bytes | Path, filename: str, mime: str) -> tuple[bytes, str, str] | None:
     """Pass JPEG/PNG/BMP through unchanged; transcode other image formats (e.g. WebP/GIF) to JPEG."""
+    try:
+        raw = raw_or_path.read_bytes() if isinstance(raw_or_path, Path) else raw_or_path
+    except OSError:
+        return None
     stem = Path(filename or "photo").stem[:60] or "photo"
     if raw[:3] == b"\xff\xd8\xff":
         return raw, f"{stem}.jpg", "image/jpeg"
@@ -401,13 +464,37 @@ class MomentsWebMixin:
         sig = make_moments_sig(eid, self.bridge.cfg.telegram.bot_token)
         return f"{self.base_url}/moments/{quote(eid)}?sig={sig}"
 
+    @staticmethod
+    def _share_draft_byte_size(draft: dict) -> int:
+        cb = draft.get("coverBytes")
+        cr = draft.get("coverRaw")
+        return (len(cb) if isinstance(cb, (bytes, bytearray)) else 0) + (
+            len(cr) if isinstance(cr, (bytes, bytearray)) else 0
+        )
+
+    def _evict_share_draft(self, did: str) -> None:
+        item = self._moments_share_drafts.pop(did, None)
+        if item is not None:
+            task = item.pop("_coverTask", None)
+            if isinstance(task, asyncio.Task) and not task.done():
+                task.cancel()
+            self._moments_share_draft_bytes = max(
+                0, getattr(self, "_moments_share_draft_bytes", 0) - self._share_draft_byte_size(item),
+            )
+
     def _prune_share_drafts(self) -> None:
         now = time.monotonic()
         for did, item in list(self._moments_share_drafts.items()):
             if now - float(item.get("createdAt") or 0) > _MOMENT_SHARE_DRAFT_TTL:
-                self._moments_share_drafts.pop(did, None)
-        while len(self._moments_share_drafts) > _MOMENT_SHARE_DRAFT_MAX:
-            self._moments_share_drafts.popitem(last=False)
+                self._evict_share_draft(did)
+        total_bytes = sum(self._share_draft_byte_size(d) for d in self._moments_share_drafts.values())
+        self._moments_share_draft_bytes = total_bytes
+        while (
+            len(self._moments_share_drafts) > _MOMENT_SHARE_DRAFT_MAX
+            or self._moments_share_draft_bytes > _MOMENT_SHARE_DRAFT_MAX_BYTES
+        ):
+            oldest_did = next(iter(self._moments_share_drafts))
+            self._evict_share_draft(oldest_did)
 
     def _get_share_draft(self, did: str) -> dict | None:
         if not did:
@@ -416,10 +503,20 @@ class MomentsWebMixin:
         if draft is None:
             return None
         if time.monotonic() - float(draft.get("createdAt") or 0) > _MOMENT_SHARE_DRAFT_TTL:
-            self._moments_share_drafts.pop(did, None)
+            self._evict_share_draft(did)
             return None
         self._moments_share_drafts.move_to_end(did)
         return draft
+
+    async def _ensure_share_draft_cover_ready(self, draft: dict | None) -> None:
+        if draft is None:
+            return
+        task = draft.get("_coverTask")
+        if isinstance(task, asyncio.Task):
+            try:
+                await asyncio.shield(task)
+            except Exception:
+                pass
 
     def create_moments_share_draft(
         self,
@@ -440,11 +537,23 @@ class MomentsWebMixin:
         did = secrets.token_hex(8)
         raw_cover: bytes | None = None
         clean_mime = ""
+        pending_cover: bytes | None = None
         if cover_bytes:
-            prep = _prepare_moment_image_upload(cover_bytes, "cover.jpg", cover_mime or "image/jpeg")
-            if prep is not None:
-                raw_cover, _, clean_mime = prep
-        self._moments_share_drafts[did] = {
+            if cover_bytes[:3] == b"\xff\xd8\xff":
+                raw_cover, clean_mime = cover_bytes, "image/jpeg"
+            elif cover_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+                raw_cover, clean_mime = cover_bytes, "image/png"
+            elif cover_bytes[:2] == b"BM":
+                raw_cover, clean_mime = cover_bytes, "image/bmp"
+            else:
+                try:
+                    asyncio.get_running_loop()
+                    pending_cover = cover_bytes
+                except RuntimeError:
+                    prep = _prepare_moment_image_upload(cover_bytes, "cover.jpg", cover_mime or "image/jpeg")
+                    if prep is not None:
+                        raw_cover, _, clean_mime = prep
+        draft: dict[str, Any] = {
             "id": did,
             "kind": share_kind,
             "url": clean_url,
@@ -457,6 +566,29 @@ class MomentsWebMixin:
             "autoResolve": bool(auto_resolve),
             "createdAt": time.monotonic(),
         }
+        if pending_cover is not None:
+            draft["coverRaw"] = pending_cover
+
+            async def _prep_cover(raw_in: bytes = pending_cover, mime_in: str = cover_mime or "image/jpeg") -> None:
+                try:
+                    prep = await stickers.run_in_media_executor(
+                        _prepare_moment_image_upload, raw_in, "cover.jpg", mime_in,
+                    )
+                    if prep is not None:
+                        out_bytes, _, out_mime = prep
+                        draft["coverBytes"] = out_bytes
+                        draft["coverMime"] = out_mime
+                finally:
+                    draft.pop("coverRaw", None)
+                    draft.pop("_coverTask", None)
+                    self._prune_share_drafts()
+
+            task = asyncio.create_task(_prep_cover())
+            draft["_coverTask"] = task
+            self._tasks.add(task)
+            task.add_done_callback(lambda t: self._tasks.discard(t))
+        self._moments_share_drafts[did] = draft
+        self._prune_share_drafts()
         return did
 
     def moments_share_link(self, draft_id: str) -> str:
@@ -600,7 +732,6 @@ class MomentsWebMixin:
         return None
 
     def _moments_shell(self, eid: str, *, sig: str = "") -> web.Response:
-        nonce = secrets.token_urlsafe(12)
         resolved = self._resolve_moments_entry(eid)
         safe_eid = eid if resolved is not None else ""
         init_author, init_mid = resolved if resolved is not None else ("", "")
@@ -608,7 +739,8 @@ class MomentsWebMixin:
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         if safe_eid and not init_mid and (not init_author or (self_id and init_author == self_id)):
             self._prewarm_own_hero()
-        cfg = json.dumps(
+        return render_miniapp_shell(
+            MOMENTS_HTML,
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -617,28 +749,7 @@ class MomentsWebMixin:
                 "initialMomentId": init_mid,
                 "initialShareDraftId": init_share_draft,
             },
-            ensure_ascii=False,
-        ).replace("<", "\\u003c").replace(">", "\\u003e")
-        body = MOMENTS_HTML.replace("__NONCE__", nonce).replace("__CFG__", cfg)
-        return web.Response(
-            text=body,
-            content_type="text/html",
-            charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; "
-                    f"script-src 'nonce-{nonce}' 'self'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self'; "
-                    "img-src 'self' data: blob:; "
-                    "media-src 'self' blob:; "
-                    "base-uri 'none'; "
-                    "form-action 'none'"
-                ),
-            },
+            allow_media=True,
         )
 
     async def _moments_page(self, request: web.Request) -> web.Response:
@@ -653,7 +764,7 @@ class MomentsWebMixin:
         if init_data:
             uid = verify_init_data(init_data, bot_token)
             if uid is not None:
-                if self.bridge.owner_id and uid != self.bridge.owner_id:
+                if not self.bridge.owner_id or uid != self.bridge.owner_id:
                     return "只有桥接账号本人可以浏览朋友圈"
                 return ""
             if not (ticket and verify_handoff_ticket(ticket, f"m:{eid}", bot_token)) and not (
@@ -716,15 +827,13 @@ class MomentsWebMixin:
 
     def _stable_moments_ticket(self, eid: str, incoming: str = "") -> str:
         """Keep Moments media URLs cache-stable across reloads/actions within a 10-minute bucket."""
-        bot_token = self.bridge.cfg.telegram.bot_token
-        token = f"m:{eid}"
-        now = time.time()
-        if incoming and verify_handoff_ticket(incoming, token, bot_token, now=now):
-            exp_s, _, _ = incoming.partition(".")
-            if exp_s.isdigit() and int(exp_s) - now >= _MOMENTS_TICKET_MIN_REMAIN:
-                return incoming
-        bucket_now = float((int(now) // _MOMENTS_TICKET_BUCKET_SECS) * _MOMENTS_TICKET_BUCKET_SECS)
-        return make_handoff_ticket(token, bot_token, ttl=1800.0, now=bucket_now)
+        return make_stable_handoff_ticket(
+            f"m:{eid}",
+            self.bridge.cfg.telegram.bot_token,
+            incoming,
+            bucket_secs=_MOMENTS_TICKET_BUCKET_SECS,
+            min_remain=_MOMENTS_TICKET_MIN_REMAIN,
+        )
 
     def _get_cached_moment_media(self, key: tuple[str, int, str]) -> tuple[bytes, str, str] | None:
         entry = self._moments_media_cache.get(key)
@@ -922,9 +1031,39 @@ class MomentsWebMixin:
         if self._bg_prewarm_enabled and posts and getattr(self.bridge, "wx_ready", False):
             self._spawn(self.prewarm_moments_media(posts, single_post=single_post))
 
+    async def _resolve_moment_name(
+        self,
+        name_cache: dict[str, str | asyncio.Task[str]] | None,
+        uid: str | None,
+        fallback: str | None = None,
+    ) -> str:
+        """Singleflight-deduplicated person name lookup shared across concurrent Moments enrichment."""
+        uid_s = str(uid or "").strip()
+        if name_cache is None or not uid_s:
+            return await self.bridge._moment_person_name(uid, fallback)
+        hit = name_cache.get(uid_s)
+        if isinstance(hit, str):
+            return hit
+        if isinstance(hit, asyncio.Task):
+            return await asyncio.shield(hit)
+
+        async def _fetch() -> str:
+            try:
+                resolved = await self.bridge._moment_person_name(uid_s, fallback)
+            except Exception:
+                if name_cache.get(uid_s) is task:
+                    name_cache.pop(uid_s, None)
+                raise
+            name_cache[uid_s] = resolved
+            return resolved
+
+        task: asyncio.Task[str] = asyncio.create_task(_fetch())
+        name_cache[uid_s] = task
+        return await asyncio.shield(task)
+
     async def _enrich_moment_for_web(
         self, post: dict, eid: str, ticket: str, seen_uids: set[str], seen_pids: set[str],
-        *, name_cache: dict[str, str] | None = None,
+        *, name_cache: dict[str, str | asyncio.Task[str]] | None = None,
     ) -> dict:
         pid = str(post.get("id") or "")
         deleted = bool(post.get("deleted"))
@@ -934,14 +1073,38 @@ class MomentsWebMixin:
         if author_id:
             seen_uids.add(author_id)
 
+        cache: dict[str, str | asyncio.Task[str]] = name_cache if name_cache is not None else {}
+
+        # Pre-collect unique user IDs (author + likes + comments + replyTo) and resolve concurrently.
+        pending_lookups: dict[str, str | None] = {}
+
+        def _queue_uid(uid: str, fb: object = None) -> None:
+            if not uid:
+                return
+            seen_uids.add(uid)
+            if uid not in pending_lookups:
+                pending_lookups[uid] = str(fb) if fb else None
+            elif not pending_lookups[uid] and fb:
+                pending_lookups[uid] = str(fb)
+
+        _queue_uid(author_id, post.get("authorName"))
+        raw_likes = [lk for lk in (post.get("likes") or []) if isinstance(lk, dict)]
+        for lk in raw_likes:
+            _queue_uid(str(lk.get("user") or "").strip(), lk.get("name"))
+        raw_comments = [cm for cm in (post.get("comments") or []) if isinstance(cm, dict)]
+        for cm in raw_comments:
+            _queue_uid(str(cm.get("user") or "").strip(), cm.get("name"))
+            rt = cm.get("replyTo") if isinstance(cm.get("replyTo"), dict) else None
+            if rt:
+                _queue_uid(str(rt.get("user") or "").strip())
+
+        if pending_lookups:
+            await asyncio.gather(*(
+                self._resolve_moment_name(cache, u, fb) for u, fb in pending_lookups.items()
+            ))
+
         async def _name(uid: str | None, fallback: str | None = None) -> str:
-            uid_s = str(uid or "").strip()
-            if name_cache is not None and uid_s and uid_s in name_cache:
-                return name_cache[uid_s]
-            resolved = await self.bridge._moment_person_name(uid, fallback)
-            if name_cache is not None and uid_s:
-                name_cache[uid_s] = resolved
-            return resolved
+            return await self._resolve_moment_name(cache, uid, fallback)
 
         author_name = await _name(author_id, post.get("authorName"))
         avatar_url = (
@@ -1003,27 +1166,17 @@ class MomentsWebMixin:
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
 
         likes_out: list[dict] = []
-        for lk in post.get("likes") or []:
-            if not isinstance(lk, dict):
-                continue
+        for lk in raw_likes:
             lu = str(lk.get("user") or "").strip()
-            if lu:
-                seen_uids.add(lu)
             likes_out.append({"user": lu, "name": await _name(lu, lk.get("name"))})
 
         comments_out: list[dict] = []
-        for cm in post.get("comments") or []:
-            if not isinstance(cm, dict):
-                continue
+        for cm in raw_comments:
             cid = str(cm.get("id") or "").strip()
             cu = str(cm.get("user") or "").strip()
-            if cu:
-                seen_uids.add(cu)
             rt = cm.get("replyTo") if isinstance(cm.get("replyTo"), dict) else None
             rt_user = str(rt.get("user") or "").strip() if rt else ""
             rt_id = str(rt.get("id") or "").strip() if rt else ""
-            if rt_user:
-                seen_uids.add(rt_user)
             rt_name = await _name(rt_user) if rt_user else ""
             is_own = bool(self_id and cu == self_id)
             can_delete = bool(is_own and cid.isdigit() and int(cid) > 0)
@@ -1069,7 +1222,14 @@ class MomentsWebMixin:
         }
 
     async def _enrich_notice_for_web(
-        self, notice: dict, eid: str, ticket: str, seen_uids: set[str], seen_pids: set[str],
+        self,
+        notice: dict,
+        eid: str,
+        ticket: str,
+        seen_uids: set[str],
+        seen_pids: set[str],
+        *,
+        name_cache: dict[str, str | asyncio.Task[str]] | None = None,
     ) -> dict:
         nid = str(notice.get("id") or "").strip()
         mid = str(notice.get("momentId") or "").strip()
@@ -1078,13 +1238,19 @@ class MomentsWebMixin:
         frm = str(notice.get("from") or "").strip()
         if frm:
             seen_uids.add(frm)
-        from_name = await self.bridge._moment_person_name(frm, notice.get("fromName"))
         rt = notice.get("replyTo") if isinstance(notice.get("replyTo"), dict) else None
         rt_user = str(rt.get("user") or "").strip() if rt else ""
         rt_id = str(rt.get("id") or "").strip() if rt else ""
         if rt_user:
             seen_uids.add(rt_user)
-        rt_name = await self.bridge._moment_person_name(rt_user) if rt_user else ""
+        if rt_user:
+            from_name, rt_name = await asyncio.gather(
+                self._resolve_moment_name(name_cache, frm, notice.get("fromName")),
+                self._resolve_moment_name(name_cache, rt_user),
+            )
+        else:
+            from_name = await self._resolve_moment_name(name_cache, frm, notice.get("fromName"))
+            rt_name = ""
         avatar_url = (
             self._append_avatar_ver(
                 f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(frm, safe='')}?ticket={quote(ticket, safe='')}",
@@ -1112,12 +1278,9 @@ class MomentsWebMixin:
 
     async def _moments_data(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
-        try:
-            payload = await request.json()
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload, err_resp = await read_json_payload(request, max_bytes=_MOMENTS_JSON_MAX_BYTES)
+        if err_resp is not None:
+            return err_resp
         err = self._authorize_moments(
             eid,
             init_data=str(payload.get("initData") or ""),
@@ -1432,7 +1595,8 @@ class MomentsWebMixin:
                     cover_obj: dict | None = None
                     cover_src = str(raw_content.get("coverSource") or "").strip()
                     cover_did = str(raw_content.get("coverDraftId") or "").strip()
-                    cover_url = _safe_http_url(raw_content.get("coverUrl"))
+                    raw_cover_url = str(raw_content.get("coverUrl") or "").strip()
+                    cover_url = _safe_http_url(raw_cover_url)
                     if cover_src:
                         if cover_src not in allowed_ups:
                             return web.json_response(
@@ -1443,6 +1607,7 @@ class MomentsWebMixin:
                         cover_obj = {"source": cover_src}
                     elif cover_did:
                         draft = self._get_share_draft(cover_did)
+                        await self._ensure_share_draft_cover_ready(draft)
                         if draft is not None and draft.get("coverBytes"):
                             up_media = Media(
                                 data=draft["coverBytes"],
@@ -1457,8 +1622,17 @@ class MomentsWebMixin:
                                     status=502, headers={"Cache-Control": "no-store"},
                                 )
                             cover_obj = {"source": up_id}
-                    elif cover_url:
-                        cover_obj = {"url": cover_url}
+                    elif raw_cover_url:
+                        proxy = str(getattr(self.bridge.cfg.bridge, "article_proxy", "") or "").strip()
+                        clean_cover_url, cover_err = await _validate_public_url(
+                            cover_url or raw_cover_url, via_proxy=bool(proxy),
+                        )
+                        if cover_err:
+                            return web.json_response(
+                                {"error": cover_err},
+                                status=400, headers={"Cache-Control": "no-store"},
+                            )
+                        cover_obj = {"url": clean_cover_url}
 
                     content_out = {
                         "kind": ckind,
@@ -1626,10 +1800,13 @@ class MomentsWebMixin:
                 n_page = await self.bridge.wx.moment_notices(
                     unread=unread_only, before=before, limit=n_limit,
                 )
-                n_items = [
-                    await self._enrich_notice_for_web(n, eid, ticket, seen_uids, seen_pids)
+                notice_name_cache: dict[str, str | asyncio.Task[str]] = {}
+                n_items = list(await asyncio.gather(*(
+                    self._enrich_notice_for_web(
+                        n, eid, ticket, seen_uids, seen_pids, name_cache=notice_name_cache,
+                    )
                     for n in (n_page.get("items") or [])
-                ]
+                )))
                 self._note_moments_allowed(eid, seen_uids, seen_pids)
                 return web.json_response(
                     {
@@ -1713,6 +1890,7 @@ class MomentsWebMixin:
             share_draft_out = None
             if not before and eid.startswith("s_"):
                 if draft_obj := self._get_share_draft(eid[2:]):
+                    await self._ensure_share_draft_cover_ready(draft_obj)
                     share_draft_out = self._serialize_share_draft(draft_obj, eid, ticket)
 
             self._note_moments_allowed(eid, seen_uids, seen_pids)
@@ -1784,102 +1962,107 @@ class MomentsWebMixin:
         tmp_fp = None
         total = 0
         head = bytearray()
-        try:
-            async for chunk in request.content.iter_chunked(256 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
-                    return web.json_response(
-                        {"error": MOMENT_ERRORS["moment_post_media_too_large"]},
-                        status=413, headers={"Cache-Control": "no-store"},
-                    )
-                if len(head) < 32:
-                    head.extend(chunk[: 32 - len(head)])
-                if tmp_fp is None and total > _MOMENT_UPLOAD_MEM_MAX:
-                    fd, path_s = tempfile.mkstemp(prefix="wx_moment_up_")
-                    tmp_path = Path(path_s)
-                    tmp_fp = os.fdopen(fd, "wb")
-                    tmp_fp.write(buf)
-                    buf.clear()
+
+        def _open_spool(initial: bytes) -> tuple[Path, Any]:
+            fd, path_s = tempfile.mkstemp(prefix="wx_moment_up_")
+            fp = os.fdopen(fd, "wb")
+            fp.write(initial)
+            return Path(path_s), fp
+
+        async with self._upload_sem:
+            try:
+                async for chunk in request.content.iter_chunked(256 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return web.json_response(
+                            {"error": MOMENT_ERRORS["moment_post_media_too_large"]},
+                            status=413, headers={"Cache-Control": "no-store"},
+                        )
+                    if len(head) < 32:
+                        head.extend(chunk[: 32 - len(head)])
+                    if tmp_fp is None and total > _MOMENT_UPLOAD_MEM_MAX:
+                        tmp_path, tmp_fp = await asyncio.to_thread(_open_spool, bytes(buf))
+                        buf.clear()
+                    if tmp_fp is not None:
+                        await asyncio.to_thread(tmp_fp.write, chunk)
+                    else:
+                        buf.extend(chunk)
                 if tmp_fp is not None:
-                    tmp_fp.write(chunk)
-                else:
-                    buf.extend(chunk)
-            if tmp_fp is not None:
-                tmp_fp.close()
-                tmp_fp = None
+                    await asyncio.to_thread(tmp_fp.close)
+                    tmp_fp = None
 
-            if total == 0:
-                return web.json_response(
-                    {"error": "上传的文件为空"},
-                    status=400, headers={"Cache-Control": "no-store"},
-                )
-
-            if kind == "image":
-                raw_bytes = tmp_path.read_bytes() if tmp_path is not None else bytes(buf)
-                prep = await stickers.run_in_media_executor(
-                    _prepare_moment_image_upload, raw_bytes, filename, req_mime,
-                )
-                if prep is None:
+                if total == 0:
                     return web.json_response(
-                        {"error": MOMENT_ERRORS["moment_post_media_unsupported"]},
+                        {"error": "上传的文件为空"},
                         status=400, headers={"Cache-Control": "no-store"},
                     )
-                img_bytes, out_name, out_mime = prep
-                if tmp_path is not None:
-                    tmp_path.unlink(missing_ok=True)
-                    tmp_path = None
-                media = Media(data=img_bytes, filename=out_name, mime=out_mime)
-                out_size = len(img_bytes)
-            else:
-                vcheck = _check_moment_video_upload(bytes(head), filename, req_mime)
-                if vcheck is None:
-                    return web.json_response(
-                        {"error": MOMENT_ERRORS["moment_post_media_unsupported"]},
-                        status=400, headers={"Cache-Control": "no-store"},
-                    )
-                out_mime, out_ext = vcheck
-                stem = Path(filename).stem[:60] or "video"
-                out_name = f"{stem}{out_ext}"
-                if tmp_path is not None:
-                    media = Media(path=tmp_path, filename=out_name, mime=out_mime, byte_size=total)
-                else:
-                    media = Media(data=bytes(buf), filename=out_name, mime=out_mime)
-                out_size = total
 
-            up = await self.bridge.wx.upload_media(media)
-            src_id = str(up.get("id") or "").strip()
-            if not src_id:
-                return web.json_response(
-                    {"error": "上传媒体失败，未返回文件 ID"},
-                    status=502, headers={"Cache-Control": "no-store"},
+                if kind == "image":
+                    src_arg: bytes | Path = tmp_path if tmp_path is not None else bytes(buf)
+                    prep = await stickers.run_in_media_executor(
+                        _prepare_moment_image_upload, src_arg, filename, req_mime,
+                    )
+                    if prep is None:
+                        return web.json_response(
+                            {"error": MOMENT_ERRORS["moment_post_media_unsupported"]},
+                            status=400, headers={"Cache-Control": "no-store"},
+                        )
+                    img_bytes, out_name, out_mime = prep
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
+                        tmp_path = None
+                    media = Media(data=img_bytes, filename=out_name, mime=out_mime)
+                    out_size = len(img_bytes)
+                else:
+                    vcheck = _check_moment_video_upload(bytes(head), filename, req_mime)
+                    if vcheck is None:
+                        return web.json_response(
+                            {"error": MOMENT_ERRORS["moment_post_media_unsupported"]},
+                            status=400, headers={"Cache-Control": "no-store"},
+                        )
+                    out_mime, out_ext = vcheck
+                    stem = Path(filename).stem[:60] or "video"
+                    out_name = f"{stem}{out_ext}"
+                    if tmp_path is not None:
+                        media = Media(path=tmp_path, filename=out_name, mime=out_mime, byte_size=total)
+                    else:
+                        media = Media(data=bytes(buf), filename=out_name, mime=out_mime)
+                    out_size = total
+
+                up = await self.bridge.wx.upload_media(media)
+                src_id = str(up.get("id") or "").strip()
+                if not src_id:
+                    return web.json_response(
+                        {"error": "上传媒体失败，未返回文件 ID"},
+                        status=502, headers={"Cache-Control": "no-store"},
+                    )
+                self._note_moments_upload(eid, src_id)
+                ticket = self._stable_moments_ticket(
+                    eid, str(request.headers.get("X-Moments-Ticket") or request.query.get("ticket") or ""),
                 )
-            self._note_moments_upload(eid, src_id)
-            ticket = self._stable_moments_ticket(
-                eid, str(request.headers.get("X-Moments-Ticket") or request.query.get("ticket") or ""),
-            )
-            return web.json_response(
-                {"ticket": ticket, "ok": True, "sourceId": src_id, "kind": kind, "size": out_size},
-                headers={"Cache-Control": "no-store"},
-            )
-        except WeChatError as e:
-            return web.json_response(
-                {"error": _moment_api_error(e)},
-                status=e.status if 400 <= e.status < 600 else 502,
-                headers={"Cache-Control": "no-store"},
-            )
-        finally:
-            if tmp_fp is not None:
-                try:
-                    tmp_fp.close()
-                except Exception:
-                    pass
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "sourceId": src_id, "kind": kind, "size": out_size},
+                    headers={"Cache-Control": "no-store"},
+                )
+            except WeChatError as e:
+                return web.json_response(
+                    {"error": _moment_api_error(e)},
+                    status=e.status if 400 <= e.status < 600 else 502,
+                    headers={"Cache-Control": "no-store"},
+                )
+            finally:
+                if tmp_fp is not None:
+                    try:
+                        await asyncio.to_thread(tmp_fp.close)
+                    except Exception:
+                        pass
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
     def _moments_cover_meta(self, eid: str, ticket: str, cover: object) -> tuple[str, int, str]:
         """Extract `(cover_url, cover_offset, cover_revision)` from an `OwnProfileView.cover` object."""
@@ -2018,14 +2201,7 @@ class MomentsWebMixin:
             return web.Response(status=404, text="not found")
         raw, mime = got
         cache_ctl = "private, max-age=3600, immutable" if ver else "private, max-age=300"
-        return web.Response(
-            body=raw,
-            content_type=mime,
-            headers={
-                "Cache-Control": cache_ctl,
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return cached_binary_response(request, raw, mime, cache_control=cache_ctl)
 
     async def _moments_set_cover(self, request: web.Request) -> web.Response:
         """Upload a new Moments cover photo (`PUT /profile/cover`) from the Moments Mini App."""
@@ -2049,68 +2225,46 @@ class MomentsWebMixin:
                 headers={"Cache-Control": "no-store"},
             )
 
-        offset: float | None = None
-        raw_offset = str(request.query.get("offset") or "").strip()
-        if raw_offset:
-            try:
-                offset = float(raw_offset)
-            except ValueError:
-                offset = math.nan
-            if not math.isfinite(offset) or offset < -1.0 or offset > 1.0:
+        offset, offset_err = parse_cover_offset(str(request.query.get("offset") or ""))
+        if offset_err:
+            return web.json_response(
+                {"error": offset_err},
+                status=400,
+                headers={"Cache-Control": "no-store"},
+            )
+
+        async with self._upload_sem:
+            raw_bytes, read_err = await read_bounded_upload(
+                request,
+                max_bytes=_MOMENT_PROFILE_COVER_MAX_BYTES,
+                too_large_error=MOMENT_ERRORS["image_size_limit"],
+                empty_error="上传的封面图片为空",
+            )
+            if read_err is not None:
+                return read_err
+            assert raw_bytes is not None
+            mime = _sniff_upload_image_mime(raw_bytes)
+            if mime is None:
                 return web.json_response(
-                    {"error": "封面位置偏移参数无效"},
+                    {"error": MOMENT_ERRORS["invalid_own_profile_image"]},
                     status=400,
                     headers={"Cache-Control": "no-store"},
                 )
 
-        cl_hdr = request.headers.get("Content-Length")
-        if cl_hdr and cl_hdr.isdigit() and int(cl_hdr) > _MOMENT_PROFILE_COVER_MAX_BYTES:
-            return web.json_response(
-                {"error": MOMENT_ERRORS["image_size_limit"]},
-                status=413,
-                headers={"Cache-Control": "no-store"},
-            )
-
-        buf = bytearray()
-        async for chunk in request.content.iter_chunked(256 * 1024):
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > _MOMENT_PROFILE_COVER_MAX_BYTES:
+            try:
+                updated = await self.bridge.wx.upload_own_cover(raw_bytes, content_type=mime, offset=offset)
+            except WeChatError as e:
                 return web.json_response(
-                    {"error": MOMENT_ERRORS["image_size_limit"]},
-                    status=413,
+                    {"error": _moment_api_error(e)},
+                    status=e.status if 400 <= e.status < 600 else 502,
                     headers={"Cache-Control": "no-store"},
                 )
-            buf.extend(chunk)
-        if not buf:
-            return web.json_response(
-                {"error": "上传的封面图片为空"},
-                status=400,
-                headers={"Cache-Control": "no-store"},
-            )
-        raw_bytes = bytes(buf)
-        mime = _sniff_cover_upload_mime(raw_bytes)
-        if mime is None:
-            return web.json_response(
-                {"error": MOMENT_ERRORS["invalid_own_profile_image"]},
-                status=400,
-                headers={"Cache-Control": "no-store"},
-            )
-
-        try:
-            updated = await self.bridge.wx.upload_own_cover(raw_bytes, content_type=mime, offset=offset)
-        except WeChatError as e:
-            return web.json_response(
-                {"error": _moment_api_error(e)},
-                status=e.status if 400 <= e.status < 600 else 502,
-                headers={"Cache-Control": "no-store"},
-            )
-        except httpx.HTTPError as e:
-            return web.json_response(
-                {"error": f"更换封面失败：{e}"},
-                status=502,
-                headers={"Cache-Control": "no-store"},
-            )
+            except httpx.HTTPError as e:
+                return web.json_response(
+                    {"error": f"更换封面失败：{e}"},
+                    status=502,
+                    headers={"Cache-Control": "no-store"},
+                )
 
         self._own_cover_cache = None
         ticket = self._stable_moments_ticket(
@@ -2139,15 +2293,14 @@ class MomentsWebMixin:
         if not verify_handoff_ticket(ticket, f"m:{eid}", bot_token):
             return web.Response(status=403, text="forbidden")
         draft = self._get_share_draft(did)
+        await self._ensure_share_draft_cover_ready(draft)
         if draft is None or not draft.get("coverBytes"):
             return web.Response(status=404, text="not found")
-        return web.Response(
-            body=draft["coverBytes"],
-            content_type=draft.get("coverMime") or "image/jpeg",
-            headers={
-                "Cache-Control": "private, max-age=300",
-                "X-Content-Type-Options": "nosniff",
-            },
+        return cached_binary_response(
+            request,
+            draft["coverBytes"],
+            draft.get("coverMime") or "image/jpeg",
+            cache_control="private, max-age=300",
         )
 
     async def _moments_avatar(self, request: web.Request) -> web.Response:
@@ -2168,14 +2321,7 @@ class MomentsWebMixin:
             return web.Response(status=404, text="not found")
         raw, content_type = got
         cache_ctl = "private, max-age=3600, immutable" if (is_own and ver) else "private, max-age=300"
-        return web.Response(
-            body=raw,
-            content_type=content_type,
-            headers={
-                "Cache-Control": cache_ctl,
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+        return cached_binary_response(request, raw, content_type, cache_control=cache_ctl)
 
     async def _proxy_moment_media_stream(
         self, request: web.Request, pid: str, idx: int, variant: str,

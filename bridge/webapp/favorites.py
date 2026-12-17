@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import asyncio
 import io
-import json
 import logging
 import os
 import re
-import secrets
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
@@ -40,17 +38,19 @@ from ..favorites import (
 from ..favorites import _fmt_bytes as _fmt_fav_bytes
 from ..formatting import MEDIA_REASONS
 from ..web import load_text
-from ..wechat import Media, WeChatError, select_streamable_video_asset
+from ..wechat import Media, WeChatError, is_group_id, select_streamable_video_asset
 from .auth import (
     FAVORITES_PREFIX,
     make_favorites_sig,
-    make_handoff_ticket,
+    make_stable_handoff_ticket,
+    read_json_payload,
+    render_miniapp_shell,
     should_sign_inapp_nav,
     verify_favorites_sig,
     verify_handoff_ticket,
     verify_init_data,
 )
-from .media import _content_disposition_attachment, _sniff_web_image_mime
+from .media import _content_disposition_attachment, _sniff_web_image_mime, cached_binary_response
 from .reader import extract_markdown_urls
 
 log = logging.getLogger(__name__)
@@ -85,6 +85,8 @@ _FAV_MEDIA_CACHE_TTL = 600.0
 _FAV_MEDIA_DOWNLOAD_MAX_BYTES = 250 * 1024 * 1024
 _FAV_UPLOAD_MEM_MAX = 4 * 1024 * 1024
 _FAV_TICKET_BUCKET_SEC = 600
+_FAV_TICKET_MIN_REMAIN = 300.0
+_FAV_AVAIL_TYPES_TTL = 60.0
 
 
 def _apply_emojis_to_note_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -170,11 +172,11 @@ class FavoritesWebMixin:
         return None
 
     def _favorites_shell(self, eid: str, *, sig: str = "") -> web.Response:
-        nonce = secrets.token_urlsafe(12)
         resolved = self._resolve_favorites_entry(eid)
         safe_eid = eid if resolved is not None else ""
         init_fid, init_tag, init_type = resolved if resolved is not None else (None, None, "")
-        cfg = json.dumps(
+        return render_miniapp_shell(
+            FAVORITES_HTML,
             {
                 "base": self.prefix,
                 "eid": safe_eid,
@@ -183,28 +185,7 @@ class FavoritesWebMixin:
                 "initialTag": init_tag,
                 "initialType": init_type,
             },
-            ensure_ascii=False,
-        ).replace("<", "\\u003c").replace(">", "\\u003e")
-        body = FAVORITES_HTML.replace("__NONCE__", nonce).replace("__CFG__", cfg)
-        return web.Response(
-            text=body,
-            content_type="text/html",
-            charset="utf-8",
-            headers={
-                "Cache-Control": "no-store",
-                "Referrer-Policy": "no-referrer",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": (
-                    "default-src 'none'; "
-                    f"script-src 'nonce-{nonce}' 'self'; "
-                    "style-src 'unsafe-inline'; "
-                    "connect-src 'self'; "
-                    "img-src 'self' data: blob:; "
-                    "media-src 'self' blob:; "
-                    "base-uri 'none'; "
-                    "form-action 'none'"
-                ),
-            },
+            allow_media=True,
         )
 
     async def _favorites_page(self, request: web.Request) -> web.Response:
@@ -219,7 +200,7 @@ class FavoritesWebMixin:
         if init_data:
             uid = verify_init_data(init_data, bot_token)
             if uid is not None:
-                if self.bridge.owner_id and uid != self.bridge.owner_id:
+                if not self.bridge.owner_id or uid != self.bridge.owner_id:
                     return "只有桥接账号本人可以浏览收藏夹"
                 return ""
             if not (ticket and verify_handoff_ticket(ticket, f"f:{eid}", bot_token)) and not (
@@ -234,12 +215,14 @@ class FavoritesWebMixin:
         return "请从 Telegram 机器人消息中的按钮打开收藏夹"
 
     def _stable_favorites_ticket(self, eid: str, existing: str = "") -> str:
-        """Keep handoff tickets stable across requests so browser-cached thumbnails stay warm."""
-        bot_token = self.bridge.cfg.telegram.bot_token
-        if existing and verify_handoff_ticket(existing, f"f:{eid}", bot_token):
-            return existing
-        bucket = int(time.time() // _FAV_TICKET_BUCKET_SEC) * _FAV_TICKET_BUCKET_SEC
-        return make_handoff_ticket(f"f:{eid}", bot_token, ttl=1800.0, now=bucket)
+        """Keep handoff tickets stable across requests while rotating at least 5 minutes before expiry."""
+        return make_stable_handoff_ticket(
+            f"f:{eid}",
+            self.bridge.cfg.telegram.bot_token,
+            existing,
+            bucket_secs=_FAV_TICKET_BUCKET_SEC,
+            min_remain=_FAV_TICKET_MIN_REMAIN,
+        )
 
     def _note_fav_allowed_item(self, eid: str, fid: int, data_id: str, meta: dict[str, Any]) -> None:
         if not eid or fid <= 0 or not data_id:
@@ -312,6 +295,7 @@ class FavoritesWebMixin:
 
     def _evict_fav_caches(self, fid: int) -> None:
         fid_int = int(fid)
+        self._fav_avail_types_cache = None
         self._fav_note_full_text.pop(fid_int, None)
         for cache in (self._fav_note_summary_cache, self._fav_preview_cache, self._fav_note_html_cache):
             for k in [k for k in cache if k[0] == fid_int]:
@@ -515,6 +499,120 @@ class FavoritesWebMixin:
         await asyncio.gather(*(_fetch_one(fid, upd) for fid, upd in to_fetch))
         return summaries
 
+    async def _resolve_fav_source_cached(
+        self,
+        source: dict | None,
+        *,
+        link_titles: dict[str, str] | None = None,
+        who_cache: dict[str, str | asyncio.Task[str]] | None = None,
+    ) -> str:
+        """Resolve a favorite's source label using pre-warmed link titles and singleflight who-cache."""
+        if link_titles is None and who_cache is None:
+            return await self.bridge._resolve_fav_source(source)
+        if not isinstance(source, dict):
+            return ""
+        from_id = str(source.get("from") or "").strip()
+        chat_id = str(source.get("chat") or "").strip()
+        self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+        lt = link_titles if link_titles is not None else {}
+
+        async def _who_uncached(uid: str) -> str:
+            if not uid:
+                return ""
+            if self_id and uid == self_id:
+                return "我"
+            if uid == "filehelper":
+                return "文件传输助手"
+            if is_group_id(uid):
+                if title := lt.get(uid, ""):
+                    return title[2:].strip() if title.startswith("👥 ") else title
+                try:
+                    th = await self.bridge.wx.thread(uid)
+                    if dname := str(th.get("displayName") or "").strip():
+                        return dname
+                except WeChatError:
+                    pass
+                return uid
+            remark, nick = await self.bridge._contact_names(uid)
+            return remark or nick or uid
+
+        async def _who(uid: str) -> str:
+            if not uid:
+                return ""
+            if who_cache is None:
+                return await _who_uncached(uid)
+            hit = who_cache.get(uid)
+            if isinstance(hit, str):
+                return hit
+            if isinstance(hit, asyncio.Task):
+                return await asyncio.shield(hit)
+
+            async def _run() -> str:
+                try:
+                    res = await _who_uncached(uid)
+                except Exception:
+                    if who_cache.get(uid) is task:
+                        who_cache.pop(uid, None)
+                    raise
+                who_cache[uid] = res
+                return res
+
+            task: asyncio.Task[str] = asyncio.create_task(_run())
+            who_cache[uid] = task
+            return await asyncio.shield(task)
+
+        parts: list[str] = []
+        if from_id and chat_id and chat_id != from_id:
+            who_from, who_chat = await asyncio.gather(_who(from_id), _who(chat_id))
+            if who_from:
+                parts.append(who_from)
+            if who_chat:
+                parts.append(f"群「{who_chat}」")
+        elif from_id:
+            who_from = await _who(from_id)
+            if who_from:
+                parts.append(who_from)
+        elif chat_id:
+            who_chat = await _who(chat_id)
+            if who_chat:
+                parts.append(f"群「{who_chat}」")
+        return " · ".join(parts)
+
+    async def _enrich_fav_items_batch(
+        self,
+        raw_items: list[dict],
+        *,
+        note_summaries: dict[int, str],
+        previews: dict[int, dict[str, Any]],
+        eid: str,
+        ticket: str,
+    ) -> list[dict]:
+        """Enrich a page/search batch concurrently with bounded semaphore & pre-warmed link/name lookups."""
+        if not raw_items:
+            return []
+        try:
+            link_titles = {wx: title for wx, title, _ in self.bridge._link_rows() if title}
+        except Exception:
+            link_titles = {}
+        who_cache: dict[str, str | asyncio.Task[str]] = {}
+        sem = asyncio.Semaphore(6)
+
+        async def _one(it: dict) -> dict:
+            fid = int(it.get("id") or 0)
+            async with sem:
+                return await self._enrich_fav_item(
+                    it,
+                    detail=False,
+                    note_summary=note_summaries.get(fid, ""),
+                    eid=eid,
+                    ticket=ticket,
+                    preview_meta=previews.get(fid),
+                    link_titles=link_titles,
+                    who_cache=who_cache,
+                )
+
+        return list(await asyncio.gather(*(_one(it) for it in raw_items)))
+
     async def _enrich_fav_item(
         self,
         item: dict,
@@ -524,6 +622,8 @@ class FavoritesWebMixin:
         eid: str = "",
         ticket: str = "",
         preview_meta: dict[str, Any] | None = None,
+        link_titles: dict[str, str] | None = None,
+        who_cache: dict[str, str | asyncio.Task[str]] | None = None,
     ) -> dict:
         ftype = str(item.get("type") or "other")
         _, type_label = _fav_type_meta(ftype)
@@ -557,7 +657,9 @@ class FavoritesWebMixin:
         elif ftype == "note" and raw_title and not raw_desc and raw_note_text:
             preview_sub = note_text_display
 
-        src_name = await self.bridge._resolve_fav_source(item.get("source"))
+        src_name = await self._resolve_fav_source_cached(
+            item.get("source"), link_titles=link_titles, who_cache=who_cache,
+        )
         ts = item.get("updatedAt") or item.get("createdAt")
         try:
             upd_ts = int(ts or 0)
@@ -776,21 +878,9 @@ class FavoritesWebMixin:
 
     async def _favorites_data(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]
-        buf = bytearray()
-        async for chunk in request.content.iter_chunked(64 * 1024):
-            if not chunk:
-                continue
-            if len(buf) + len(chunk) > _FAV_JSON_MAX_BYTES:
-                return web.json_response(
-                    {"error": "请求内容过大"}, status=413, headers={"Cache-Control": "no-store"},
-                )
-            buf.extend(chunk)
-        try:
-            payload = json.loads(buf.decode("utf-8")) if buf else {}
-        except Exception:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
+        payload, err_resp = await read_json_payload(request, max_bytes=_FAV_JSON_MAX_BYTES)
+        if err_resp is not None:
+            return err_resp
         init_data = str(payload.get("initData") or "")
         ticket_in = str(payload.get("ticket") or "")
         sig_in = str(payload.get("sig") or "")
@@ -888,19 +978,17 @@ class FavoritesWebMixin:
                 kw = str(payload.get("query") or "").strip().lower()
                 page = await self.bridge.wx.favorites(limit=200)
                 raw_items = page.get("items") or []
-                note_summaries = await self._hydrate_fav_note_summaries(raw_items)
-                previews = await self._hydrate_fav_list_previews(raw_items)
-                enriched_all = [
-                    await self._enrich_fav_item(
-                        it,
-                        detail=False,
-                        note_summary=note_summaries.get(int(it.get("id") or 0), ""),
-                        eid=eid,
-                        ticket=ticket,
-                        preview_meta=previews.get(int(it.get("id") or 0)),
-                    )
-                    for it in raw_items
-                ]
+                note_summaries, previews = await asyncio.gather(
+                    self._hydrate_fav_note_summaries(raw_items),
+                    self._hydrate_fav_list_previews(raw_items),
+                )
+                enriched_all = await self._enrich_fav_items_batch(
+                    raw_items,
+                    note_summaries=note_summaries,
+                    previews=previews,
+                    eid=eid,
+                    ticket=ticket,
+                )
                 if kw:
                     hits = []
                     for it in enriched_all:
@@ -955,6 +1043,7 @@ class FavoritesWebMixin:
                 if used_uploads and eid in self._fav_allowed_uploads:
                     for sid in used_uploads:
                         self._fav_allowed_uploads[eid].pop(sid, None)
+                self._fav_avail_types_cache = None
                 fav_raw = res.get("favorite") if isinstance(res.get("favorite"), dict) else None
                 fid_val = res.get("id")
                 outcome = str(res.get("outcome") or "applied")
@@ -1135,6 +1224,7 @@ class FavoritesWebMixin:
                 ok, desc_msg = _describe_fav_add(res, "新建文字收藏")
                 if not ok:
                     return web.json_response({"error": desc_msg}, status=400, headers={"Cache-Control": "no-store"})
+                self._fav_avail_types_cache = None
                 fav_raw = res.get("favorite") if isinstance(res.get("favorite"), dict) else None
                 enriched = await self._enrich_fav_item(fav_raw, detail=False) if fav_raw else None
                 plain = "已添加到微信收藏" if res.get("outcome") == "applied" else "已提交收藏，下次同步后显示"
@@ -1250,18 +1340,28 @@ class FavoritesWebMixin:
                         },
                         headers={"Cache-Control": "no-store"},
                     )
+                sem = asyncio.Semaphore(4)
+
+                async def _tag_one(fid: int) -> tuple[int, str | None]:
+                    async with sem:
+                        try:
+                            await self.bridge.wx.update_favorite_tags(
+                                fid, add_tags=add_tags or None, remove_tags=remove_tags or None,
+                            )
+                            return fid, None
+                        except WeChatError as e:
+                            return fid, _fav_api_error(e)
+
+                tag_results = await asyncio.gather(*(_tag_one(fid) for fid in fav_ids))
                 updated_ids: list[int] = []
                 failed_count = 0
                 last_err = "批量更新标签失败"
-                for fid in fav_ids:
-                    try:
-                        await self.bridge.wx.update_favorite_tags(
-                            fid, add_tags=add_tags or None, remove_tags=remove_tags or None,
-                        )
+                for fid, err_s in tag_results:
+                    if err_s is None:
                         updated_ids.append(fid)
-                    except WeChatError as e:
+                    else:
                         failed_count += 1
-                        last_err = _fav_api_error(e)
+                        last_err = err_s
                 if not updated_ids and failed_count:
                     return web.json_response({"error": last_err}, status=400, headers={"Cache-Control": "no-store"})
                 tags = await _safe_tags()
@@ -1299,22 +1399,30 @@ class FavoritesWebMixin:
                         break
                 if not fav_ids:
                     return web.json_response({"error": "请选择至少一条有效收藏"}, status=400, headers={"Cache-Control": "no-store"})
+                sem = asyncio.Semaphore(4)
+
+                async def _del_one(fid: int) -> tuple[int, str | None]:
+                    async with sem:
+                        try:
+                            res = await self.bridge.wx.delete_favorite(fid)
+                            ok, desc_msg = _describe_fav_change(res, "删除收藏")
+                            if ok:
+                                self._evict_fav_caches(fid)
+                                return fid, None
+                            return fid, desc_msg
+                        except WeChatError as e:
+                            return fid, _fav_api_error(e)
+
+                del_results = await asyncio.gather(*(_del_one(fid) for fid in fav_ids))
                 deleted_ids: list[int] = []
                 failed_count = 0
                 last_err = "批量删除收藏失败"
-                for fid in fav_ids:
-                    try:
-                        res = await self.bridge.wx.delete_favorite(fid)
-                        ok, desc_msg = _describe_fav_change(res, "删除收藏")
-                        if ok:
-                            self._evict_fav_caches(fid)
-                            deleted_ids.append(fid)
-                        else:
-                            failed_count += 1
-                            last_err = desc_msg
-                    except WeChatError as e:
+                for fid, err_s in del_results:
+                    if err_s is None:
+                        deleted_ids.append(fid)
+                    else:
                         failed_count += 1
-                        last_err = _fav_api_error(e)
+                        last_err = err_s
                 if not deleted_ids and failed_count:
                     return web.json_response({"error": last_err}, status=400, headers={"Cache-Control": "no-store"})
                 tags = await _safe_tags()
@@ -1386,37 +1494,59 @@ class FavoritesWebMixin:
                 )
                 raw_items = page.get("items") or []
 
-            note_summaries = await self._hydrate_fav_note_summaries(raw_items)
-            previews = await self._hydrate_fav_list_previews(raw_items)
-            items = [
-                await self._enrich_fav_item(
-                    it,
-                    detail=False,
-                    note_summary=note_summaries.get(int(it.get("id") or 0), ""),
-                    eid=eid,
-                    ticket=ticket,
-                    preview_meta=previews.get(int(it.get("id") or 0)),
-                )
-                for it in raw_items
-            ]
+            owner_ident = self._directory_identity()
+            cached_avail: list[str] | None = None
+            need_scan = False
+            if cursor is None:
+                if page.get("nextCursor") or ftype or tag_int is not None:
+                    hit = self._fav_avail_types_cache
+                    if hit is not None and hit[0] == owner_ident and (time.monotonic() - hit[2]) < _FAV_AVAIL_TYPES_TTL:
+                        cached_avail = list(hit[1])
+                    else:
+                        need_scan = True
+
+            async def _fetch_avail_scan() -> list[dict] | None:
+                try:
+                    scan_page = await self.bridge.wx.favorites(limit=200)
+                    return scan_page.get("items") or None
+                except WeChatError:
+                    return None
+
+            async def _noop_tags() -> list[dict] | None:
+                return None
+
+            async def _noop_scan() -> list[dict] | None:
+                return None
+
+            note_summaries, previews, tags, scanned_items = await asyncio.gather(
+                self._hydrate_fav_note_summaries(raw_items),
+                self._hydrate_fav_list_previews(raw_items),
+                _safe_tags() if cursor is None else _noop_tags(),
+                _fetch_avail_scan() if need_scan else _noop_scan(),
+            )
+            items = await self._enrich_fav_items_batch(
+                raw_items,
+                note_summaries=note_summaries,
+                previews=previews,
+                eid=eid,
+                ticket=ticket,
+            )
             usage_raw = page.get("usage")
             usage = None
             if isinstance(usage_raw, dict) and usage_raw.get("totalBytes"):
                 used_s = _fmt_fav_bytes(int(usage_raw.get("usedBytes") or 0))
                 tot_s = _fmt_fav_bytes(int(usage_raw.get("totalBytes") or 0))
                 usage = {"text": f"{used_s} / {tot_s}"}
-            tags = await _safe_tags() if cursor is None else None
             avail_types: list[str] | None = None
             if cursor is None:
-                scan_items = raw_items
-                if page.get("nextCursor") or ftype or tag_int is not None:
-                    try:
-                        scan_page = await self.bridge.wx.favorites(limit=200)
-                        scan_items = scan_page.get("items") or raw_items
-                    except WeChatError:
-                        scan_items = raw_items
-                avail_set = {cid for it in scan_items if (cid := _fav_cat_id(it.get("type")))}
-                avail_types = [c for c in _FAV_CAT_ORDER if c in avail_set]
+                if cached_avail is not None:
+                    avail_types = cached_avail
+                else:
+                    scan_items = scanned_items if scanned_items is not None else raw_items
+                    avail_set = {cid for it in scan_items if (cid := _fav_cat_id(it.get("type")))}
+                    avail_types = [c for c in _FAV_CAT_ORDER if c in avail_set]
+                    if not need_scan or scanned_items is not None:
+                        self._fav_avail_types_cache = (owner_ident, list(avail_types), time.monotonic())
             resp_body: dict = {
                 "ticket": ticket,
                 "items": items,
@@ -1484,84 +1614,89 @@ class FavoritesWebMixin:
         tmp_path: Path | None = None
         tmp_fp = None
         total = 0
-        try:
-            async for chunk in request.content.iter_chunked(256 * 1024):
-                if not chunk:
-                    continue
-                total += len(chunk)
-                if total > max_bytes:
-                    return web.json_response(
-                        {"error": too_large_msg},
-                        status=413,
-                        headers={"Cache-Control": "no-store", "Connection": "close"},
-                    )
-                if tmp_fp is None and total > _FAV_UPLOAD_MEM_MAX:
-                    fd, path_s = tempfile.mkstemp(prefix="wx_fav_up_")
-                    tmp_path = Path(path_s)
-                    tmp_fp = os.fdopen(fd, "wb")
-                    tmp_fp.write(buf)
-                    buf.clear()
+
+        def _open_spool(initial: bytes) -> tuple[Path, Any]:
+            fd, path_s = tempfile.mkstemp(prefix="wx_fav_up_")
+            fp = os.fdopen(fd, "wb")
+            fp.write(initial)
+            return Path(path_s), fp
+
+        async with self._upload_sem:
+            try:
+                async for chunk in request.content.iter_chunked(256 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > max_bytes:
+                        return web.json_response(
+                            {"error": too_large_msg},
+                            status=413,
+                            headers={"Cache-Control": "no-store", "Connection": "close"},
+                        )
+                    if tmp_fp is None and total > _FAV_UPLOAD_MEM_MAX:
+                        tmp_path, tmp_fp = await asyncio.to_thread(_open_spool, bytes(buf))
+                        buf.clear()
+                    if tmp_fp is not None:
+                        await asyncio.to_thread(tmp_fp.write, chunk)
+                    else:
+                        buf.extend(chunk)
                 if tmp_fp is not None:
-                    tmp_fp.write(chunk)
+                    await asyncio.to_thread(tmp_fp.close)
+                    tmp_fp = None
+
+                if total == 0:
+                    return web.json_response(
+                        {"error": "上传的文件为空"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+
+                if tmp_path is not None:
+                    media = Media(b"", req_mime, filename, path=str(tmp_path))
                 else:
-                    buf.extend(chunk)
-            if tmp_fp is not None:
-                tmp_fp.close()
-                tmp_fp = None
+                    media = Media(bytes(buf), req_mime, filename)
 
-            if total == 0:
+                up = await self.bridge.wx.upload_media(media)
+                src_id = str(up.get("id") or "").strip()
+                if not src_id:
+                    return web.json_response(
+                        {"error": "上传附件失败，未返回文件 ID"},
+                        status=502,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                self._note_fav_allowed_upload(eid, src_id, {"kind": kind, "filename": filename, "size": total})
+                ticket = self._stable_favorites_ticket(
+                    eid, str(request.headers.get("X-Favorites-Ticket") or request.query.get("ticket") or ""),
+                )
                 return web.json_response(
-                    {"error": "上传的文件为空"},
-                    status=400,
+                    {
+                        "ticket": ticket,
+                        "ok": True,
+                        "sourceId": src_id,
+                        "kind": kind,
+                        "filename": filename,
+                        "size": total,
+                        "sizeText": _fmt_fav_bytes(total),
+                    },
                     headers={"Cache-Control": "no-store"},
                 )
-
-            if tmp_path is not None:
-                media = Media(b"", req_mime, filename, path=str(tmp_path))
-            else:
-                media = Media(bytes(buf), req_mime, filename)
-
-            up = await self.bridge.wx.upload_media(media)
-            src_id = str(up.get("id") or "").strip()
-            if not src_id:
+            except WeChatError as e:
                 return web.json_response(
-                    {"error": "上传附件失败，未返回文件 ID"},
-                    status=502,
+                    {"error": _fav_api_error(e)},
+                    status=e.status if 400 <= e.status < 600 else 502,
                     headers={"Cache-Control": "no-store"},
                 )
-            self._note_fav_allowed_upload(eid, src_id, {"kind": kind, "filename": filename, "size": total})
-            ticket = self._stable_favorites_ticket(
-                eid, str(request.headers.get("X-Favorites-Ticket") or request.query.get("ticket") or ""),
-            )
-            return web.json_response(
-                {
-                    "ticket": ticket,
-                    "ok": True,
-                    "sourceId": src_id,
-                    "kind": kind,
-                    "filename": filename,
-                    "size": total,
-                    "sizeText": _fmt_fav_bytes(total),
-                },
-                headers={"Cache-Control": "no-store"},
-            )
-        except WeChatError as e:
-            return web.json_response(
-                {"error": _fav_api_error(e)},
-                status=e.status if 400 <= e.status < 600 else 502,
-                headers={"Cache-Control": "no-store"},
-            )
-        finally:
-            if tmp_fp is not None:
-                try:
-                    tmp_fp.close()
-                except Exception:
-                    pass
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+            finally:
+                if tmp_fp is not None:
+                    try:
+                        await asyncio.to_thread(tmp_fp.close)
+                    except Exception:
+                        pass
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
 
     async def _proxy_fav_stream(
         self,
@@ -1684,16 +1819,17 @@ class FavoritesWebMixin:
                             mime = _sniff_web_image_mime(raw, mime)
                         if cache_key is not None and raw:
                             self._put_cached_fav_media(cache_key, raw, mime, download_name)
-                        headers = {
-                            "Cache-Control": "private, max-age=600",
-                            "X-Content-Type-Options": "nosniff",
-                            "Accept-Ranges": "bytes",
-                        }
-                        if up_etag:
-                            headers["ETag"] = up_etag
+                        extra_hdrs = {"Accept-Ranges": "bytes"}
                         if as_download:
-                            headers["Content-Disposition"] = _content_disposition_attachment(download_name)
-                        return web.Response(body=raw, content_type=mime, headers=headers)
+                            extra_hdrs["Content-Disposition"] = _content_disposition_attachment(download_name)
+                        return cached_binary_response(
+                            request,
+                            raw,
+                            mime,
+                            cache_control="private, max-age=600",
+                            extra_headers=extra_hdrs,
+                            allow_range_skip_304=True,
+                        )
 
                 # Zero-buffer streaming pass-through (videos, files, Range 206, large images)
                 headers = {
@@ -1803,14 +1939,12 @@ class FavoritesWebMixin:
         if cache_key is not None and not range_hdr:
             if cached := self._get_cached_fav_media(cache_key):
                 raw_c, mime_c, name_c = cached
-                headers = {
-                    "Cache-Control": "private, max-age=600",
-                    "X-Content-Type-Options": "nosniff",
-                    "Accept-Ranges": "bytes",
-                }
+                extra_hdrs = {"Accept-Ranges": "bytes"}
                 if as_download:
-                    headers["Content-Disposition"] = _content_disposition_attachment(name_c)
-                return web.Response(body=raw_c, content_type=mime_c, headers=headers)
+                    extra_hdrs["Content-Disposition"] = _content_disposition_attachment(name_c)
+                return cached_binary_response(
+                    request, raw_c, mime_c, cache_control="private, max-age=600", extra_headers=extra_hdrs,
+                )
 
         # Stream uncached Favorites videos on demand via /media/{id}/content
         # without waiting for a full transfer job (and serve cached videos straight from disk).
@@ -1873,14 +2007,12 @@ class FavoritesWebMixin:
                 if cache_key is not None and not range_hdr:
                     if cached := self._get_cached_fav_media(cache_key):
                         raw_c, mime_c, name_c = cached
-                        headers = {
-                            "Cache-Control": "private, max-age=600",
-                            "X-Content-Type-Options": "nosniff",
-                            "Accept-Ranges": "bytes",
-                        }
+                        extra_hdrs = {"Accept-Ranges": "bytes"}
                         if as_download:
-                            headers["Content-Disposition"] = _content_disposition_attachment(name_c)
-                        return web.Response(body=raw_c, content_type=mime_c, headers=headers)
+                            extra_hdrs["Content-Disposition"] = _content_disposition_attachment(name_c)
+                        return cached_binary_response(
+                            request, raw_c, mime_c, cache_control="private, max-age=600", extra_headers=extra_hdrs,
+                        )
                 try:
                     async with self.bridge._media_dl_sem:
                         asset = await self.bridge.wx.ensure_favorite_item_asset(
@@ -1960,14 +2092,12 @@ class FavoritesWebMixin:
         if cache_key is not None and not range_hdr:
             if cached := self._get_cached_fav_media(cache_key):
                 raw_c, mime_c, name_c = cached
-                headers = {
-                    "Cache-Control": "private, max-age=600",
-                    "X-Content-Type-Options": "nosniff",
-                    "Accept-Ranges": "bytes",
-                }
+                extra_hdrs = {"Accept-Ranges": "bytes"}
                 if as_download:
-                    headers["Content-Disposition"] = _content_disposition_attachment(name_c)
-                return web.Response(body=raw_c, content_type=mime_c, headers=headers)
+                    extra_hdrs["Content-Disposition"] = _content_disposition_attachment(name_c)
+                return cached_binary_response(
+                    request, raw_c, mime_c, cache_control="private, max-age=600", extra_headers=extra_hdrs,
+                )
 
         if_range_hdr = (request.headers.get("If-Range") or "").strip() or None
         inm_hdr = None if range_hdr else ((request.headers.get("If-None-Match") or "").strip() or None)

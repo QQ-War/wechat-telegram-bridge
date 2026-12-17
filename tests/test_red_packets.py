@@ -1680,6 +1680,49 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("红包已被领完", html)
         self.assertIn("v.isSender", html)
 
+    async def test_red_packet_stable_ticket_avatar_etag_304_and_413_json(self):
+        mid = "rp_etag_ticket"
+        _, rpid = await self._deliver_rp(mid, server="9599")
+        self.daemon.red_packet_views[mid] = {
+            "messageId": mid,
+            "kind": "lucky_draw",
+            "redPacketStatus": "unopened",
+            "canOpen": True,
+            "canViewDetails": False,
+            "isSender": False,
+            "senderName": "Alice",
+            "senderUsername": "wxid_alice",
+            "wishing": "恭喜发财",
+            "detail": None,
+        }
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect", "initData": owner_init},
+        ) as r1:
+            self.assertEqual(r1.status, 200)
+            d1 = await r1.json()
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", json={"action": "inspect", "ticket": d1["ticket"]},
+        ) as r2:
+            self.assertEqual(r2.status, 200)
+            d2 = await r2.json()
+        self.assertEqual(d1["ticket"], d2["ticket"])
+
+        av_url = f"{self.base}/red-packet/{rpid}/avatar/wxid_alice?ticket={d1['ticket']}"
+        async with self.http.get(av_url) as r_av1:
+            self.assertEqual(r_av1.status, 200)
+            etag = r_av1.headers.get("ETag", "")
+            self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        async with self.http.get(av_url, headers={"If-None-Match": etag}) as r_av2:
+            self.assertEqual(r_av2.status, 304)
+            self.assertEqual(r_av2.headers.get("ETag"), etag)
+
+        big = json.dumps({"ticket": d1["ticket"], "pad": "x" * (70 * 1024)}).encode("utf-8")
+        async with self.http.post(
+            f"{self.base}/red-packet/{rpid}/data", data=big, headers={"Content-Type": "application/json"},
+        ) as r_big:
+            self.assertEqual(r_big.status, 413)
+
 
 if __name__ == "__main__":
     unittest.main()

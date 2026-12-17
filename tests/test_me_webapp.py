@@ -416,6 +416,55 @@ class MeMiniAppServerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(unquote(r.headers["X-Qr-Code-Footer"]), "扫一扫上面的二维码图案，加我为朋友。")
             self.assertEqual(await r.read(), AVATAR)
 
+    async def test_me_auth_future_skew_falsy_owner_gzip_and_etag_304(self):
+        from bridge.webapp.auth import verify_init_data
+
+        # 1) verify_init_data rejects future auth_date skew > 60s
+        now = int(time.time())
+        future_init = _signed_init_data(OWNER, auth_date=now + 120)
+        self.assertIsNone(verify_init_data(future_init, BOT_TOKEN, now=float(now)))
+        within_skew = _signed_init_data(OWNER, auth_date=now + 30)
+        self.assertEqual(verify_init_data(within_skew, BOT_TOKEN, now=float(now)), OWNER)
+
+        # 2) Falsy owner_id rejects initData authentication
+        saved_owner = self.b.owner_id
+        self.b.owner_id = 0
+        try:
+            async with self.http.post(
+                f"{self.base}/me/self/data", json={"initData": _signed_init_data(OWNER)},
+            ) as r:
+                self.assertEqual(r.status, 403)
+        finally:
+            self.b.owner_id = saved_owner
+
+        # 3) Gzip middleware compresses /me/self HTML and CSP includes frame-ancestors
+        async with self.http.get(f"{self.base}/me/self", headers={"Accept-Encoding": "gzip"}) as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(r.headers.get("Content-Encoding"), "gzip")
+            self.assertIn("frame-ancestors 'self' https://web.telegram.org https://*.telegram.org;",
+                          r.headers.get("Content-Security-Policy", ""))
+
+        # 4) /me/self/avatar and /me/self/cover return strong ETag and 304 Not Modified on If-None-Match
+        self.daemon.own_cover = (AVATAR, "image/png")
+        self.daemon.own_profile_override["cover"] = {"available": True, "offset": 0, "revision": "cov-etag-1"}
+        self.b.web_app._own_cover_cache = None
+        async with self.http.post(
+            f"{self.base}/me/self/data", json={"initData": _signed_init_data(OWNER), "refresh": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            data = await r.json()
+        self.assertTrue(data["profile"]["avatarUrl"])
+        self.assertTrue(data["profile"]["coverUrl"])
+        for rel in (data["profile"]["avatarUrl"], data["profile"]["coverUrl"]):
+            url = f"http://127.0.0.1:{self.b.web_app.bound_port}{rel}"
+            async with self.http.get(url) as r1:
+                self.assertEqual(r1.status, 200)
+                etag = r1.headers.get("ETag", "")
+                self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+            async with self.http.get(url, headers={"If-None-Match": etag}) as r2:
+                self.assertEqual(r2.status, 304)
+                self.assertEqual(r2.headers.get("ETag"), etag)
+
 
 class MeBotCommandTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
