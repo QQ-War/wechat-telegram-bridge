@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import io
+import json
 import os
+import random
+import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +22,11 @@ from telethon.tl.alltlobjects import LAYER
 from bridge import core, tgtransfer, wechat
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig, load_config
 from bridge.wechat import Media
+
+
+def _make_payload(size: int, seed: int) -> bytes:
+    """Fast deterministic pseudo-random bytes so tests do not block the event loop building fixtures."""
+    return random.Random(seed).randbytes(size)
 
 
 def _unwrap_request(req):
@@ -206,7 +214,7 @@ class ParallelDownloadTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_same_dc_parallel_download_reassembles_concurrently_and_preserves_init_request(self):
         # 6 chunks of 512 KiB + 12345 trailing bytes = 3,158,073 bytes (> 2 MiB threshold)
-        payload = bytes((i * 31 + (i >> 9)) % 251 for i in range(6 * 512 * 1024 + 12345))
+        payload = _make_payload(6 * 512 * 1024 + 12345, seed=1)
         in_flight = 0
         max_in_flight = 0
         seen_limits: set[int] = set()
@@ -286,7 +294,7 @@ class ParallelDownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(s.connected)
 
     async def test_short_reads_issue_valid_aligned_followup_requests_without_data_loss(self):
-        payload = bytes((i * 17 + 3) % 253 for i in range(4 * 512 * 1024 + 5000))
+        payload = _make_payload(4 * 512 * 1024 + 5000, seed=2)
 
         async def handler(sender, req, meta):
             _assert_valid_get_file_request(req)
@@ -312,7 +320,7 @@ class ParallelDownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(Path(dst).read_bytes(), payload)
 
     async def test_file_reference_expired_refreshes_once_and_completes(self):
-        payload = bytes((i % 200) for i in range(5 * 512 * 1024))
+        payload = _make_payload(5 * 512 * 1024, seed=3)
         valid_ref = b"ref-v2"
 
         async def handler(sender, req, meta):
@@ -396,7 +404,7 @@ class ParallelDownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(s.connected)
 
     async def test_transient_timeout_and_dead_worker_requeue_succeeds(self):
-        payload = bytes((i * 13) % 251 for i in range(6 * 512 * 1024 + 999))
+        payload = _make_payload(6 * 512 * 1024 + 999, seed=4)
         timed_out_once = False
         killed_sender = None
 
@@ -426,6 +434,53 @@ class ParallelDownloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(ok)
             self.assertEqual(Path(dst).read_bytes(), payload)
 
+    async def test_download_shared_flood_wait_pauses_sibling_workers(self):
+        # 8 chunks across 4 workers: chunk 0 raises FloodWaitError; sibling workers claiming later chunks must pause.
+        payload = _make_payload(8 * 512 * 1024 + 111, seed=10)
+        flood_triggered_at: float | None = None
+        post_flood_request_times: list[float] = []
+        sleep_calls: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def tracked_sleep(delay: float):
+            sleep_calls.append(delay)
+            await real_sleep(min(delay, 0.05))
+
+        async def handler(sender, req, meta):
+            nonlocal flood_triggered_at
+            _assert_valid_get_file_request(req)
+            if flood_triggered_at is None and req.offset == 0:
+                flood_triggered_at = time.monotonic()
+                raise errors.FloodWaitError(request=req, capture=1)
+            if flood_triggered_at is not None and req.offset >= 4 * 512 * 1024:
+                post_flood_request_times.append(time.monotonic())
+            await real_sleep(0.005)
+            return types.upload.File(
+                type=types.storage.FileUnknown(),
+                mtime=0,
+                bytes=payload[req.offset:req.offset + req.limit],
+            )
+
+        client = FakeTelegramClient(dc_id=2, handler=handler)
+        msg = _make_doc_message(client, len(payload), dc_id=2)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = os.path.join(tmp, "flood.apk")
+            with self._patch_sender_factory(client), \
+                 mock.patch.object(tgtransfer.asyncio, "sleep", side_effect=tracked_sleep):
+                ok, workers = await tgtransfer.download_document_parallel(client, msg, dst, max_workers=4)
+            self.assertTrue(ok)
+            self.assertEqual(workers, 4)
+            self.assertEqual(Path(dst).read_bytes(), payload)
+
+        # Multiple workers (the flooded worker + siblings) must have slept on the shared flood deadline.
+        self.assertGreaterEqual(len(sleep_calls), 2)
+        self.assertTrue(all(d > 0 for d in sleep_calls))
+        assert flood_triggered_at is not None
+        self.assertTrue(post_flood_request_times)
+        for ts in post_flood_request_times:
+            self.assertGreaterEqual(ts - flood_triggered_at, 0.04)
+
 
 class ParallelUploadTests(unittest.IsolatedAsyncioTestCase):
     def _patch_sender_factory(self, client: FakeTelegramClient):
@@ -437,7 +492,7 @@ class ParallelUploadTests(unittest.IsolatedAsyncioTestCase):
         return mock.patch.object(tgtransfer, "MTProtoSender", side_effect=_factory)
 
     async def test_big_file_parallel_upload_uses_save_big_file_part_concurrently(self):
-        payload = bytes((i * 29 + 7) % 251 for i in range(5 * 512 * 1024 + 3210))
+        payload = _make_payload(5 * 512 * 1024 + 3210, seed=5)
         parts: dict[int, bytes] = {}
         seen_file_ids: set[int] = set()
         seen_totals: set[int] = set()
@@ -480,7 +535,7 @@ class ParallelUploadTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(s.connected)
 
     async def test_medium_file_parallel_upload_uses_save_file_part_with_exact_md5(self):
-        payload = bytes((i * 19 + 5) % 249 for i in range(4 * 512 * 1024 + 4321))
+        payload = _make_payload(4 * 512 * 1024 + 4321, seed=6)
         parts: dict[int, bytes] = {}
 
         async def handler(sender, req, meta):
@@ -526,7 +581,7 @@ class ParallelUploadTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(s.connected)
 
     async def test_upload_requeues_part_when_worker_disconnects_and_preserves_md5(self):
-        payload = bytes((i * 23 + 11) % 251 for i in range(5 * 512 * 1024 + 222))
+        payload = _make_payload(5 * 512 * 1024 + 222, seed=7)
         parts: dict[int, bytes] = {}
         killed_sender = None
 
@@ -551,6 +606,144 @@ class ParallelUploadTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(handle, types.InputFile)
         self.assertEqual(handle.md5_checksum, hashlib.md5(payload).hexdigest())
         self.assertEqual(b"".join(parts[i] for i in range(6)), payload)
+
+    async def test_upload_shared_flood_wait_pauses_sibling_workers_and_preserves_md5(self):
+        payload = _make_payload(8 * 512 * 1024 + 333, seed=11)
+        parts: dict[int, bytes] = {}
+        flood_triggered = False
+        sleep_calls: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def tracked_sleep(delay: float):
+            sleep_calls.append(delay)
+            await real_sleep(min(delay, 0.03))
+
+        async def handler(sender, req, meta):
+            nonlocal flood_triggered
+            assert isinstance(req, functions.upload.SaveFilePartRequest)
+            if not flood_triggered and req.file_part == 0:
+                flood_triggered = True
+                raise errors.FloodWaitError(request=req, capture=1)
+            await real_sleep(0.005)
+            parts[req.file_part] = req.bytes
+            return True
+
+        client = FakeTelegramClient(dc_id=2, handler=handler)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "flood-up.bin")
+            Path(src).write_bytes(payload)
+            with self._patch_sender_factory(client), \
+                 mock.patch.object(tgtransfer.asyncio, "sleep", side_effect=tracked_sleep):
+                handle, workers = await tgtransfer.upload_file_parallel(
+                    client, src, "flood-up.bin", len(payload), max_workers=4,
+                )
+
+        self.assertIsInstance(handle, types.InputFile)
+        self.assertEqual(workers, 4)
+        self.assertEqual(handle.md5_checksum, hashlib.md5(payload).hexdigest())
+        self.assertEqual(b"".join(parts[i] for i in range(9)), payload)
+        self.assertGreaterEqual(len(sleep_calls), 2)
+
+
+def _ws_server_frame(opcode: int, payload: bytes) -> bytes:
+    """Build an unmasked server->client RFC 6455 WebSocket frame."""
+    n = len(payload)
+    head = bytearray([0x80 | opcode])
+    if n < 126:
+        head.append(n)
+    elif n < 65536:
+        head.append(126)
+        head.extend(struct.pack("!H", n))
+    else:
+        head.append(127)
+        head.extend(struct.pack("!Q", n))
+    return bytes(head) + payload
+
+
+class _DummyWriter:
+    def write(self, data: bytes) -> None:
+        pass
+
+    async def drain(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
+class CallsSocketResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bounded_media_queue_drops_oldest_media_but_preserves_control_and_eof(self):
+        reader = asyncio.StreamReader()
+        sock = wechat.CallsSocket(reader, _DummyWriter(), max_media_frames=3)
+
+        # Feed: control1, 5 binary audio frames (seq 1..5), control2, then EOF.
+        reader.feed_data(_ws_server_frame(0x1, json.dumps({"type": "call.state", "seq": "c1"}).encode()))
+        for seq in range(1, 6):
+            frame = wechat.encode_wxcm_frame(1, 1, f"pcm-{seq}".encode(), sequence=seq)
+            reader.feed_data(_ws_server_frame(0x2, frame))
+        reader.feed_data(_ws_server_frame(0x1, json.dumps({"type": "call.state", "seq": "c2"}).encode()))
+        reader.feed_eof()
+
+        sock._reader_task = asyncio.create_task(sock._read_loop())
+        await sock._reader_task
+
+        # Media frames were capped at 3 (oldest 2 dropped), while both control events + EOF remain intact.
+        self.assertEqual(sock._queue.dropped_media_frames, 2)
+        self.assertEqual(sock._queue.media_count, 3)
+
+        received = [ev async for ev in sock.events()]
+        self.assertEqual(
+            [ev["type"] for ev in received],
+            ["call.state", "audio.chunk", "audio.chunk", "audio.chunk", "call.state"],
+        )
+        self.assertEqual(received[0]["seq"], "c1")
+        self.assertEqual([ev["sequence"] for ev in received[1:4]], [3, 4, 5])
+        self.assertEqual(received[4]["seq"], "c2")
+
+    async def test_malformed_json_text_frame_logs_warning_and_keeps_socket_alive(self):
+        reader = asyncio.StreamReader()
+        sock = wechat.CallsSocket(reader, _DummyWriter())
+
+        reader.feed_data(_ws_server_frame(0x1, b"{not valid json"))
+        reader.feed_data(_ws_server_frame(0x1, json.dumps({"type": "call.pong", "ok": True}).encode()))
+        reader.feed_eof()
+
+        with self.assertLogs("wechat", level="WARNING") as logs:
+            sock._reader_task = asyncio.create_task(sock._read_loop())
+            await sock._reader_task
+
+        self.assertTrue(any("malformed call WebSocket text frame" in line for line in logs.output), logs.output)
+        received = [ev async for ev in sock.events()]
+        self.assertEqual(received, [{"type": "call.pong", "ok": True}])
+
+    async def test_connect_enables_tls_for_both_https_and_wss(self):
+        seen_ssl: list[tuple[str, int, bool]] = []
+
+        async def fake_open_connection(host, port, *, ssl=False):
+            seen_ssl.append((host, port, bool(ssl)))
+            raise ConnectionRefusedError("stop after inspecting ssl flag")
+
+        with mock.patch.object(asyncio, "open_connection", side_effect=fake_open_connection):
+            for url in (
+                "wss://example.com/v1/calls/socket",
+                "https://example.com/v1/calls/socket",
+                "ws://127.0.0.1:6174/v1/calls/socket",
+            ):
+                with self.assertRaises(ConnectionRefusedError):
+                    await wechat.CallsSocket.connect(url, "tok")
+
+        self.assertEqual(
+            seen_ssl,
+            [
+                ("example.com", 443, True),
+                ("example.com", 443, True),
+                ("127.0.0.1", 6174, False),
+            ],
+        )
 
 
 class TransferConfigTests(unittest.TestCase):

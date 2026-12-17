@@ -76,7 +76,7 @@ def _wxgf_sample(ffmpeg: str | None, w: int, h: int, frames: int, fps: int, *, m
                                     "gray"))
     assert len(colour) == len(alpha) == frames, (len(colour), len(alpha))
     body = b"".join((len(m).to_bytes(4, "big") + m if mask else b"") + len(c).to_bytes(4, "big") + c
-                    for c, m in zip(colour, alpha))
+                    for c, m in zip(colour, alpha, strict=True))
     return b"wxgf" + bytes([19, 0, 2]) + w.to_bytes(2, "big") + h.to_bytes(2, "big") + bytes(8) + body
 
 

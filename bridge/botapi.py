@@ -12,6 +12,7 @@ import logging
 import mimetypes
 import os
 import shutil
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,48 @@ _UNSET = object()
 _MSG_THREAD_CACHE_MAX = 4096
 _KNOWN_TOPICS_MAX = 4096
 _RETRYABLE_HTTP_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+_ALWAYS_RETRYABLE_HTTP_ERRORS = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.RemoteProtocolError,
+)
+_IDEMPOTENT_BOT_METHODS = frozenset({
+    "getMe",
+    "getChat",
+    "getChatMember",
+    "getFile",
+    "getUpdates",
+    "deleteWebhook",
+    "deleteMessage",
+    "deleteMessages",
+    "editForumTopic",
+    "setChatTitle",
+    "setChatPhoto",
+    "setMyCommands",
+    "setMyDefaultAdministratorRights",
+    "answerCallbackQuery",
+    "sendChatAction",
+})
+
+
+def _is_idempotent_bot_method(method: str) -> bool:
+    return method in _IDEMPOTENT_BOT_METHODS or method.startswith("editMessage")
+
+
+def _write_offset_atomic(path: Path, next_offset: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(str(next_offset))
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.remove(tmp_name)
+        except OSError:
+            pass
+        raise
 
 _SERVICE_MESSAGE_KEYS = frozenset({
     "new_chat_members",
@@ -903,6 +946,8 @@ class BotApiClient:
 
         self._offset_path = Path(state_dir) / "botapi.offset" if state_dir is not None else None
         self._offset: int | None = self._load_offset()
+        self._persisted_offset: int | None = self._offset
+        self._offset_lock = asyncio.Lock()
 
         self._handlers: list[tuple[Callable, Any]] = []
         self._handler_tasks: set[asyncio.Task] = set()
@@ -922,9 +967,23 @@ class BotApiClient:
         if self._offset_path is None:
             return
         try:
-            self._offset_path.write_text(str(next_offset), encoding="utf-8")
+            _write_offset_atomic(self._offset_path, next_offset)
+            self._persisted_offset = next_offset
         except OSError:
             pass
+
+    async def _flush_offset(self) -> None:
+        if self._offset_path is None or self._offset is None or self._offset == self._persisted_offset:
+            return
+        async with self._offset_lock:
+            target = self._offset
+            if target is None or target == self._persisted_offset:
+                return
+            try:
+                await asyncio.to_thread(_write_offset_atomic, self._offset_path, target)
+                self._persisted_offset = target
+            except OSError:
+                pass
 
     def _remember_topic(self, chat_id: int, topic_id: int) -> None:
         key = (int(chat_id), int(topic_id))
@@ -962,18 +1021,30 @@ class BotApiClient:
             req_kw["timeout"] = timeout
 
         for attempt in range(3):
-            if files is not None:
-                for _, ftuple in files.items():
-                    fp = ftuple[1] if isinstance(ftuple, tuple) and len(ftuple) >= 2 else None
-                    if hasattr(fp, "seek"):
-                        try:
-                            fp.seek(0)
-                        except OSError:
-                            pass
-                resp = await http.post(url, data=_encode_multipart_fields(data or {}), files=files, **req_kw)
-            else:
-                clean_json = {k: v for k, v in (json_body or {}).items() if v is not None}
-                resp = await http.post(url, json=clean_json, **req_kw)
+            try:
+                if files is not None:
+                    for _, ftuple in files.items():
+                        fp = ftuple[1] if isinstance(ftuple, tuple) and len(ftuple) >= 2 else None
+                        if hasattr(fp, "seek"):
+                            try:
+                                fp.seek(0)
+                            except OSError:
+                                pass
+                    resp = await http.post(url, data=_encode_multipart_fields(data or {}), files=files, **req_kw)
+                else:
+                    clean_json = {k: v for k, v in (json_body or {}).items() if v is not None}
+                    resp = await http.post(url, json=clean_json, **req_kw)
+            except _RETRYABLE_HTTP_ERRORS as exc:
+                can_retry = isinstance(exc, _ALWAYS_RETRYABLE_HTTP_ERRORS) or _is_idempotent_bot_method(method)
+                if attempt < 2 and can_retry:
+                    delay = 0.5 * (attempt + 1)
+                    log.warning(
+                        "Telegram Bot API %s transient %s (%s); retrying in %.1fs (%d/2)",
+                        method, type(exc).__name__, exc, delay, attempt + 1,
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
 
             try:
                 payload = resp.json()
@@ -1038,6 +1109,7 @@ class BotApiClient:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._handler_tasks.clear()
+        await self._flush_offset()
         if self._http is not None and not self._external_http:
             http, self._http = self._http, None
             await http.aclose()
@@ -1080,7 +1152,9 @@ class BotApiClient:
         if isinstance(file, (bytes, bytearray)):
             data = bytes(file)
         elif isinstance(file, (str, os.PathLike)):
-            data = Path(file).read_bytes()
+            data = await asyncio.to_thread(Path(file).read_bytes)
+        elif isinstance(file, io.IOBase) and not isinstance(file, io.BytesIO):
+            data = await asyncio.to_thread(file.read)
         else:
             data = file.read()
         return _UploadedBlob(data=data, name=file_name or "file.bin")
@@ -1613,11 +1687,11 @@ class BotApiClient:
             return None
 
         # Self-hosted `telegram-bot-api --local` returns an absolute path on disk.
-        if not self._is_official_api and os.path.isabs(file_path) and os.path.isfile(file_path):
+        if not self._is_official_api and os.path.isabs(file_path) and await asyncio.to_thread(os.path.isfile, file_path):
             if file is bytes:
-                return Path(file_path).read_bytes()
+                return await asyncio.to_thread(Path(file_path).read_bytes)
             dst = os.fspath(file)
-            shutil.copyfile(file_path, dst)
+            await asyncio.to_thread(shutil.copyfile, file_path, dst)
             return dst
 
         url = self._file_prefix + file_path.lstrip("/")
@@ -1633,13 +1707,16 @@ class BotApiClient:
             return buf.getvalue()
 
         dst = os.fspath(file)
-        with open(dst, "wb") as fp:
+        fp = await asyncio.to_thread(open, dst, "wb")
+        try:
             async with http.stream("GET", url, timeout=httpx.Timeout(600.0, connect=15.0)) as r:
                 if r.status_code >= 400:
                     await r.aread()
                     raise errors.RPCError(request=None, message=f"File download HTTP {r.status_code}", code=r.status_code)
                 async for chunk in r.aiter_bytes():
-                    fp.write(chunk)
+                    await asyncio.to_thread(fp.write, chunk)
+        finally:
+            await asyncio.to_thread(fp.close)
         return dst
 
     # ======================================================================
@@ -1774,13 +1851,16 @@ class BotApiClient:
             if not isinstance(updates, list):
                 await asyncio.sleep(0)
                 continue
-            for upd in updates:
-                if not isinstance(upd, dict):
-                    continue
-                uid = upd.get("update_id")
-                if isinstance(uid, int):
-                    if self._offset is not None and uid < self._offset:
+            try:
+                for upd in updates:
+                    if not isinstance(upd, dict):
                         continue
-                    self._save_offset(uid + 1)
-                await self.process_update(upd)
+                    uid = upd.get("update_id")
+                    if isinstance(uid, int):
+                        if self._offset is not None and uid < self._offset:
+                            continue
+                        self._offset = uid + 1
+                    await self.process_update(upd)
+            finally:
+                await self._flush_offset()
             await asyncio.sleep(0)

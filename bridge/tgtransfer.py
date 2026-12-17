@@ -16,8 +16,11 @@ import copy
 import hashlib
 import logging
 import os
+import threading
+import time
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 from telethon import errors, functions, helpers, types
 from telethon.network.mtprotosender import MTProtoSender
@@ -233,6 +236,402 @@ def _remove_quietly(path: str) -> None:
         pass
 
 
+def _file_size_if_exists(path: str) -> int | None:
+    if not os.path.isfile(path):
+        return None
+    return os.path.getsize(path)
+
+
+def _write_chunk(fp, io_lock: threading.Lock, offset: int, data: bytes) -> None:
+    with io_lock:
+        fp.seek(offset)
+        fp.write(data)
+
+
+def _read_and_hash_part(
+    fp,
+    io_lock: threading.Lock,
+    part_idx: int,
+    hash_md5: Any,
+    md5_state: list[Any],
+) -> bytes:
+    with io_lock:
+        fp.seek(part_idx * CHUNK_SIZE)
+        data = fp.read(CHUNK_SIZE)
+        if hash_md5 is not None and data:
+            next_md5, pending_md5 = md5_state
+            if part_idx == next_md5:
+                hash_md5.update(data)
+                next_md5 += 1
+                while next_md5 in pending_md5:
+                    hash_md5.update(pending_md5.pop(next_md5))
+                    next_md5 += 1
+                md5_state[0] = next_md5
+            else:
+                pending_md5[part_idx] = data
+        return data
+
+
+class _FloodCoordinator:
+    """Shared transfer-scoped FloodWait deadline so sibling workers pause together."""
+
+    def __init__(self) -> None:
+        self.flood_until: float = 0.0
+
+    def record_flood(self, seconds: float) -> None:
+        until = time.monotonic() + max(1, seconds)
+        if until > self.flood_until:
+            self.flood_until = until
+
+    async def wait_if_needed(self, is_aborted) -> None:
+        seen_until = 0.0
+        while not is_aborted():
+            until = self.flood_until
+            if until <= seen_until:
+                return
+            remaining = until - time.monotonic()
+            if remaining <= 0:
+                return
+            seen_until = until
+            await asyncio.sleep(remaining)
+
+
+class _DownloadAttempt:
+    def __init__(
+        self,
+        client,
+        msg,
+        doc_id: int,
+        location: types.InputDocumentFileLocation,
+        file_size: int,
+        flood_cap: int,
+        slots: list[_SenderSlot],
+        fp,
+    ) -> None:
+        self.client = client
+        self.msg = msg
+        self.doc_id = doc_id
+        self.location = location
+        self.file_size = file_size
+        self.flood_cap = flood_cap
+        self.slots = slots
+        self.fp = fp
+        self.io_lock = threading.Lock()
+        self.pending: deque[tuple[int, int, int]] = deque(
+            (off, min(CHUNK_SIZE, file_size - off), 0)
+            for off in range(0, file_size, CHUNK_SIZE)
+        )
+        self.cond = asyncio.Condition()
+        self.in_flight = 0
+        self.active_workers = len(slots)
+        self.bytes_written = 0
+        self.fatal: BaseException | None = None
+        self.ref_lock = asyncio.Lock()
+        self.ref_version = 0
+        self.flood = _FloodCoordinator()
+
+    async def _set_fatal(self, exc: BaseException) -> None:
+        async with self.cond:
+            if self.fatal is None:
+                self.fatal = exc
+            self.cond.notify_all()
+
+    async def _refresh_file_ref(self, seen_version: int) -> None:
+        input_chat = getattr(self.msg, "input_chat", None)
+        msg_id = getattr(self.msg, "id", None)
+        if not input_chat or msg_id is None:
+            raise _Fallback("missing_msg_data_for_ref_refresh")
+        async with self.ref_lock:
+            if self.ref_version != seen_version:
+                return
+            refreshed = await self.client.get_messages(input_chat, ids=msg_id)
+            rmedia = getattr(refreshed, "media", None)
+            if not isinstance(rmedia, types.MessageMediaDocument):
+                raise _Fallback("refreshed_media_changed")
+            rdoc = getattr(rmedia, "document", None)
+            if not isinstance(rdoc, types.Document) or rdoc.id != self.doc_id:
+                raise _Fallback("refreshed_doc_changed")
+            self.location.file_reference = rdoc.file_reference
+            self.ref_version += 1
+
+    async def _fetch_range(self, slot: _SenderSlot, start: int, expected: int) -> bytes:
+        out = bytearray()
+        cur = start
+        remaining = expected
+        while remaining > 0:
+            await self.flood.wait_if_needed(lambda: self.fatal is not None)
+            if self.fatal is not None:
+                return b""
+            req_limit = _aligned_sub_limit(cur, CHUNK_SIZE)
+            if req_limit == 0:
+                raise _Fallback(f"unaligned_short_read:{cur}")
+            req = functions.upload.GetFileRequest(location=self.location, offset=cur, limit=req_limit)
+            res = await _call_slot(slot, self.client, req)
+            if isinstance(res, types.upload.FileCdnRedirect):
+                raise _Fallback("cdn_redirect")
+            chunk = getattr(res, "bytes", None)
+            if not chunk:
+                raise _Fallback(f"unexpected_eof:{cur}")
+            if len(chunk) > remaining:
+                raise _Fallback(f"oversized_chunk:{cur}:{len(chunk)}>{remaining}")
+            out.extend(chunk)
+            cur += len(chunk)
+            remaining -= len(chunk)
+        return bytes(out)
+
+    async def _worker(self, slot: _SenderSlot) -> None:
+        try:
+            while True:
+                async with self.cond:
+                    while not self.pending and self.in_flight > 0 and self.fatal is None:
+                        await self.cond.wait()
+                    if self.fatal is not None or not self.pending:
+                        return
+                    offset, expected, attempts = self.pending.popleft()
+                    self.in_flight += 1
+
+                requeue_attempts: int | None = None
+                worker_dead = False
+                try:
+                    while True:
+                        seen_ref = self.ref_version
+                        try:
+                            data = await self._fetch_range(slot, offset, expected)
+                            if self.fatal is None:
+                                await asyncio.to_thread(_write_chunk, self.fp, self.io_lock, offset, data)
+                                self.bytes_written += len(data)
+                            break
+                        except (_Fallback, _MigrateDC) as exc:
+                            await self._set_fatal(exc)
+                            return
+                        except errors.FileMigrateError as exc:
+                            await self._set_fatal(_MigrateDC(exc.new_dc))
+                            return
+                        except (errors.FileReferenceExpiredError, errors.FilerefUpgradeNeededError):
+                            if attempts >= _MAX_CHUNK_RETRIES:
+                                await self._set_fatal(_Fallback("file_ref_expired"))
+                                return
+                            attempts += 1
+                            try:
+                                await self._refresh_file_ref(seen_ref)
+                            except BaseException as exc:
+                                if isinstance(exc, asyncio.CancelledError):
+                                    raise
+                                await self._set_fatal(_Fallback(f"ref_refresh_failed:{exc}"))
+                                return
+                        except _FLOOD_ERRORS as exc:
+                            if exc.seconds > self.flood_cap or attempts >= _MAX_CHUNK_RETRIES:
+                                await self._set_fatal(_Fallback(f"flood_wait:{exc.seconds}"))
+                                return
+                            attempts += 1
+                            self.flood.record_flood(exc.seconds)
+                            await self.flood.wait_if_needed(lambda: self.fatal is not None)
+                        except (*_RETRYABLE_RPC_ERRORS, OSError, ConnectionError) as exc:
+                            attempts += 1
+                            if attempts > _MAX_CHUNK_RETRIES:
+                                await self._set_fatal(_Fallback(f"chunk_retries_exhausted:{type(exc).__name__}"))
+                                return
+                            if not slot.sender.is_connected():
+                                requeue_attempts = attempts
+                                worker_dead = True
+                                break
+                            await asyncio.sleep(min(2.0, 0.5 * attempts))
+                        except BaseException as exc:
+                            if isinstance(exc, asyncio.CancelledError):
+                                raise
+                            await self._set_fatal(_Fallback(f"unexpected:{type(exc).__name__}:{exc}"))
+                            return
+                finally:
+                    async with self.cond:
+                        self.in_flight -= 1
+                        if requeue_attempts is not None:
+                            self.pending.append((offset, expected, requeue_attempts))
+                        if worker_dead:
+                            self.active_workers -= 1
+                            if self.active_workers == 0 and (self.pending or self.in_flight > 0) and self.fatal is None:
+                                self.fatal = _Fallback("all_workers_disconnected")
+                        if (
+                            self.fatal is not None
+                            or (not self.pending and self.in_flight == 0)
+                            or requeue_attempts is not None
+                        ):
+                            self.cond.notify_all()
+                if worker_dead:
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def run(self) -> None:
+        tasks = [asyncio.create_task(self._worker(slot)) for slot in self.slots]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+
+class _UploadRun:
+    def __init__(
+        self,
+        client,
+        file_id: int,
+        part_count: int,
+        is_big: bool,
+        flood_cap: int,
+        slots: list[_SenderSlot],
+        fp,
+    ) -> None:
+        self.client = client
+        self.file_id = file_id
+        self.part_count = part_count
+        self.is_big = is_big
+        self.flood_cap = flood_cap
+        self.slots = slots
+        self.fp = fp
+        self.io_lock = threading.Lock()
+        self.retry_queue: deque[tuple[int, bytes, int]] = deque()
+        self.next_part = 0
+        self.in_flight = 0
+        self.uploaded_parts = 0
+        self.active_workers = len(slots)
+        self.fatal: BaseException | None = None
+        self.cond = asyncio.Condition()
+        self.hash_md5 = None if is_big else hashlib.md5()
+        self.md5_state: list[Any] = [0, {}]
+        self.flood = _FloodCoordinator()
+
+    async def _set_fatal(self, exc: BaseException) -> None:
+        async with self.cond:
+            if self.fatal is None:
+                self.fatal = exc
+            self.cond.notify_all()
+
+    async def _worker(self, slot: _SenderSlot) -> None:
+        try:
+            while True:
+                async with self.cond:
+                    while (
+                        not self.retry_queue
+                        and self.next_part >= self.part_count
+                        and self.in_flight > 0
+                        and self.fatal is None
+                    ):
+                        await self.cond.wait()
+                    if self.fatal is not None:
+                        return
+                    if self.retry_queue:
+                        part_idx, data, attempts = self.retry_queue.popleft()
+                        need_read = False
+                    elif self.next_part < self.part_count:
+                        part_idx = self.next_part
+                        self.next_part += 1
+                        data = b""
+                        attempts = 0
+                        need_read = True
+                    else:
+                        return
+                    self.in_flight += 1
+
+                requeue_attempts: int | None = None
+                worker_dead = False
+                succeeded = False
+                try:
+                    if need_read:
+                        try:
+                            data = await asyncio.to_thread(
+                                _read_and_hash_part,
+                                self.fp,
+                                self.io_lock,
+                                part_idx,
+                                self.hash_md5,
+                                self.md5_state,
+                            )
+                        except OSError as exc:
+                            await self._set_fatal(_Fallback(f"read_error:{exc}"))
+                            return
+                        if not data or (part_idx < self.part_count - 1 and len(data) != CHUNK_SIZE):
+                            await self._set_fatal(_Fallback(f"unexpected_read_size:{part_idx}:{len(data)}"))
+                            return
+                    req = (
+                        functions.upload.SaveBigFilePartRequest(self.file_id, part_idx, self.part_count, data)
+                        if self.is_big
+                        else functions.upload.SaveFilePartRequest(self.file_id, part_idx, data)
+                    )
+                    while True:
+                        await self.flood.wait_if_needed(lambda: self.fatal is not None)
+                        if self.fatal is not None:
+                            return
+                        try:
+                            ok = await _call_slot(slot, self.client, req)
+                            if not ok:
+                                raise _Fallback(f"part_rejected:{part_idx}")
+                            succeeded = True
+                            break
+                        except _Fallback as exc:
+                            await self._set_fatal(exc)
+                            return
+                        except _FLOOD_ERRORS as exc:
+                            if exc.seconds > self.flood_cap or attempts >= _MAX_CHUNK_RETRIES:
+                                await self._set_fatal(_Fallback(f"flood_wait:{exc.seconds}"))
+                                return
+                            attempts += 1
+                            self.flood.record_flood(exc.seconds)
+                            await self.flood.wait_if_needed(lambda: self.fatal is not None)
+                        except (*_RETRYABLE_RPC_ERRORS, OSError, ConnectionError) as exc:
+                            attempts += 1
+                            if attempts > _MAX_CHUNK_RETRIES:
+                                await self._set_fatal(_Fallback(f"part_retries_exhausted:{type(exc).__name__}"))
+                                return
+                            if not slot.sender.is_connected():
+                                requeue_attempts = attempts
+                                worker_dead = True
+                                break
+                            await asyncio.sleep(min(2.0, 0.5 * attempts))
+                        except BaseException as exc:
+                            if isinstance(exc, asyncio.CancelledError):
+                                raise
+                            await self._set_fatal(_Fallback(f"unexpected:{type(exc).__name__}:{exc}"))
+                            return
+                finally:
+                    async with self.cond:
+                        self.in_flight -= 1
+                        if succeeded:
+                            self.uploaded_parts += 1
+                        if requeue_attempts is not None:
+                            self.retry_queue.append((part_idx, data, requeue_attempts))
+                        if worker_dead:
+                            self.active_workers -= 1
+                            if self.active_workers == 0 and (
+                                self.retry_queue or self.next_part < self.part_count or self.in_flight > 0
+                            ):
+                                if self.fatal is None:
+                                    self.fatal = _Fallback("all_workers_disconnected")
+                        if (
+                            self.fatal is not None
+                            or requeue_attempts is not None
+                            or (not self.retry_queue and self.next_part >= self.part_count and self.in_flight == 0)
+                        ):
+                            self.cond.notify_all()
+                if worker_dead:
+                    return
+        except asyncio.CancelledError:
+            raise
+
+    async def run(self) -> None:
+        tasks = [asyncio.create_task(self._worker(slot)) for slot in self.slots]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+
 async def download_document_parallel(
     client,
     msg,
@@ -276,197 +675,44 @@ async def download_document_parallel(
                 return False, 0
 
             workers_used = len(slots)
-            pending: deque[tuple[int, int, int]] = deque(
-                (off, min(CHUNK_SIZE, file_size - off), 0)
-                for off in range(0, file_size, CHUNK_SIZE)
-            )
-            cond = asyncio.Condition()
-            in_flight = 0
-            active_workers = workers_used
-            bytes_written = 0
-            fatal: BaseException | None = None
-            ref_lock = asyncio.Lock()
-            ref_version = 0
+            fp = await asyncio.to_thread(open, dst, "wb")
+            try:
+                attempt = _DownloadAttempt(
+                    client, msg, doc.id, location, file_size, flood_cap, slots, fp,
+                )
+                await attempt.run()
+                await asyncio.to_thread(fp.flush)
+            finally:
+                await asyncio.to_thread(fp.close)
 
-            async def _refresh_file_ref(seen_version: int) -> None:
-                nonlocal ref_version
-                input_chat = getattr(msg, "input_chat", None)
-                msg_id = getattr(msg, "id", None)
-                if not input_chat or msg_id is None:
-                    raise _Fallback("missing_msg_data_for_ref_refresh")
-                async with ref_lock:
-                    if ref_version != seen_version:
-                        return
-                    refreshed = await client.get_messages(input_chat, ids=msg_id)
-                    rmedia = getattr(refreshed, "media", None)
-                    if not isinstance(rmedia, types.MessageMediaDocument):
-                        raise _Fallback("refreshed_media_changed")
-                    rdoc = getattr(rmedia, "document", None)
-                    if not isinstance(rdoc, types.Document) or rdoc.id != doc.id:
-                        raise _Fallback("refreshed_doc_changed")
-                    location.file_reference = rdoc.file_reference
-                    ref_version += 1
-
-            async def _fetch_range(slot: _SenderSlot, start: int, expected: int) -> bytes:
-                out = bytearray()
-                cur = start
-                remaining = expected
-                while remaining > 0:
-                    req_limit = _aligned_sub_limit(cur, CHUNK_SIZE)
-                    if req_limit == 0:
-                        raise _Fallback(f"unaligned_short_read:{cur}")
-                    req = functions.upload.GetFileRequest(location=location, offset=cur, limit=req_limit)
-                    res = await _call_slot(slot, client, req)
-                    if isinstance(res, types.upload.FileCdnRedirect):
-                        raise _Fallback("cdn_redirect")
-                    chunk = getattr(res, "bytes", None)
-                    if not chunk:
-                        raise _Fallback(f"unexpected_eof:{cur}")
-                    if len(chunk) > remaining:
-                        raise _Fallback(f"oversized_chunk:{cur}:{len(chunk)}>{remaining}")
-                    out.extend(chunk)
-                    cur += len(chunk)
-                    remaining -= len(chunk)
-                return bytes(out)
-
-            with open(dst, "wb") as fp:
-                async def _worker(slot: _SenderSlot) -> None:
-                    nonlocal in_flight, active_workers, bytes_written, fatal
-                    try:
-                        while True:
-                            async with cond:
-                                while not pending and in_flight > 0 and fatal is None:
-                                    await cond.wait()
-                                if fatal is not None or not pending:
-                                    return
-                                offset, expected, attempts = pending.popleft()
-                                in_flight += 1
-
-                            done = False
-                            requeue_attempts: int | None = None
-                            worker_dead = False
-                            try:
-                                while True:
-                                    seen_ref = ref_version
-                                    try:
-                                        data = await _fetch_range(slot, offset, expected)
-                                        if fatal is None:
-                                            fp.seek(offset)
-                                            fp.write(data)
-                                            bytes_written += len(data)
-                                        done = True
-                                        break
-                                    except (_Fallback, _MigrateDC) as exc:
-                                        async with cond:
-                                            if fatal is None:
-                                                fatal = exc
-                                            cond.notify_all()
-                                        return
-                                    except errors.FileMigrateError as exc:
-                                        async with cond:
-                                            if fatal is None:
-                                                fatal = _MigrateDC(exc.new_dc)
-                                            cond.notify_all()
-                                        return
-                                    except (errors.FileReferenceExpiredError, errors.FilerefUpgradeNeededError):
-                                        if attempts >= _MAX_CHUNK_RETRIES:
-                                            async with cond:
-                                                if fatal is None:
-                                                    fatal = _Fallback("file_ref_expired")
-                                                cond.notify_all()
-                                            return
-                                        attempts += 1
-                                        try:
-                                            await _refresh_file_ref(seen_ref)
-                                        except BaseException as exc:
-                                            if isinstance(exc, asyncio.CancelledError):
-                                                raise
-                                            async with cond:
-                                                if fatal is None:
-                                                    fatal = _Fallback(f"ref_refresh_failed:{exc}")
-                                                cond.notify_all()
-                                            return
-                                    except _FLOOD_ERRORS as exc:
-                                        if exc.seconds > flood_cap or attempts >= _MAX_CHUNK_RETRIES:
-                                            async with cond:
-                                                if fatal is None:
-                                                    fatal = _Fallback(f"flood_wait:{exc.seconds}")
-                                                cond.notify_all()
-                                            return
-                                        attempts += 1
-                                        await asyncio.sleep(max(1, exc.seconds))
-                                    except (*_RETRYABLE_RPC_ERRORS, OSError, ConnectionError) as exc:
-                                        attempts += 1
-                                        if attempts > _MAX_CHUNK_RETRIES:
-                                            async with cond:
-                                                if fatal is None:
-                                                    fatal = _Fallback(f"chunk_retries_exhausted:{type(exc).__name__}")
-                                                cond.notify_all()
-                                            return
-                                        if not slot.sender.is_connected():
-                                            requeue_attempts = attempts
-                                            worker_dead = True
-                                            break
-                                        await asyncio.sleep(min(2.0, 0.5 * attempts))
-                                    except BaseException as exc:
-                                        if isinstance(exc, asyncio.CancelledError):
-                                            raise
-                                        async with cond:
-                                            if fatal is None:
-                                                fatal = _Fallback(f"unexpected:{type(exc).__name__}:{exc}")
-                                            cond.notify_all()
-                                        return
-                            finally:
-                                async with cond:
-                                    in_flight -= 1
-                                    if requeue_attempts is not None:
-                                        pending.append((offset, expected, requeue_attempts))
-                                    if worker_dead:
-                                        active_workers -= 1
-                                        if active_workers == 0 and (pending or in_flight > 0) and fatal is None:
-                                            fatal = _Fallback("all_workers_disconnected")
-                                    if fatal is not None or (not pending and in_flight == 0) or requeue_attempts is not None:
-                                        cond.notify_all()
-                            if worker_dead:
-                                return
-                    except asyncio.CancelledError:
-                        raise
-
-                tasks = [asyncio.create_task(_worker(slot)) for slot in slots]
-                try:
-                    await asyncio.gather(*tasks)
-                except BaseException:
-                    for t in tasks:
-                        if not t.done():
-                            t.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    raise
-                fp.flush()
-
-            if isinstance(fatal, _MigrateDC):
-                _remove_quietly(dst)
-                target_dc = fatal.new_dc
+            if isinstance(attempt.fatal, _MigrateDC):
+                await asyncio.to_thread(_remove_quietly, dst)
+                target_dc = attempt.fatal.new_dc
                 continue
-            if fatal is not None:
-                log.info("Parallel Telegram download fell back to stock downloader (%s)", fatal)
-                _remove_quietly(dst)
+            if attempt.fatal is not None:
+                log.info("Parallel Telegram download fell back to stock downloader (%s)", attempt.fatal)
+                await asyncio.to_thread(_remove_quietly, dst)
                 return False, 0
-            if bytes_written != file_size or not os.path.isfile(dst) or os.path.getsize(dst) != file_size:
-                log.info("Parallel Telegram download size mismatch (%d vs %d); falling back", bytes_written, file_size)
-                _remove_quietly(dst)
+            disk_size = await asyncio.to_thread(_file_size_if_exists, dst)
+            if attempt.bytes_written != file_size or disk_size != file_size:
+                log.info(
+                    "Parallel Telegram download size mismatch (%d vs %d); falling back",
+                    attempt.bytes_written, file_size,
+                )
+                await asyncio.to_thread(_remove_quietly, dst)
                 return False, 0
             return True, workers_used
         except asyncio.CancelledError:
-            _remove_quietly(dst)
+            await asyncio.to_thread(_remove_quietly, dst)
             raise
         except Exception as exc:
             log.info("Parallel Telegram download failed (%s); falling back to stock downloader", exc)
-            _remove_quietly(dst)
+            await asyncio.to_thread(_remove_quietly, dst)
             return False, 0
         finally:
             await _close_senders(client, slots, borrowed)
 
-    _remove_quietly(dst)
+    await asyncio.to_thread(_remove_quietly, dst)
     return False, 0
 
 
@@ -503,135 +749,22 @@ async def upload_file_parallel(
             return None, 0
 
         workers_used = len(slots)
-        retry_queue: deque[tuple[int, bytes, int]] = deque()
-        next_part = 0
-        in_flight = 0
-        uploaded_parts = 0
-        active_workers = workers_used
-        fatal: BaseException | None = None
-        cond = asyncio.Condition()
-        hash_md5 = None if is_big else hashlib.md5()
+        fp = await asyncio.to_thread(open, path, "rb")
+        try:
+            run = _UploadRun(client, file_id, part_count, is_big, flood_cap, slots, fp)
+            await run.run()
+        finally:
+            await asyncio.to_thread(fp.close)
 
-        with open(path, "rb") as fp:
-            async def _worker(slot: _SenderSlot) -> None:
-                nonlocal next_part, in_flight, uploaded_parts, active_workers, fatal
-                try:
-                    while True:
-                        async with cond:
-                            while not retry_queue and next_part >= part_count and in_flight > 0 and fatal is None:
-                                await cond.wait()
-                            if fatal is not None:
-                                return
-                            if retry_queue:
-                                part_idx, data, attempts = retry_queue.popleft()
-                            elif next_part < part_count:
-                                part_idx = next_part
-                                next_part += 1
-                                data = fp.read(CHUNK_SIZE)
-                                if not data or (part_idx < part_count - 1 and len(data) != CHUNK_SIZE):
-                                    fatal = _Fallback(f"unexpected_read_size:{part_idx}:{len(data)}")
-                                    cond.notify_all()
-                                    return
-                                if hash_md5 is not None:
-                                    hash_md5.update(data)
-                                attempts = 0
-                            else:
-                                return
-                            in_flight += 1
-
-                        requeue_attempts: int | None = None
-                        worker_dead = False
-                        succeeded = False
-                        try:
-                            req = (
-                                functions.upload.SaveBigFilePartRequest(file_id, part_idx, part_count, data)
-                                if is_big
-                                else functions.upload.SaveFilePartRequest(file_id, part_idx, data)
-                            )
-                            while True:
-                                try:
-                                    ok = await _call_slot(slot, client, req)
-                                    if not ok:
-                                        raise _Fallback(f"part_rejected:{part_idx}")
-                                    succeeded = True
-                                    break
-                                except _Fallback as exc:
-                                    async with cond:
-                                        if fatal is None:
-                                            fatal = exc
-                                        cond.notify_all()
-                                    return
-                                except _FLOOD_ERRORS as exc:
-                                    if exc.seconds > flood_cap or attempts >= _MAX_CHUNK_RETRIES:
-                                        async with cond:
-                                            if fatal is None:
-                                                fatal = _Fallback(f"flood_wait:{exc.seconds}")
-                                            cond.notify_all()
-                                        return
-                                    attempts += 1
-                                    await asyncio.sleep(max(1, exc.seconds))
-                                except (*_RETRYABLE_RPC_ERRORS, OSError, ConnectionError) as exc:
-                                    attempts += 1
-                                    if attempts > _MAX_CHUNK_RETRIES:
-                                        async with cond:
-                                            if fatal is None:
-                                                fatal = _Fallback(f"part_retries_exhausted:{type(exc).__name__}")
-                                            cond.notify_all()
-                                        return
-                                    if not slot.sender.is_connected():
-                                        requeue_attempts = attempts
-                                        worker_dead = True
-                                        break
-                                    await asyncio.sleep(min(2.0, 0.5 * attempts))
-                                except BaseException as exc:
-                                    if isinstance(exc, asyncio.CancelledError):
-                                        raise
-                                    async with cond:
-                                        if fatal is None:
-                                            fatal = _Fallback(f"unexpected:{type(exc).__name__}:{exc}")
-                                        cond.notify_all()
-                                    return
-                        finally:
-                            async with cond:
-                                in_flight -= 1
-                                if succeeded:
-                                    uploaded_parts += 1
-                                if requeue_attempts is not None:
-                                    retry_queue.append((part_idx, data, requeue_attempts))
-                                if worker_dead:
-                                    active_workers -= 1
-                                    if active_workers == 0 and (retry_queue or next_part < part_count or in_flight > 0):
-                                        if fatal is None:
-                                            fatal = _Fallback("all_workers_disconnected")
-                                if (
-                                    fatal is not None
-                                    or requeue_attempts is not None
-                                    or (not retry_queue and next_part >= part_count and in_flight == 0)
-                                ):
-                                    cond.notify_all()
-                        if worker_dead:
-                            return
-                except asyncio.CancelledError:
-                    raise
-
-            tasks = [asyncio.create_task(_worker(slot)) for slot in slots]
-            try:
-                await asyncio.gather(*tasks)
-            except BaseException:
-                for t in tasks:
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-                raise
-
-        if fatal is not None or uploaded_parts != part_count:
-            log.info("Parallel Telegram upload fell back to stock uploader (%s)", fatal or "incomplete")
+        if run.fatal is not None or run.uploaded_parts != part_count:
+            log.info("Parallel Telegram upload fell back to stock uploader (%s)", run.fatal or "incomplete")
             return None, 0
 
         if is_big:
             return types.InputFileBig(file_id, part_count, file_name), workers_used
-        assert hash_md5 is not None
-        return types.InputFile(file_id, part_count, file_name, hash_md5.hexdigest()), workers_used
+        assert run.hash_md5 is not None
+        assert run.md5_state[0] == part_count and not run.md5_state[1]
+        return types.InputFile(file_id, part_count, file_name, run.hash_md5.hexdigest()), workers_used
     except asyncio.CancelledError:
         raise
     except Exception as exc:

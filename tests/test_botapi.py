@@ -1484,5 +1484,141 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(uploaded["media"].startswith(b"\x89PNG"))
 
 
+class BotApiResilienceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_api_retries_transient_connect_and_protocol_errors_and_rewinds_multipart_streams(self):
+        import io
+        from bridge import botapi
+
+        server = FakeTelegramBotApiServer("777:RETRY")
+        attempts: dict[str, int] = {}
+
+        def flaky_handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            attempts[method] = attempts.get(method, 0) + 1
+            if method == "sendMessage" and attempts[method] == 1:
+                raise httpx.ConnectError("connection reset", request=request)
+            if method == "sendPhoto" and attempts[method] == 1:
+                raise httpx.RemoteProtocolError("server disconnected", request=request)
+            return server.handler(request)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(flaky_handler))
+        bot = BotApiClient("777:RETRY", http_client=http)
+        try:
+            with mock.patch.object(botapi.asyncio, "sleep", new_callable=mock.AsyncMock) as mock_sleep:
+                msg = await bot.send_message(12345, "hello retry")
+                self.assertEqual(msg.message, "hello retry")
+                self.assertEqual(attempts["sendMessage"], 2)
+
+                png = _png(32, 32, (10, 120, 200))
+                buf = io.BytesIO(png)
+                buf.name = "retry.png"
+                sent_photo = await bot.send_file(12345, buf, caption="pic retry")
+                self.assertEqual(sent_photo.id, server.next_msg_id)
+                self.assertEqual(attempts["sendPhoto"], 2)
+
+            self.assertEqual(mock_sleep.await_count, 2)
+            uploaded_photos = [b for m, f, b in server.uploaded_files if m == "sendPhoto" and f == "photo"]
+            self.assertEqual(uploaded_photos[-1], png)
+        finally:
+            await bot.disconnect()
+            await http.aclose()
+
+    async def test_api_retries_read_timeout_only_for_idempotent_methods(self):
+        from bridge import botapi
+
+        server = FakeTelegramBotApiServer("777:IDEMP")
+        attempts: dict[str, int] = {}
+
+        def timeout_handler(request: httpx.Request) -> httpx.Response:
+            method = request.url.path.rsplit("/", 1)[-1]
+            attempts[method] = attempts.get(method, 0) + 1
+            if method in ("getChat", "editMessageText") and attempts[method] == 1:
+                raise httpx.ReadTimeout("timed out reading response", request=request)
+            if method == "sendMessage":
+                raise httpx.ReadTimeout("timed out after send", request=request)
+            return server.handler(request)
+
+        http = httpx.AsyncClient(transport=httpx.MockTransport(timeout_handler))
+        bot = BotApiClient("777:IDEMP", http_client=http)
+        try:
+            with mock.patch.object(botapi.asyncio, "sleep", new_callable=mock.AsyncMock) as mock_sleep:
+                chat = await bot.get_entity(FORUM)
+                self.assertEqual(chat.id, FORUM)
+                self.assertEqual(attempts["getChat"], 2)
+
+                edited = await bot.edit_message(FORUM, 42, "updated")
+                self.assertEqual(edited.message, "updated")
+                self.assertEqual(attempts["editMessageText"], 2)
+
+                # Non-idempotent sendMessage must NOT retry on ReadTimeout (risk of duplicate posts).
+                with self.assertRaises(httpx.ReadTimeout):
+                    await bot.send_message(FORUM, "no dup")
+                self.assertEqual(attempts["sendMessage"], 1)
+
+            self.assertEqual(mock_sleep.await_count, 2)
+        finally:
+            await bot.disconnect()
+            await http.aclose()
+
+    async def test_poller_coalesces_atomic_offset_writes_per_batch_without_temp_leaks(self):
+        from bridge import botapi
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = FakeTelegramBotApiServer("777:OFF")
+            http = httpx.AsyncClient(transport=httpx.MockTransport(server.handler))
+            bot = BotApiClient("777:OFF", state_dir=tmp, http_client=http, poll_timeout=0)
+            seen: list[str] = []
+
+            async def on_msg(ev):
+                seen.append(ev.raw_text)
+                if ev.raw_text == "three":
+                    await bot.disconnect()
+
+            bot.add_event_handler(on_msg, events.NewMessage(incoming=True))
+            server.updates_batches = [[
+                {"update_id": 100, "message": {"message_id": 1, "from": {"id": 9}, "chat": {"id": 9, "type": "private"}, "text": "one"}},
+                {"update_id": 101, "message": {"message_id": 2, "from": {"id": 9}, "chat": {"id": 9, "type": "private"}, "text": "two"}},
+                {"update_id": 102, "message": {"message_id": 3, "from": {"id": 9}, "chat": {"id": 9, "type": "private"}, "text": "three"}},
+            ]]
+
+            await bot.start()
+            with mock.patch.object(botapi, "_write_offset_atomic", wraps=botapi._write_offset_atomic) as spy_write:
+                await bot.run_until_disconnected()
+
+            self.assertEqual(seen, ["one", "two", "three"])
+            # 3 updates in one getUpdates batch -> coalesced into a single atomic disk write!
+            self.assertEqual(spy_write.call_count, 1)
+            self.assertEqual((Path(tmp) / "botapi.offset").read_text(encoding="utf-8").strip(), "103")
+            # No leftover temp files in state_dir.
+            self.assertEqual([p.name for p in Path(tmp).iterdir()], ["botapi.offset"])
+            await http.aclose()
+
+    async def test_local_mode_download_and_upload_file_offload_disk_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src_path = Path(tmp) / "local_in.bin"
+            dst_path = Path(tmp) / "local_out.bin"
+            payload = b"self-hosted-bot-api-local-bytes"
+            src_path.write_bytes(payload)
+
+            server = FakeTelegramBotApiServer("777:LOCAL")
+            server.add_file("local_fid", str(src_path), payload)
+            http = httpx.AsyncClient(transport=httpx.MockTransport(server.handler))
+            bot = BotApiClient("777:LOCAL", base_url="http://127.0.0.1:8081", http_client=http)
+            try:
+                raw = await bot.download_file_by_id("local_fid", file=bytes)
+                self.assertEqual(raw, payload)
+
+                out = await bot.download_file_by_id("local_fid", file=str(dst_path))
+                self.assertEqual(out, str(dst_path))
+                self.assertEqual(dst_path.read_bytes(), payload)
+
+                blob = await bot.upload_file(src_path, file_name="local_in.bin")
+                self.assertEqual(blob.data, payload)
+                self.assertEqual(blob.name, "local_in.bin")
+            finally:
+                await bot.disconnect()
+                await http.aclose()
+
+
 if __name__ == "__main__":
     unittest.main()

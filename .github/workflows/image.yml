@@ -19,7 +19,8 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-      - run: pip install -r requirements.txt imageio-ffmpeg  # ffmpeg for the sticker tests
+      - run: pip install -r requirements.txt imageio-ffmpeg ruff  # ffmpeg for the sticker tests, ruff for lint
+      - run: python -m ruff check bridge tests
       - run: python -m unittest discover -s tests -t . -v
         env:
           PYTHONWARNINGS: error::ResourceWarning
