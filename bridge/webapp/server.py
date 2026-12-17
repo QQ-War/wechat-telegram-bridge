@@ -28,6 +28,7 @@ from .auth import (
     FAVORITES_PREFIX,
     GROUP_PREFIX,
     HISTORY_PREFIX,
+    ME_PREFIX,
     MOMENTS_PREFIX,
     READER_PREFIX,
     RED_PACKET_PREFIX,
@@ -38,6 +39,7 @@ from .directory import DirectoryWebMixin
 from .favorites import FavoritesWebMixin
 from .groups import GroupsWebMixin
 from .history import HistoryWebMixin
+from .me import MeWebMixin
 from .media import WebAvatarMixin
 from .moments import MomentsWebMixin
 from .reader import ReaderWebMixin
@@ -57,6 +59,7 @@ class WebApp(
     ContactsWebMixin,
     GroupsWebMixin,
     DirectoryWebMixin,
+    MeWebMixin,
     ReaderWebMixin,
     RedPacketsWebMixin,
     WebAvatarMixin,
@@ -191,6 +194,14 @@ class WebApp(
         app.router.add_get(p + "/red-packet/{eid}", self._red_packet_page)
         app.router.add_post(p + "/red-packet/{eid}/data", self._red_packet_data)
         app.router.add_get(p + "/red-packet/{eid}/avatar/{uid}", self._red_packet_avatar)
+        app.router.add_get(p + "/me/{eid}", self._me_page)
+        app.router.add_post(p + "/me/{eid}/data", self._me_data)
+        app.router.add_get(p + "/me/{eid}/avatar", self._me_avatar)
+        app.router.add_post(p + "/me/{eid}/avatar", self._me_set_avatar)
+        app.router.add_get(p + "/me/{eid}/cover", self._me_cover)
+        app.router.add_post(p + "/me/{eid}/cover", self._me_set_cover)
+        app.router.add_get(p + "/me/{eid}/qr", self._me_qr)
+        app.router.add_post(p + "/me/{eid}/qr/reset", self._me_qr_reset)
         app.router.add_get(p + "/ws", self._ws)
         app.router.add_get(p + "/healthz", self._health)
         return app
@@ -381,6 +392,8 @@ class WebApp(
             return self._directory_shell(start[len(DIRECTORY_PREFIX):])
         if start.startswith(RED_PACKET_PREFIX):  # Ordinary red packet viewer/opener shares the Mini App's single URL
             return self._red_packet_shell(start[len(RED_PACKET_PREFIX):])
+        if start.startswith(ME_PREFIX):  # Personal profile (Me) hub shares the Mini App's single URL
+            return self._me_shell(start[len(ME_PREFIX):])
         return self._call_page_response()
 
     def _spawn(self, coro) -> None:

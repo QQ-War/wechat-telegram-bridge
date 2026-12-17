@@ -1147,7 +1147,7 @@ class CommandsMixin:
                     parse_mode="html", buttons=buttons)
             elif cmd == "/wxlogin":
                 await self.request_wechat_login(force_qr=(arg.lower() in ("qr", "scan")))
-            elif cmd in ("/find", "/open", "/requests", "/transfers", "/labels", "/fav", "/favorites", "/add", "/newgroup", "/syncnames") and not self.wx_ready:
+            elif cmd in ("/find", "/open", "/requests", "/transfers", "/labels", "/fav", "/favorites", "/add", "/newgroup", "/syncnames", "/me") and not self.wx_ready:
                 await event.reply(
                     "🔐 微信尚未登录，请先在手机微信上确认登录或扫码登录，也可以点击下方按钮重新发起登录。",
                     buttons=self._wx_login_buttons())
@@ -1163,6 +1163,8 @@ class CommandsMixin:
                 await self.cmd_moments(event, arg)
             elif cmd in ("/contacts", "/txl"):
                 await self.cmd_contacts(event, arg)
+            elif cmd in ("/me", "/myqr"):
+                await self.cmd_me(event, "qr" if cmd == "/myqr" else arg)
             elif cmd == "/add":
                 await self.cmd_add(event, arg)
             elif cmd == "/newgroup":
@@ -1279,6 +1281,70 @@ class CommandsMixin:
                 )
         except WeChatError as e:
             await event.reply(f"出错：{e.code}")
+
+    async def cmd_me(self, event, arg: str = "") -> None:
+        """Private `/me [qr]` command: open Personal Profile (Me) Mini App, or show profile / QR in chat."""
+        if not self.wx_ready:
+            await event.reply(
+                "🔐 微信尚未登录，请先在手机微信上确认登录或扫码登录，也可以点击下方按钮重新发起登录。",
+                buttons=self._wx_login_buttons(),
+            )
+            return
+        raw = (arg or "").strip().lower()
+        if raw in ("qr", "qrcode", "二维码", "qr colorful", "qr 彩色", "彩色二维码"):
+            style = "colorful" if ("color" in raw or "彩" in raw) else "classic"
+            try:
+                img_bytes, mime, _qr_url, qr_footer = await self.wx.own_qr_code(style=style)
+            except WeChatError as e:
+                await event.reply(f"⚠️ 获取个人二维码失败：{e.message or e.code}")
+                return
+            import io
+            ext = ".jpg" if "jpeg" in mime else ".png"
+            buf = io.BytesIO(img_bytes)
+            buf.name = f"wechat-my-qr{ext}"
+            caption = f"📱 <b>我的微信二维码</b>\n{_esc(qr_footer)}" if qr_footer else "📱 <b>我的微信二维码</b>"
+            await event.reply(caption, file=buf, parse_mode="html")
+            return
+
+        wa = getattr(self, "web_app", None)
+        if wa is not None:
+            wa._prewarm_own_hero()
+            await event.reply(
+                "点击下方按钮在 Mini App 中查看和编辑个人资料",
+                parse_mode="html",
+                buttons=[[Button.url("👤 个人资料（我）", wa.me_link())]],
+                link_preview=False,
+            )
+            return
+
+        try:
+            prof = await self.wx.own_profile(refresh=(raw == "refresh"))
+        except WeChatError as e:
+            await event.reply(f"⚠️ 获取个人资料失败：{e.message or e.code}")
+            return
+        nick = str(prof.get("nickname") or "").strip() or "未设置"
+        wxid = str(prof.get("alias") or prof.get("username") or "").strip()
+        gender_map = {"male": "男", "female": "女", "unspecified": "未设置"}
+        gender = gender_map.get(str(prof.get("gender") or "unspecified").lower(), "未设置")
+        reg = prof.get("region") if isinstance(prof.get("region"), dict) else {}
+        reg_str = " · ".join(p for p in (
+            str(reg.get("country") or "").strip(),
+            str(reg.get("province") or "").strip(),
+            str(reg.get("city") or "").strip(),
+        ) if p) or "未设置"
+        sig = str(prof.get("signature") or "").strip() or "未设置"
+        pat = str(prof.get("patSuffix") or "").strip() or "未设置"
+        lines = [
+            f"👤 <b>{_esc(nick)}</b>",
+            f"微信号：<code>{_esc(wxid)}</code>" if wxid else "",
+            f"性别：{_esc(gender)}",
+            f"地区：{_esc(reg_str)}",
+            f"个性签名：{_esc(sig)}",
+            f"拍一拍：{_esc(pat)}",
+            "",
+            "<i>💡 发送 <code>/me qr</code> 获取个人二维码；配置 <code>WEB_APP_URL</code> 可在 Mini App 中完整编辑资料、头像和封面。</i>",
+        ]
+        await event.reply("\n".join(line for line in lines if line != ""), parse_mode="html")
 
     # ======================================================================
     # /pat (拍一拍)

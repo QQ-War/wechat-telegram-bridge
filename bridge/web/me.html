@@ -1,0 +1,2085 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<title>个人资料</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8;
+    --card: #ffffff;
+    --card-raised: #f3f5f8;
+    --card-active: #eaecf0;
+    --card-border: rgba(15, 23, 42, 0.085);
+    --input-bg: #eef0f4;
+    --fg: #141517;
+    --sub: #5c626d;
+    --muted: #8e95a2;
+    --accent: #07c160;
+    --accent-soft: rgba(7, 193, 96, 0.12);
+    --accent-border: rgba(7, 193, 96, 0.44);
+    --danger: #e5484d;
+    --danger-soft: rgba(229, 72, 77, 0.11);
+    --divider: rgba(15, 23, 42, 0.075);
+    --avatar-bg: #d9dde3;
+    --avatar-ring: rgba(15, 23, 42, 0.08);
+    --btn-disabled-bg: #e6e8ec;
+    --btn-disabled-fg: #9aa1ad;
+    --sheet-bg: #ffffff;
+    --sheet-tile-bg: #f4f5f7;
+    --sheet-handle: rgba(15, 23, 42, 0.18);
+    --seg-bg: #e5e8ee;
+    --seg-active: #ffffff;
+    --seg-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.14);
+    --seg-inactive-fg: #4b5260;
+    --skel-a: #e8ebf0;
+    --skel-b: #f3f5f8;
+    --safe-top: env(safe-area-inset-top, 0px);
+    --safe-bottom: env(safe-area-inset-bottom, 0px);
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0e0e11;
+      --card: #17171b;
+      --card-raised: #1f1f26;
+      --card-active: #272730;
+      --card-border: rgba(255, 255, 255, 0.085);
+      --input-bg: #1f1f26;
+      --fg: #f2f3f5;
+      --sub: #9a9fa9;
+      --muted: #686e79;
+      --accent: #07c160;
+      --accent-soft: rgba(7, 193, 96, 0.17);
+      --accent-border: rgba(7, 193, 96, 0.48);
+      --danger: #ff5c5c;
+      --danger-soft: rgba(255, 92, 92, 0.16);
+      --divider: rgba(255, 255, 255, 0.068);
+      --avatar-bg: #2a2d36;
+      --avatar-ring: rgba(255, 255, 255, 0.12);
+      --btn-disabled-bg: #272730;
+      --btn-disabled-fg: rgba(255, 255, 255, 0.32);
+      --sheet-bg: #1b1b21;
+      --sheet-tile-bg: #25252e;
+      --sheet-handle: rgba(255, 255, 255, 0.22);
+      --seg-bg: #101014;
+      --seg-active: #2c2c36;
+      --seg-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.42);
+      --seg-inactive-fg: #a4a9b4;
+      --skel-a: #1b1b22;
+      --skel-b: #25252f;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0e0e11;
+    --card: #17171b;
+    --card-raised: #1f1f26;
+    --card-active: #272730;
+    --card-border: rgba(255, 255, 255, 0.085);
+    --input-bg: #1f1f26;
+    --fg: #f2f3f5;
+    --sub: #9a9fa9;
+    --muted: #686e79;
+    --accent: #07c160;
+    --accent-soft: rgba(7, 193, 96, 0.17);
+    --accent-border: rgba(7, 193, 96, 0.48);
+    --danger: #ff5c5c;
+    --danger-soft: rgba(255, 92, 92, 0.16);
+    --divider: rgba(255, 255, 255, 0.068);
+    --avatar-bg: #2a2d36;
+    --avatar-ring: rgba(255, 255, 255, 0.12);
+    --btn-disabled-bg: #272730;
+    --btn-disabled-fg: rgba(255, 255, 255, 0.32);
+    --sheet-bg: #1b1b21;
+    --sheet-tile-bg: #25252e;
+    --sheet-handle: rgba(255, 255, 255, 0.22);
+    --seg-bg: #101014;
+    --seg-active: #2c2c36;
+    --seg-active-shadow: 0 1px 4px rgba(0, 0, 0, 0.42);
+    --seg-inactive-fg: #a4a9b4;
+    --skel-a: #1b1b22;
+    --skel-b: #25252f;
+  }
+
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    max-width: 100%;
+    overflow-x: clip;
+    overscroll-behavior: none;
+    background: var(--bg);
+    color: var(--fg);
+  }
+  body {
+    font: 15px/1.46 -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+          "Microsoft YaHei UI", "Microsoft YaHei", "Helvetica Neue", Arial, sans-serif;
+    -webkit-text-size-adjust: 100%;
+    -webkit-font-smoothing: antialiased;
+    overflow-wrap: break-word;
+    padding-bottom: calc(28px + var(--safe-bottom));
+  }
+  body.modal-open { overflow: hidden; }
+
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes fadeInMask { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes sheetSlideUp { from { transform: translateY(100%); } to { transform: translateY(0); } }
+  @keyframes skelPulse { 0%, 100% { background-color: var(--skel-a); } 50% { background-color: var(--skel-b); } }
+
+  .app-shell {
+    position: relative;
+    width: 100%;
+    max-width: 640px;
+    margin: 0 auto;
+    min-height: 100vh;
+    padding: calc(10px + var(--safe-top)) 12px 0;
+  }
+
+  /* Hero Card (Cover + Avatar + Quick Identity) */
+  .me-hero-card {
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    border-radius: 18px;
+    overflow: hidden;
+  }
+  .me-cover {
+    position: relative;
+    height: 168px;
+    background: #171e2b;
+    cursor: pointer;
+    overflow: hidden;
+    user-select: none;
+  }
+  .me-cover-aura {
+    position: absolute;
+    inset: -24px;
+    width: calc(100% + 48px);
+    height: calc(100% + 48px);
+    object-fit: cover;
+    filter: blur(32px) saturate(1.5) brightness(0.55);
+    transform: scale(1.18);
+    opacity: 0;
+    transition: opacity 0.3s var(--ease);
+    pointer-events: none;
+  }
+  .me-cover-aura.ready { opacity: 0.78; }
+  .me-cover.has-photo .me-cover-aura { opacity: 0; }
+  .me-cover-photo {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 50% 50%;
+    opacity: 0;
+    transition: opacity 0.3s var(--ease);
+    pointer-events: none;
+  }
+  .me-cover-photo.ready { opacity: 1; }
+  .me-cover-scrim {
+    position: absolute;
+    inset: 0;
+    background:
+      radial-gradient(ellipse at 20% 24%, rgba(74, 152, 240, 0.34) 0%, transparent 58%),
+      linear-gradient(180deg, rgba(12, 16, 24, 0.28) 0%, rgba(12, 16, 24, 0.08) 46%, rgba(12, 16, 24, 0.44) 100%);
+    pointer-events: none;
+  }
+  .me-cover.has-photo .me-cover-scrim {
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.28) 0%, rgba(0, 0, 0, 0.04) 44%, rgba(0, 0, 0, 0.38) 100%);
+  }
+  .me-cover-tools {
+    position: absolute;
+    top: 10px;
+    right: 10px;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .me-pill-icon {
+    height: 30px;
+    padding: 0 10px;
+    border: 0.5px solid rgba(255, 255, 255, 0.24);
+    border-radius: 999px;
+    background: rgba(16, 20, 28, 0.46);
+    color: #ffffff;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    transition: opacity 0.14s ease, transform 0.12s ease;
+  }
+  .me-pill-icon.square { width: 30px; padding: 0; justify-content: center; }
+  .me-pill-icon:active { transform: scale(0.94); opacity: 0.85; }
+  .me-pill-icon.spinning svg { animation: spin 0.8s linear infinite; }
+
+  .me-hero-body {
+    position: relative;
+    padding: 0 16px 16px;
+    display: flex;
+    align-items: flex-end;
+    gap: 13px;
+  }
+  .me-avatar-btn {
+    position: relative;
+    margin-top: -34px;
+    width: 72px;
+    height: 72px;
+    padding: 3px;
+    border: 0;
+    border-radius: 16px;
+    background: var(--card);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+    flex: 0 0 auto;
+    cursor: pointer;
+    transition: transform 0.14s var(--ease);
+  }
+  .me-avatar-btn:active { transform: scale(0.95); }
+  .me-avatar-clip {
+    width: 100%;
+    height: 100%;
+    border-radius: 13px;
+    overflow: hidden;
+    background: var(--avatar-bg);
+    box-shadow: inset 0 0 0 0.5px var(--avatar-ring);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    font-size: 24px;
+    font-weight: 600;
+  }
+  .me-avatar-clip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .me-avatar-badge {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.2);
+    color: var(--fg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .me-hero-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding-top: 10px;
+  }
+  .me-hero-name {
+    font-size: 18px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -0.01em;
+    color: var(--fg);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .me-hero-id {
+    margin-top: 2px;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: var(--sub);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+  }
+  .me-hero-id span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .me-hero-id:active { opacity: 0.65; }
+  .me-qr-quick {
+    width: 38px;
+    height: 38px;
+    border: 0.5px solid var(--card-border);
+    border-radius: 12px;
+    background: var(--card-raised);
+    color: var(--fg);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    cursor: pointer;
+    margin-bottom: 2px;
+    transition: background-color 0.14s ease, transform 0.12s ease;
+  }
+  .me-qr-quick:active { background: var(--card-active); transform: scale(0.94); }
+
+  /* Inset Grouped Cards */
+  .section-label {
+    padding: 14px 6px 6px;
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .group-card {
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    border-radius: 15px;
+    overflow: hidden;
+  }
+  .row-btn {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    padding: 13px 15px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    text-align: left;
+    cursor: pointer;
+    position: relative;
+    transition: background-color 0.12s ease;
+  }
+  .row-btn + .row-btn::before {
+    content: "";
+    position: absolute;
+    left: 15px;
+    right: 0;
+    top: 0;
+    height: 0.5px;
+    background: var(--divider);
+  }
+  .row-btn:active { background: var(--card-active); }
+  .row-label {
+    font-size: 15px;
+    font-weight: 500;
+    color: var(--fg);
+    flex: 0 0 auto;
+    min-width: 72px;
+  }
+  .row-val {
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: right;
+    font-size: 14.5px;
+    color: var(--sub);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .row-val.placeholder { color: var(--muted); }
+  .row-val.multiline {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    line-height: 1.4;
+  }
+  .row-chev {
+    color: var(--muted);
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+  }
+  .row-icon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+  }
+  .row-icon.green { background: var(--accent-soft); color: var(--accent); }
+
+  /* Loading / Error state */
+  .state-card {
+    margin-top: 14px;
+    background: var(--card);
+    border: 0.5px solid var(--card-border);
+    border-radius: 15px;
+    padding: 28px 18px;
+    text-align: center;
+    color: var(--sub);
+  }
+  .state-card[hidden] { display: none; }
+  .retry-btn {
+    margin-top: 12px;
+    border: 0;
+    border-radius: 10px;
+    padding: 9px 18px;
+    background: var(--accent);
+    color: #ffffff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .skel-line {
+    height: 16px;
+    border-radius: 8px;
+    animation: skelPulse 1.4s ease-in-out infinite;
+  }
+
+  /* Bottom Sheets & Modals */
+  .sheet-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: rgba(0, 0, 0, 0.52);
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    animation: fadeInMask 0.16s ease;
+  }
+  .sheet-mask[hidden] { display: none; }
+  .sheet-handle {
+    width: 36px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--sheet-handle);
+    margin: 10px auto 12px;
+  }
+  .sheet-box {
+    width: 100%;
+    max-width: 640px;
+    margin: 0 auto;
+    background: var(--sheet-bg);
+    border-top: 0.5px solid var(--card-border);
+    border-radius: 22px 22px 0 0;
+    overflow: hidden;
+    padding-bottom: calc(10px + var(--safe-bottom));
+    box-shadow: 0 -16px 44px rgba(0, 0, 0, 0.36);
+    animation: sheetSlideUp 0.22s var(--ease);
+  }
+  .sheet-title {
+    padding: 4px 16px 14px;
+    text-align: center;
+    font-size: 13.5px;
+    color: var(--sub);
+    border-bottom: 0.5px solid var(--divider);
+  }
+  .sheet-btn {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 16px;
+    font-weight: 500;
+    padding: 15px 16px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: background-color 0.12s ease;
+  }
+  .sheet-btn + .sheet-btn { border-top: 0.5px solid var(--divider); }
+  .sheet-btn:active { background: var(--sheet-tile-bg); }
+  .sheet-btn.danger { color: var(--danger); font-weight: 600; }
+  .sheet-btn.active { color: var(--accent); font-weight: 600; }
+  .sheet-gap { height: 8px; background: var(--divider); }
+
+  .panel-sheet-box {
+    width: 100%;
+    max-width: 640px;
+    margin: 0 auto;
+    background: var(--sheet-bg);
+    border-top: 0.5px solid var(--card-border);
+    border-radius: 24px 24px 0 0;
+    padding: 0 16px calc(16px + var(--safe-bottom));
+    box-shadow: 0 -16px 48px rgba(0, 0, 0, 0.42);
+    animation: sheetSlideUp 0.22s var(--ease);
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+  }
+  .panel-title {
+    font-size: 16px;
+    font-weight: 600;
+    color: var(--fg);
+  }
+  .panel-close {
+    width: 30px;
+    height: 30px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--sheet-tile-bg);
+    color: var(--sub);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .panel-close:active { opacity: 0.7; }
+
+  .field-input, .field-textarea {
+    width: 100%;
+    border: 0.5px solid var(--card-border);
+    border-radius: 12px;
+    background: var(--input-bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 15px;
+    padding: 11px 13px;
+    outline: none;
+  }
+  .field-input:focus, .field-textarea:focus {
+    border-color: var(--accent-border);
+  }
+  .field-textarea {
+    min-height: 92px;
+    resize: none;
+    line-height: 1.5;
+  }
+  .field-meta {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .field-meta .over { color: var(--danger); font-weight: 600; }
+  .pat-preview {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: var(--card-raised);
+    font-size: 13px;
+    color: var(--sub);
+  }
+  .region-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .region-row label {
+    display: block;
+    font-size: 12.5px;
+    color: var(--sub);
+    margin: 0 0 4px 2px;
+  }
+  .sheet-actions {
+    display: flex;
+    gap: 10px;
+    margin-top: 16px;
+  }
+  .act-btn {
+    flex: 1 1 0;
+    border: 0;
+    border-radius: 12px;
+    padding: 12px 14px;
+    font: inherit;
+    font-size: 15px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity 0.14s ease, transform 0.12s ease;
+  }
+  .act-btn:active { transform: scale(0.98); }
+  .act-btn:disabled { background: var(--btn-disabled-bg); color: var(--btn-disabled-fg); cursor: default; transform: none; }
+  .act-btn.secondary { background: var(--sheet-tile-bg); color: var(--fg); }
+  .act-btn.primary { background: var(--accent); color: #ffffff; }
+  .act-btn.danger-soft { background: var(--danger-soft); color: var(--danger); }
+
+  /* Avatar Crop Dialog */
+  .av-crop-wrap {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 12px;
+  }
+  .av-crop-stage {
+    position: relative;
+    width: 240px;
+    height: 240px;
+    border-radius: 20px;
+    overflow: hidden;
+    background: #171e2b;
+    border: 1px solid var(--card-border);
+    touch-action: none;
+    cursor: grab;
+    user-select: none;
+  }
+  .av-crop-stage:active { cursor: grabbing; }
+  .av-crop-stage img {
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    max-width: none;
+    max-height: none;
+    transform-origin: center center;
+    pointer-events: none;
+    user-select: none;
+  }
+  .av-crop-zoom-row {
+    width: 100%;
+    max-width: 260px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
+    color: var(--sub);
+  }
+  .av-crop-zoom-row input[type="range"] {
+    flex: 1 1 auto;
+    accent-color: var(--accent);
+  }
+
+  /* Cover Crop Stage */
+  .cover-crop-stage {
+    position: relative;
+    width: 100%;
+    height: 210px;
+    border-radius: 14px;
+    overflow: hidden;
+    background: #171e2b;
+    border: 0.5px solid var(--card-border);
+    touch-action: none;
+    cursor: ns-resize;
+    user-select: none;
+  }
+  .cover-crop-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 50% 50%;
+    display: block;
+    pointer-events: none;
+  }
+  .cover-crop-hint {
+    position: absolute;
+    left: 50%;
+    bottom: 10px;
+    transform: translateX(-50%);
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.54);
+    color: #ffffff;
+    font-size: 12px;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  /* QR Modal */
+  .seg-bar {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 11px;
+    background: var(--seg-bg);
+    margin-bottom: 14px;
+  }
+  .seg-btn {
+    border: 0;
+    border-radius: 8.5px;
+    padding: 7px 10px;
+    background: transparent;
+    color: var(--seg-inactive-fg);
+    font: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .seg-btn.active {
+    background: var(--seg-active);
+    color: var(--fg);
+    font-weight: 600;
+    box-shadow: var(--seg-active-shadow);
+  }
+  .qr-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px 12px 12px;
+    border-radius: 16px;
+    background: var(--card-raised);
+    border: 0.5px solid var(--card-border);
+  }
+  .qr-box {
+    width: 224px;
+    height: 224px;
+    border-radius: 14px;
+    background: #ffffff;
+    padding: 10px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+  }
+  .qr-box img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+  }
+  .qr-spin {
+    font-size: 13px;
+    color: #686e79;
+  }
+  .qr-footer {
+    margin-top: 10px;
+    font-size: 12.5px;
+    color: var(--sub);
+    text-align: center;
+  }
+  .qr-actions {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    margin-top: 14px;
+  }
+
+  /* Fullscreen Lightbox */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    z-index: 120;
+    background: rgba(0, 0, 0, 0.94);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .lightbox[hidden] { display: none; }
+  .lightbox img {
+    max-width: 100%;
+    max-height: 88vh;
+    object-fit: contain;
+    border-radius: 10px;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    left: 50%;
+    bottom: calc(28px + var(--safe-bottom));
+    transform: translate(-50%, 14px);
+    z-index: 140;
+    padding: 9px 16px;
+    border-radius: 999px;
+    background: rgba(20, 22, 26, 0.9);
+    color: #ffffff;
+    font-size: 13.5px;
+    font-weight: 500;
+    max-width: calc(100vw - 36px);
+    text-align: center;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.18s ease, transform 0.18s var(--ease);
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <div id="loadingBox" class="state-card">
+    <div class="skel-line" style="width: 52%; margin: 0 auto 12px;"></div>
+    <div class="skel-line" style="width: 78%; margin: 0 auto;"></div>
+  </div>
+  <div id="errorBox" class="state-card" hidden>
+    <div id="errorText">无法加载个人资料</div>
+    <button type="button" class="retry-btn" id="retryBtn">重试</button>
+  </div>
+
+  <div id="mainContent" hidden>
+    <section class="me-hero-card">
+      <div class="me-cover" id="coverBox">
+        <img class="me-cover-aura" id="coverAura" decoding="async" alt="">
+        <img class="me-cover-photo" id="coverPhoto" fetchpriority="high" decoding="async" alt="">
+        <div class="me-cover-scrim" aria-hidden="true"></div>
+        <div class="me-cover-tools">
+          <button type="button" class="me-pill-icon square" id="refreshBtn" aria-label="从微信刷新">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          </button>
+          <button type="button" class="me-pill-icon" id="coverEditBtn">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7.8 6.5H5a2 2 0 0 0-2 2V18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5a2 2 0 0 0-2-2h-2.8L14.5 4z"/><circle cx="12" cy="13" r="3.4"/></svg>
+            <span>封面</span>
+          </button>
+        </div>
+      </div>
+      <div class="me-hero-body">
+        <button type="button" class="me-avatar-btn" id="avatarBtn" aria-label="更换头像">
+          <span class="me-avatar-clip" id="avatarClip"></span>
+          <span class="me-avatar-badge" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 4h-5L7.8 6.5H5a2 2 0 0 0-2 2V18a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V8.5a2 2 0 0 0-2-2h-2.8L14.5 4z"/><circle cx="12" cy="13" r="3.2"/></svg>
+          </span>
+        </button>
+        <div class="me-hero-copy">
+          <div class="me-hero-name" id="heroName">我</div>
+          <button type="button" class="me-hero-id" id="heroIdBtn" title="点击复制微信号">
+            <span id="heroIdText">微信号：-</span>
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="opacity:0.65;flex:0 0 auto;"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+          </button>
+        </div>
+        <button type="button" class="me-qr-quick" id="heroQrBtn" aria-label="我的二维码">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v3h-1"/><path d="M14 20h7"/></svg>
+        </button>
+      </div>
+    </section>
+
+    <div class="section-label">个人资料</div>
+    <div class="group-card">
+      <button type="button" class="row-btn" id="rowNickname">
+        <span class="row-label">昵称</span>
+        <span class="row-val" id="valNickname">-</span>
+        <span class="row-chev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+      </button>
+      <button type="button" class="row-btn" id="rowGender">
+        <span class="row-label">性别</span>
+        <span class="row-val" id="valGender">未设置</span>
+        <span class="row-chev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+      </button>
+      <button type="button" class="row-btn" id="rowRegion">
+        <span class="row-label">地区</span>
+        <span class="row-val" id="valRegion">未设置</span>
+        <span class="row-chev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+      </button>
+      <button type="button" class="row-btn" id="rowSignature">
+        <span class="row-label">个性签名</span>
+        <span class="row-val multiline" id="valSignature">未设置</span>
+        <span class="row-chev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+      </button>
+      <button type="button" class="row-btn" id="rowPat">
+        <span class="row-label">拍一拍</span>
+        <span class="row-val" id="valPat">未设置</span>
+        <span class="row-chev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+      </button>
+    </div>
+
+    <div id="momentsSection">
+      <div class="section-label">朋友圈</div>
+      <div class="group-card">
+        <button type="button" class="row-btn" id="rowMyMoments">
+          <span class="row-icon green" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9.5"/><line x1="14.31" y1="8" x2="20.05" y2="17.94"/><line x1="9.69" y1="8" x2="21.17" y2="8"/><line x1="7.38" y1="12" x2="13.12" y2="2.06"/><line x1="9.69" y1="16" x2="3.95" y2="6.06"/><line x1="14.31" y1="16" x2="2.83" y2="16"/><line x1="16.62" y1="12" x2="10.88" y2="21.94"/></svg>
+          </span>
+          <span class="row-label">我的朋友圈</span>
+          <span class="row-val placeholder">个人相册</span>
+          <span class="row-chev"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Avatar Action Sheet -->
+<div class="sheet-mask" id="avatarSheetMask" hidden>
+  <div class="sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-title">个人头像</div>
+    <button type="button" class="sheet-btn" id="avatarSheetChange">更换头像</button>
+    <button type="button" class="sheet-btn" id="avatarSheetView" hidden>查看高清头像</button>
+    <div class="sheet-gap"></div>
+    <button type="button" class="sheet-btn" id="avatarSheetCancel">取消</button>
+  </div>
+</div>
+
+<!-- Cover Action Sheet -->
+<div class="sheet-mask" id="coverSheetMask" hidden>
+  <div class="sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-title">朋友圈封面</div>
+    <button type="button" class="sheet-btn" id="coverSheetChange">更换封面</button>
+    <button type="button" class="sheet-btn" id="coverSheetView" hidden>查看封面原图</button>
+    <div class="sheet-gap"></div>
+    <button type="button" class="sheet-btn" id="coverSheetCancel">取消</button>
+  </div>
+</div>
+
+<!-- Gender Sheet -->
+<div class="sheet-mask" id="genderSheetMask" hidden>
+  <div class="sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-title">选择性别（设置后不可清空，仅可切换）</div>
+    <button type="button" class="sheet-btn" id="genderMaleBtn" data-gender="male">男</button>
+    <button type="button" class="sheet-btn" id="genderFemaleBtn" data-gender="female">女</button>
+    <div class="sheet-gap"></div>
+    <button type="button" class="sheet-btn" id="genderCancelBtn">取消</button>
+  </div>
+</div>
+
+<!-- Text Field Edit Sheet (Nickname / Signature / Pat Suffix) -->
+<div class="sheet-mask" id="textEditMask" hidden>
+  <div class="panel-sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="panel-head">
+      <div class="panel-title" id="textEditTitle">编辑</div>
+      <button type="button" class="panel-close" id="textEditClose" aria-label="取消">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <input type="text" class="field-input" id="textEditInput" hidden>
+    <textarea class="field-textarea" id="textEditArea" hidden></textarea>
+    <div class="field-meta">
+      <span id="textEditHint"></span>
+      <span id="textEditCount"></span>
+    </div>
+    <div class="pat-preview" id="patPreview" hidden></div>
+    <div class="sheet-actions">
+      <button type="button" class="act-btn secondary" id="textEditCancel">取消</button>
+      <button type="button" class="act-btn primary" id="textEditSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- Region Edit Sheet -->
+<div class="sheet-mask" id="regionSheetMask" hidden>
+  <div class="panel-sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="panel-head">
+      <div class="panel-title">设置地区</div>
+      <button type="button" class="panel-close" id="regionClose" aria-label="取消">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="region-grid">
+      <div class="region-row">
+        <label for="regCountry">国家 / 地区</label>
+        <input type="text" class="field-input" id="regCountry" placeholder="例如 CN / 中国大陆">
+      </div>
+      <div class="region-row">
+        <label for="regProvince">省份 / 州</label>
+        <input type="text" class="field-input" id="regProvince" placeholder="例如 广东 / 福建">
+      </div>
+      <div class="region-row">
+        <label for="regCity">城市</label>
+        <input type="text" class="field-input" id="regCity" placeholder="例如 深圳 / 厦门">
+      </div>
+    </div>
+    <div class="sheet-actions">
+      <button type="button" class="act-btn secondary" id="regionClear">清空</button>
+      <button type="button" class="act-btn primary" id="regionSave">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- Avatar Crop Dialog (PNG preserved up to 2560px) -->
+<div class="sheet-mask" id="avatarCropMask" hidden>
+  <div class="panel-sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="panel-head">
+      <div class="panel-title">裁剪头像</div>
+      <button type="button" class="panel-close" id="avatarCropClose" aria-label="取消">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="av-crop-wrap">
+      <div class="av-crop-stage" id="avatarCropStage">
+        <img id="avatarCropImg" alt="">
+      </div>
+      <div class="av-crop-zoom-row">
+        <span>缩放</span>
+        <input type="range" id="avatarCropZoom" min="1" max="3" step="0.02" value="1">
+      </div>
+    </div>
+    <div class="sheet-actions">
+      <button type="button" class="act-btn secondary" id="avatarCropCancel">取消</button>
+      <button type="button" class="act-btn primary" id="avatarCropSave">设为头像</button>
+    </div>
+  </div>
+</div>
+
+<!-- Cover Crop Sheet -->
+<div class="sheet-mask" id="coverCropMask" hidden>
+  <div class="panel-sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="panel-head">
+      <div class="panel-title">调整封面位置</div>
+      <button type="button" class="panel-close" id="coverCropClose" aria-label="取消">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="cover-crop-stage" id="coverCropStage">
+      <img class="cover-crop-img" id="coverCropImg" alt="">
+      <div class="cover-crop-hint">上下拖动调整显示位置</div>
+    </div>
+    <div class="sheet-actions">
+      <button type="button" class="act-btn secondary" id="coverCropCancel">取消</button>
+      <button type="button" class="act-btn primary" id="coverCropSave">设为封面</button>
+    </div>
+  </div>
+</div>
+
+<!-- Personal QR Code Modal -->
+<div class="sheet-mask" id="qrModalMask" hidden>
+  <div class="panel-sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="panel-head">
+      <div class="panel-title">我的二维码</div>
+      <button type="button" class="panel-close" id="qrModalClose" aria-label="关闭">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div class="seg-bar">
+      <button type="button" class="seg-btn active" id="qrStyleClassic" data-style="classic">经典样式</button>
+      <button type="button" class="seg-btn" id="qrStyleColorful" data-style="colorful">多彩样式</button>
+    </div>
+    <div class="qr-stage">
+      <div class="qr-box" id="qrBox">
+        <span class="qr-spin" id="qrSpin">正在生成二维码…</span>
+        <img id="qrImg" alt="我的二维码" hidden>
+      </div>
+      <div class="qr-footer" id="qrFooter">扫一扫上面的二维码图案，加我为朋友。</div>
+    </div>
+    <div class="qr-actions">
+      <button type="button" class="act-btn secondary" id="qrSaveBtn" disabled>保存图片</button>
+      <button type="button" class="act-btn danger-soft" id="qrResetBtn" disabled>重置二维码</button>
+    </div>
+  </div>
+</div>
+
+<!-- Confirm QR Reset Sheet -->
+<div class="sheet-mask" id="qrResetConfirmMask" hidden>
+  <div class="sheet-box">
+    <div class="sheet-handle" aria-hidden="true"></div>
+    <div class="sheet-title">重置后，旧的个人二维码将立即失效，确定继续吗？</div>
+    <button type="button" class="sheet-btn danger" id="qrResetConfirmBtn">确认重置</button>
+    <div class="sheet-gap"></div>
+    <button type="button" class="sheet-btn" id="qrResetCancelBtn">取消</button>
+  </div>
+</div>
+
+<!-- Fullscreen Lightbox -->
+<div class="lightbox" id="lightbox" hidden>
+  <img id="lbImg" alt="">
+</div>
+
+<input type="file" id="avatarFileInput" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+<input type="file" id="coverFileInput" accept="image/jpeg,image/png,image/webp,image/gif" hidden>
+<div class="toast" id="toast"></div>
+
+<script nonce="__NONCE__">
+(function () {
+  var CFG = __CFG__;
+  var base = CFG.base || '';
+  var eid = CFG.eid || 'self';
+  var sig = CFG.sig || '';
+  var MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+  var MAX_AVATAR_EDGE = 2560;
+
+  // Telegram Mini App initData & theme extraction
+  function parseHashParams() {
+    var out = {};
+    var h = (location.hash || '').replace(/^#/, '');
+    if (!h) return out;
+    h.split('&').forEach(function (part) {
+      var i = part.indexOf('=');
+      if (i > 0) {
+        try { out[decodeURIComponent(part.slice(0, i))] = decodeURIComponent(part.slice(i + 1)); } catch (e) {}
+      }
+    });
+    return out;
+  }
+  var hp = parseHashParams();
+  var initData = hp.tgWebAppData || '';
+  try {
+    if (initData) sessionStorage.setItem('tgWebAppData', initData);
+    else initData = sessionStorage.getItem('tgWebAppData') || '';
+  } catch (e) {}
+  var inTg = !!(initData || (window.Telegram && window.Telegram.WebView) || window.TelegramWebviewProxy);
+
+  function postTg(type, data) {
+    try {
+      if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
+        window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || {}));
+      } else if (window.external && window.external.notify) {
+        window.external.notify(JSON.stringify({eventType: type, eventData: data || {}}));
+      } else if (window.parent && window.parent !== window) {
+        window.parent.postMessage(JSON.stringify({eventType: type, eventData: data || {}}), '*');
+      }
+    } catch (e) {}
+  }
+
+  function isDarkHex(hex) {
+    var m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+    if (!m) return false;
+    var n = parseInt(m[1], 16);
+    var r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 128;
+  }
+  var theme = null;
+  try {
+    var rawTheme = hp.tgWebAppThemeParams || sessionStorage.getItem('tgWebAppThemeParams');
+    if (rawTheme) {
+      sessionStorage.setItem('tgWebAppThemeParams', rawTheme);
+      theme = JSON.parse(rawTheme);
+    }
+  } catch (e) {}
+  var sysDark = !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  var dark = (theme && theme.bg_color) ? isDarkHex(theme.bg_color) : sysDark;
+  document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+  if (inTg) {
+    postTg('web_app_ready', {});
+    postTg('web_app_expand', {});
+    var chromeBg = dark ? '#0e0e11' : '#f5f6f8';
+    postTg('web_app_set_header_color', {color: chromeBg});
+    postTg('web_app_set_background_color', {color: chromeBg});
+  }
+
+  // DOM refs
+  var loadingBox = document.getElementById('loadingBox');
+  var errorBox = document.getElementById('errorBox');
+  var errorText = document.getElementById('errorText');
+  var retryBtn = document.getElementById('retryBtn');
+  var mainContent = document.getElementById('mainContent');
+  var coverBox = document.getElementById('coverBox');
+  var coverAura = document.getElementById('coverAura');
+  var coverPhoto = document.getElementById('coverPhoto');
+  var refreshBtn = document.getElementById('refreshBtn');
+  var coverEditBtn = document.getElementById('coverEditBtn');
+  var avatarBtn = document.getElementById('avatarBtn');
+  var avatarClip = document.getElementById('avatarClip');
+  var heroName = document.getElementById('heroName');
+  var heroIdBtn = document.getElementById('heroIdBtn');
+  var heroIdText = document.getElementById('heroIdText');
+  var heroQrBtn = document.getElementById('heroQrBtn');
+
+  var rowNickname = document.getElementById('rowNickname');
+  var valNickname = document.getElementById('valNickname');
+  var rowGender = document.getElementById('rowGender');
+  var valGender = document.getElementById('valGender');
+  var rowRegion = document.getElementById('rowRegion');
+  var valRegion = document.getElementById('valRegion');
+  var rowSignature = document.getElementById('rowSignature');
+  var valSignature = document.getElementById('valSignature');
+  var rowPat = document.getElementById('rowPat');
+  var valPat = document.getElementById('valPat');
+  var momentsSection = document.getElementById('momentsSection');
+  var rowMyMoments = document.getElementById('rowMyMoments');
+
+  var avatarSheetMask = document.getElementById('avatarSheetMask');
+  var avatarSheetChange = document.getElementById('avatarSheetChange');
+  var avatarSheetView = document.getElementById('avatarSheetView');
+  var avatarSheetCancel = document.getElementById('avatarSheetCancel');
+  var coverSheetMask = document.getElementById('coverSheetMask');
+  var coverSheetChange = document.getElementById('coverSheetChange');
+  var coverSheetView = document.getElementById('coverSheetView');
+  var coverSheetCancel = document.getElementById('coverSheetCancel');
+  var genderSheetMask = document.getElementById('genderSheetMask');
+  var genderMaleBtn = document.getElementById('genderMaleBtn');
+  var genderFemaleBtn = document.getElementById('genderFemaleBtn');
+  var genderCancelBtn = document.getElementById('genderCancelBtn');
+
+  var textEditMask = document.getElementById('textEditMask');
+  var textEditTitle = document.getElementById('textEditTitle');
+  var textEditClose = document.getElementById('textEditClose');
+  var textEditInput = document.getElementById('textEditInput');
+  var textEditArea = document.getElementById('textEditArea');
+  var textEditHint = document.getElementById('textEditHint');
+  var textEditCount = document.getElementById('textEditCount');
+  var patPreview = document.getElementById('patPreview');
+  var textEditCancel = document.getElementById('textEditCancel');
+  var textEditSave = document.getElementById('textEditSave');
+
+  var regionSheetMask = document.getElementById('regionSheetMask');
+  var regionClose = document.getElementById('regionClose');
+  var regCountry = document.getElementById('regCountry');
+  var regProvince = document.getElementById('regProvince');
+  var regCity = document.getElementById('regCity');
+  var regionClear = document.getElementById('regionClear');
+  var regionSave = document.getElementById('regionSave');
+
+  var avatarCropMask = document.getElementById('avatarCropMask');
+  var avatarCropClose = document.getElementById('avatarCropClose');
+  var avatarCropStage = document.getElementById('avatarCropStage');
+  var avatarCropImg = document.getElementById('avatarCropImg');
+  var avatarCropZoom = document.getElementById('avatarCropZoom');
+  var avatarCropCancel = document.getElementById('avatarCropCancel');
+  var avatarCropSave = document.getElementById('avatarCropSave');
+
+  var coverCropMask = document.getElementById('coverCropMask');
+  var coverCropClose = document.getElementById('coverCropClose');
+  var coverCropStage = document.getElementById('coverCropStage');
+  var coverCropImg = document.getElementById('coverCropImg');
+  var coverCropCancel = document.getElementById('coverCropCancel');
+  var coverCropSave = document.getElementById('coverCropSave');
+
+  var qrModalMask = document.getElementById('qrModalMask');
+  var qrModalClose = document.getElementById('qrModalClose');
+  var qrStyleClassic = document.getElementById('qrStyleClassic');
+  var qrStyleColorful = document.getElementById('qrStyleColorful');
+  var qrSpin = document.getElementById('qrSpin');
+  var qrImg = document.getElementById('qrImg');
+  var qrFooter = document.getElementById('qrFooter');
+  var qrSaveBtn = document.getElementById('qrSaveBtn');
+  var qrResetBtn = document.getElementById('qrResetBtn');
+  var qrResetConfirmMask = document.getElementById('qrResetConfirmMask');
+  var qrResetConfirmBtn = document.getElementById('qrResetConfirmBtn');
+  var qrResetCancelBtn = document.getElementById('qrResetCancelBtn');
+
+  var lightbox = document.getElementById('lightbox');
+  var lbImg = document.getElementById('lbImg');
+  var avatarFileInput = document.getElementById('avatarFileInput');
+  var coverFileInput = document.getElementById('coverFileInput');
+  var toastEl = document.getElementById('toast');
+
+  var ticket = '';
+  var profile = null;
+  var saving = false;
+  var lastAvatarUrl = '';
+  var lastCoverUrl = '';
+  var toastTimer = null;
+
+  function showToast(msg) {
+    if (!toastEl || !msg) return;
+    toastEl.textContent = msg;
+    toastEl.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () {
+      toastEl.classList.remove('show');
+      toastTimer = null;
+    }, 1800);
+  }
+
+  function utf8Bytes(str) {
+    if (window.TextEncoder) return new TextEncoder().encode(String(str || '')).length;
+    return unescape(encodeURIComponent(String(str || ''))).length;
+  }
+
+  function halfWidthUnits(str) {
+    var s = String(str || '');
+    var n = 0;
+    for (var i = 0; i < s.length; i++) {
+      n += s.charCodeAt(i) < 128 ? 1 : 2;
+    }
+    return n;
+  }
+
+  function coverOffsetPercent(offset) {
+    var n = Number(offset);
+    var clamped = Math.max(-10000, Math.min(10000, isFinite(n) ? n : 0));
+    return Math.round(((clamped / 10000) * 0.5 + 0.5) * 100);
+  }
+
+  function avatarColor(name) {
+    var colors = ['#4e8cf7', '#52b788', '#e68a4d', '#8e6ce8', '#d66886', '#45a3b8'];
+    var h = 0;
+    var s = String(name || '我');
+    for (var i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return colors[h % colors.length];
+  }
+
+  function formatRegion(reg) {
+    if (!reg) return '';
+    return [reg.country, reg.province, reg.city].map(function (p) { return String(p || '').trim(); }).filter(Boolean).join(' · ');
+  }
+
+  function genderLabel(g) {
+    if (g === 'male') return '男';
+    if (g === 'female') return '女';
+    return '未设置';
+  }
+
+  function authHeaders(extra) {
+    var h = Object.assign({}, extra || {});
+    if (ticket) h['X-Me-Ticket'] = ticket;
+    if (initData) h['X-Me-Init-Data'] = initData;
+    if (sig) h['X-Me-Sig'] = sig;
+    return h;
+  }
+
+  function hasOpenOverlay() {
+    return !lightbox.hidden || !qrResetConfirmMask.hidden || !qrModalMask.hidden ||
+      !avatarCropMask.hidden || !coverCropMask.hidden || !textEditMask.hidden ||
+      !regionSheetMask.hidden || !genderSheetMask.hidden || !avatarSheetMask.hidden || !coverSheetMask.hidden;
+  }
+
+  function syncBackButton() {
+    var open = hasOpenOverlay();
+    document.body.classList.toggle('modal-open', open);
+    if (inTg) postTg('web_app_setup_back_button', {is_visible: open});
+  }
+
+  function closeTopOverlay() {
+    if (!lightbox.hidden) { lightbox.hidden = true; lbImg.removeAttribute('src'); syncBackButton(); return; }
+    if (!qrResetConfirmMask.hidden) { qrResetConfirmMask.hidden = true; syncBackButton(); return; }
+    if (!qrModalMask.hidden) { closeQrModal(); return; }
+    if (!avatarCropMask.hidden) { closeAvatarCrop(); return; }
+    if (!coverCropMask.hidden) { closeCoverCrop(); return; }
+    if (!textEditMask.hidden) { textEditMask.hidden = true; syncBackButton(); return; }
+    if (!regionSheetMask.hidden) { regionSheetMask.hidden = true; syncBackButton(); return; }
+    if (!genderSheetMask.hidden) { genderSheetMask.hidden = true; syncBackButton(); return; }
+    if (!avatarSheetMask.hidden) { avatarSheetMask.hidden = true; syncBackButton(); return; }
+    if (!coverSheetMask.hidden) { coverSheetMask.hidden = true; syncBackButton(); return; }
+  }
+
+  // Bind Telegram BackButton & Escape
+  (function bindBack() {
+    var lastAt = 0;
+    function fire() {
+      var now = Date.now();
+      if (now - lastAt < 160) return;
+      lastAt = now;
+      if (hasOpenOverlay()) closeTopOverlay();
+    }
+    window.Telegram = window.Telegram || {};
+    window.Telegram.WebView = window.Telegram.WebView || {};
+    var prevWv = window.Telegram.WebView.receiveEvent;
+    window.Telegram.WebView.receiveEvent = function (ev, data) {
+      if (ev === 'back_button_pressed') fire();
+      if (typeof prevWv === 'function') prevWv(ev, data);
+    };
+    window.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && hasOpenOverlay()) closeTopOverlay();
+    });
+  })();
+
+  coverPhoto.onload = function () {
+    if (!lastCoverUrl) return;
+    coverPhoto.classList.add('ready');
+    coverBox.classList.add('has-photo');
+  };
+  coverPhoto.onerror = function () {
+    coverPhoto.classList.remove('ready');
+    coverBox.classList.remove('has-photo');
+  };
+  coverAura.onload = function () { coverAura.classList.add('ready'); };
+  coverAura.onerror = function () { coverAura.classList.remove('ready'); };
+
+  function renderProfile() {
+    if (!profile) return;
+    loadingBox.hidden = true;
+    errorBox.hidden = true;
+    mainContent.hidden = false;
+
+    var nickDisp = profile.nicknameRendered || profile.nickname || '未设置';
+    var wxidDisp = profile.alias || profile.username || '';
+    heroName.textContent = nickDisp;
+    heroIdText.textContent = wxidDisp ? ('微信号：' + wxidDisp) : '微信号：未设置';
+
+    // Avatar
+    var avUrl = profile.avatarUrl || '';
+    if (avUrl !== lastAvatarUrl) {
+      lastAvatarUrl = avUrl;
+      avatarClip.innerHTML = '';
+      avatarClip.style.background = avatarColor(nickDisp);
+      var ch = (nickDisp || '我').trim().slice(0, 1) || '我';
+      if (avUrl) {
+        var img = document.createElement('img');
+        img.loading = 'eager';
+        img.fetchPriority = 'high';
+        img.decoding = 'async';
+        img.alt = nickDisp;
+        img.src = avUrl;
+        img.onerror = function () { avatarClip.innerHTML = ''; avatarClip.textContent = ch; };
+        avatarClip.appendChild(img);
+        coverAura.classList.remove('ready');
+        coverAura.src = avUrl;
+      } else {
+        avatarClip.textContent = ch;
+        coverAura.classList.remove('ready');
+        coverAura.removeAttribute('src');
+      }
+    }
+
+    // Cover
+    var covUrl = profile.coverUrl || '';
+    coverPhoto.style.objectPosition = '50% ' + coverOffsetPercent(profile.coverOffset) + '%';
+    if (covUrl) {
+      if (covUrl !== lastCoverUrl) {
+        lastCoverUrl = covUrl;
+        coverPhoto.classList.remove('ready');
+        coverBox.classList.remove('has-photo');
+        coverPhoto.src = covUrl;
+        if (coverPhoto.complete && coverPhoto.naturalWidth > 0) {
+          coverPhoto.classList.add('ready');
+          coverBox.classList.add('has-photo');
+        }
+      }
+    } else if (lastCoverUrl) {
+      lastCoverUrl = '';
+      coverPhoto.classList.remove('ready');
+      coverBox.classList.remove('has-photo');
+      coverPhoto.removeAttribute('src');
+    }
+
+    valNickname.textContent = nickDisp;
+    valNickname.classList.toggle('placeholder', !profile.nickname);
+
+    var gLabel = genderLabel(profile.gender);
+    valGender.textContent = gLabel;
+    valGender.classList.toggle('placeholder', profile.gender === 'unspecified');
+
+    var regText = formatRegion(profile.region);
+    valRegion.textContent = regText || '未设置';
+    valRegion.classList.toggle('placeholder', !regText);
+
+    var sigText = profile.signatureRendered || profile.signature || '';
+    valSignature.textContent = sigText || '未设置';
+    valSignature.classList.toggle('placeholder', !sigText);
+
+    var patText = profile.patSuffixRendered || profile.patSuffix || '';
+    valPat.textContent = patText ? ('拍了拍我「' + patText + '」') : '未设置';
+    valPat.classList.toggle('placeholder', !patText);
+
+    momentsSection.hidden = !profile.momentsUrl;
+  }
+
+  async function apiData(body) {
+    var payload = Object.assign({initData: initData, ticket: ticket, sig: sig}, body || {});
+    var res = await fetch(base + '/me/' + encodeURIComponent(eid) + '/data', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload),
+      cache: 'no-store'
+    });
+    var data = {};
+    try { data = await res.json(); } catch (e) {}
+    if (!res.ok) throw new Error(data.error || ('请求失败（' + res.status + '）'));
+    if (data.ticket) ticket = data.ticket;
+    return data;
+  }
+
+  async function loadProfile(refresh) {
+    if (!profile) {
+      loadingBox.hidden = false;
+      errorBox.hidden = true;
+      mainContent.hidden = true;
+    }
+    if (refresh) refreshBtn.classList.add('spinning');
+    try {
+      var data = await apiData({action: refresh ? 'refresh' : '', refresh: !!refresh});
+      profile = data.profile;
+      renderProfile();
+      if (refresh) showToast('已从微信刷新');
+    } catch (err) {
+      if (!profile) {
+        loadingBox.hidden = true;
+        errorText.textContent = (err && err.message) || '加载失败';
+        errorBox.hidden = false;
+      } else {
+        showToast((err && err.message) || '刷新失败');
+      }
+    } finally {
+      refreshBtn.classList.remove('spinning');
+    }
+  }
+
+  async function patchProfile(fields, successMsg) {
+    if (saving) return false;
+    saving = true;
+    try {
+      var data = await apiData({action: 'patch', fields: fields});
+      profile = data.profile;
+      renderProfile();
+      if (successMsg) showToast(successMsg);
+      return true;
+    } catch (err) {
+      showToast((err && err.message) || '保存失败');
+      return false;
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function copyText(text, label) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制' + (label || '内容'));
+        return;
+      }
+    } catch (e) {}
+    var ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); showToast('已复制' + (label || '内容')); } catch (e) { showToast('复制失败'); }
+    document.body.removeChild(ta);
+  }
+
+  // Copy WeChat ID
+  function copyWechatId() {
+    var wxid = profile && (profile.alias || profile.username);
+    if (wxid) copyText(wxid, '微信号');
+  }
+  heroIdBtn.addEventListener('click', copyWechatId);
+
+  refreshBtn.addEventListener('click', function (e) {
+    e.stopPropagation();
+    loadProfile(true);
+  });
+  retryBtn.addEventListener('click', function () { loadProfile(false); });
+
+  // Text Field Edit Sheet
+  var activeTextField = '';
+  function updateTextEditState() {
+    var isArea = activeTextField === 'signature';
+    var val = isArea ? textEditArea.value : textEditInput.value;
+    var trimmed = val.trim();
+    var over = false;
+    var emptyInvalid = false;
+    if (activeTextField === 'nickname') {
+      var b = utf8Bytes(trimmed);
+      textEditCount.textContent = b + ' / 64 字节';
+      over = b > 64;
+      emptyInvalid = !trimmed;
+    } else if (activeTextField === 'signature') {
+      var u = halfWidthUnits(trimmed);
+      textEditCount.textContent = u + ' / 60';
+      over = u > 60;
+    } else if (activeTextField === 'patSuffix') {
+      var pb = utf8Bytes(trimmed);
+      textEditCount.textContent = pb + ' / 16 字节';
+      over = pb > 16;
+      patPreview.hidden = false;
+      patPreview.textContent = trimmed ? ('预览：朋友拍了拍我「' + trimmed + '」') : '留空将清除拍一拍后缀';
+    }
+    textEditCount.classList.toggle('over', over);
+    textEditSave.disabled = over || emptyInvalid || saving;
+  }
+
+  function openTextEdit(field) {
+    if (!profile) return;
+    activeTextField = field;
+    patPreview.hidden = true;
+    if (field === 'nickname') {
+      textEditTitle.textContent = '修改昵称';
+      textEditHint.textContent = '支持表情与中英文';
+      textEditInput.hidden = false;
+      textEditArea.hidden = true;
+      textEditInput.placeholder = '输入新昵称';
+      textEditInput.value = profile.nickname || '';
+    } else if (field === 'signature') {
+      textEditTitle.textContent = '修改个性签名';
+      textEditHint.textContent = '留空可清除签名';
+      textEditInput.hidden = true;
+      textEditArea.hidden = false;
+      textEditArea.placeholder = '写点什么介绍自己…';
+      textEditArea.value = profile.signature || '';
+    } else if (field === 'patSuffix') {
+      textEditTitle.textContent = '设置拍一拍';
+      textEditHint.textContent = '最多 16 字节（约 5 个汉字）';
+      textEditInput.hidden = false;
+      textEditArea.hidden = true;
+      textEditInput.placeholder = '例如 的小脑袋';
+      textEditInput.value = profile.patSuffix || '';
+    }
+    textEditMask.hidden = false;
+    updateTextEditState();
+    syncBackButton();
+    setTimeout(function () {
+      try { (field === 'signature' ? textEditArea : textEditInput).focus(); } catch (e) {}
+    }, 60);
+  }
+
+  textEditInput.addEventListener('input', updateTextEditState);
+  textEditArea.addEventListener('input', updateTextEditState);
+  textEditClose.addEventListener('click', function () { textEditMask.hidden = true; syncBackButton(); });
+  textEditCancel.addEventListener('click', function () { textEditMask.hidden = true; syncBackButton(); });
+  textEditMask.addEventListener('click', function (e) { if (e.target === textEditMask) { textEditMask.hidden = true; syncBackButton(); } });
+  textEditSave.addEventListener('click', async function () {
+    if (saving || !activeTextField) return;
+    var val = (activeTextField === 'signature' ? textEditArea.value : textEditInput.value).trim();
+    var fields = {};
+    fields[activeTextField] = val;
+    textEditSave.disabled = true;
+    textEditSave.textContent = '保存中…';
+    var ok = await patchProfile(fields, '已保存');
+    textEditSave.textContent = '保存';
+    if (ok) {
+      textEditMask.hidden = true;
+      syncBackButton();
+    } else {
+      updateTextEditState();
+    }
+  });
+
+  rowNickname.addEventListener('click', function () { openTextEdit('nickname'); });
+  rowSignature.addEventListener('click', function () { openTextEdit('signature'); });
+  rowPat.addEventListener('click', function () { openTextEdit('patSuffix'); });
+
+  // Gender Sheet
+  rowGender.addEventListener('click', function () {
+    if (!profile) return;
+    genderMaleBtn.classList.toggle('active', profile.gender === 'male');
+    genderFemaleBtn.classList.toggle('active', profile.gender === 'female');
+    genderSheetMask.hidden = false;
+    syncBackButton();
+  });
+  genderCancelBtn.addEventListener('click', function () { genderSheetMask.hidden = true; syncBackButton(); });
+  genderSheetMask.addEventListener('click', function (e) { if (e.target === genderSheetMask) { genderSheetMask.hidden = true; syncBackButton(); } });
+  [genderMaleBtn, genderFemaleBtn].forEach(function (btn) {
+    btn.addEventListener('click', async function () {
+      var g = btn.getAttribute('data-gender');
+      genderSheetMask.hidden = true;
+      syncBackButton();
+      if (profile && profile.gender === g) return;
+      await patchProfile({gender: g}, '性别已更新');
+    });
+  });
+
+  // Region Sheet
+  rowRegion.addEventListener('click', function () {
+    if (!profile) return;
+    var r = profile.region || {};
+    regCountry.value = r.country || '';
+    regProvince.value = r.province || '';
+    regCity.value = r.city || '';
+    regionSheetMask.hidden = false;
+    syncBackButton();
+  });
+  regionClose.addEventListener('click', function () { regionSheetMask.hidden = true; syncBackButton(); });
+  regionSheetMask.addEventListener('click', function (e) { if (e.target === regionSheetMask) { regionSheetMask.hidden = true; syncBackButton(); } });
+  regionClear.addEventListener('click', function () {
+    regCountry.value = '';
+    regProvince.value = '';
+    regCity.value = '';
+  });
+  regionSave.addEventListener('click', async function () {
+    if (saving) return;
+    regionSave.disabled = true;
+    regionSave.textContent = '保存中…';
+    var ok = await patchProfile({
+      region: {
+        country: regCountry.value.trim(),
+        province: regProvince.value.trim(),
+        city: regCity.value.trim()
+      }
+    }, '地区已更新');
+    regionSave.disabled = false;
+    regionSave.textContent = '保存';
+    if (ok) {
+      regionSheetMask.hidden = true;
+      syncBackButton();
+    }
+  });
+
+  // My Moments navigation
+  rowMyMoments.addEventListener('click', function () {
+    if (!profile || !profile.momentsUrl) return;
+    try {
+      var arr = JSON.parse(sessionStorage.getItem('wxMiniAppBackStack') || '[]');
+      if (!Array.isArray(arr)) arr = [];
+      arr.push(location.href);
+      sessionStorage.setItem('wxMiniAppBackStack', JSON.stringify(arr.slice(-8)));
+    } catch (e) {}
+    location.href = profile.momentsUrl;
+  });
+
+  // Lightbox
+  function openLightbox(url) {
+    if (!url) return;
+    lbImg.src = url;
+    lightbox.hidden = false;
+    syncBackButton();
+  }
+  lightbox.addEventListener('click', function () {
+    lightbox.hidden = true;
+    lbImg.removeAttribute('src');
+    syncBackButton();
+  });
+
+  // Avatar Action Sheet + Interactive Square Crop (PNG up to 2560px)
+  var avFile = null, avObjUrl = '', avZoom = 1, avPanX = 0, avPanY = 0, avUploading = false;
+  var avStageSize = 240;
+
+  function openAvatarSheet() {
+    if (!profile) return;
+    avatarSheetView.hidden = !profile.avatarUrl;
+    avatarSheetMask.hidden = false;
+    syncBackButton();
+  }
+  avatarBtn.addEventListener('click', function (e) { e.stopPropagation(); openAvatarSheet(); });
+  avatarSheetCancel.addEventListener('click', function () { avatarSheetMask.hidden = true; syncBackButton(); });
+  avatarSheetMask.addEventListener('click', function (e) { if (e.target === avatarSheetMask) { avatarSheetMask.hidden = true; syncBackButton(); } });
+  avatarSheetView.addEventListener('click', function () {
+    avatarSheetMask.hidden = true;
+    syncBackButton();
+    if (profile && profile.avatarUrl) openLightbox(profile.avatarUrl);
+  });
+  avatarSheetChange.addEventListener('click', function () {
+    avatarSheetMask.hidden = true;
+    syncBackButton();
+    avatarFileInput.value = '';
+    avatarFileInput.click();
+  });
+
+  function updateAvatarCropTransform() {
+    var natW = avatarCropImg.naturalWidth || 1;
+    var natH = avatarCropImg.naturalHeight || 1;
+    var baseScale = Math.max(avStageSize / natW, avStageSize / natH);
+    var dispW = natW * baseScale * avZoom;
+    var dispH = natH * baseScale * avZoom;
+    var maxX = Math.max(0, (dispW - avStageSize) / 2);
+    var maxY = Math.max(0, (dispH - avStageSize) / 2);
+    avPanX = Math.max(-maxX, Math.min(maxX, avPanX));
+    avPanY = Math.max(-maxY, Math.min(maxY, avPanY));
+    avatarCropImg.style.width = dispW + 'px';
+    avatarCropImg.style.height = dispH + 'px';
+    avatarCropImg.style.transform = 'translate(calc(-50% + ' + avPanX + 'px), calc(-50% + ' + avPanY + 'px))';
+  }
+
+  function openAvatarCrop(file) {
+    if (!file) return;
+    if (file.size > MAX_IMAGE_BYTES) { showToast('头像图片不能超过 10 MiB'); return; }
+    if (avObjUrl) { try { URL.revokeObjectURL(avObjUrl); } catch (e) {} }
+    avFile = file;
+    avObjUrl = URL.createObjectURL(file);
+    avZoom = 1; avPanX = 0; avPanY = 0; avUploading = false;
+    avatarCropZoom.value = '1';
+    avatarCropSave.disabled = false;
+    avatarCropSave.textContent = '设为头像';
+    avatarCropImg.onload = function () { updateAvatarCropTransform(); };
+    avatarCropImg.src = avObjUrl;
+    avatarCropMask.hidden = false;
+    syncBackButton();
+  }
+
+  function closeAvatarCrop() {
+    if (avUploading) return;
+    avatarCropMask.hidden = true;
+    avFile = null;
+    avatarCropImg.removeAttribute('src');
+    if (avObjUrl) { try { URL.revokeObjectURL(avObjUrl); } catch (e) {} avObjUrl = ''; }
+    avatarFileInput.value = '';
+    syncBackButton();
+  }
+
+  avatarFileInput.addEventListener('change', function () {
+    var f = avatarFileInput.files && avatarFileInput.files[0];
+    if (f) openAvatarCrop(f);
+  });
+  avatarCropClose.addEventListener('click', closeAvatarCrop);
+  avatarCropCancel.addEventListener('click', closeAvatarCrop);
+  avatarCropMask.addEventListener('click', function (e) { if (e.target === avatarCropMask) closeAvatarCrop(); });
+  avatarCropZoom.addEventListener('input', function () {
+    avZoom = Math.max(1, Math.min(3, parseFloat(avatarCropZoom.value) || 1));
+    updateAvatarCropTransform();
+  });
+
+  (function bindAvatarDrag() {
+    var dragging = false, sx = 0, sy = 0, ox = 0, oy = 0;
+    avatarCropStage.addEventListener('pointerdown', function (e) {
+      dragging = true; sx = e.clientX; sy = e.clientY; ox = avPanX; oy = avPanY;
+      try { avatarCropStage.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    avatarCropStage.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      avPanX = ox + (e.clientX - sx);
+      avPanY = oy + (e.clientY - sy);
+      updateAvatarCropTransform();
+    });
+    function end(e) {
+      if (!dragging) return;
+      dragging = false;
+      try { avatarCropStage.releasePointerCapture(e.pointerId); } catch (err) {}
+    }
+    avatarCropStage.addEventListener('pointerup', end);
+    avatarCropStage.addEventListener('pointercancel', end);
+  })();
+
+  function renderCroppedAvatarBlob() {
+    return new Promise(function (resolve, reject) {
+      var natW = avatarCropImg.naturalWidth;
+      var natH = avatarCropImg.naturalHeight;
+      if (!natW || !natH) { reject(new Error('图片无效')); return; }
+      var selected = Math.max(1, Math.floor(Math.min(natW, natH) / avZoom));
+      var edge = Math.min(selected, MAX_AVATAR_EDGE);
+      var baseScale = Math.max(avStageSize / natW, avStageSize / natH);
+      var dispW = natW * baseScale * avZoom;
+      var dispH = natH * baseScale * avZoom;
+      var left = (avStageSize - dispW) / 2 + avPanX;
+      var top = (avStageSize - dispH) / 2 + avPanY;
+      var canvas = document.createElement('canvas');
+      canvas.width = edge;
+      canvas.height = edge;
+      var ctx = canvas.getContext('2d');
+      if (!ctx) { reject(new Error('无法创建画布')); return; }
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, edge, edge);
+      var k = edge / avStageSize;
+      ctx.drawImage(avatarCropImg, left * k, top * k, dispW * k, dispH * k);
+      var preferPng = avFile && avFile.type === 'image/png';
+      var primaryMime = preferPng ? 'image/png' : 'image/jpeg';
+      canvas.toBlob(function (blob) {
+        if (blob && blob.size <= MAX_IMAGE_BYTES) {
+          resolve({blob: blob, mime: primaryMime});
+          return;
+        }
+        canvas.toBlob(function (fb) {
+          if (!fb || fb.size > MAX_IMAGE_BYTES) {
+            reject(new Error('裁剪后的图片超过 10 MiB'));
+          } else {
+            resolve({blob: fb, mime: 'image/jpeg'});
+          }
+        }, 'image/jpeg', 0.9);
+      }, primaryMime, 0.92);
+    });
+  }
+
+  avatarCropSave.addEventListener('click', async function () {
+    if (!avFile || avUploading) return;
+    avUploading = true;
+    avatarCropSave.disabled = true;
+    avatarCropSave.textContent = '上传中…';
+    try {
+      var out = await renderCroppedAvatarBlob();
+      var res = await fetch(base + '/me/' + encodeURIComponent(eid) + '/avatar', {
+        method: 'POST',
+        headers: authHeaders({'Content-Type': out.mime}),
+        body: out.blob,
+        cache: 'no-store'
+      });
+      var data = {};
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data.ok) throw new Error(data.error || ('上传失败（' + res.status + '）'));
+      if (data.ticket) ticket = data.ticket;
+      profile = data.profile;
+      avUploading = false;
+      closeAvatarCrop();
+      renderProfile();
+      showToast('头像已更新');
+    } catch (err) {
+      avUploading = false;
+      avatarCropSave.disabled = false;
+      avatarCropSave.textContent = '设为头像';
+      showToast((err && err.message) || '更换头像失败');
+    }
+  });
+
+  // Cover Action Sheet + Vertical Drag Crop
+  var covFile = null, covObjUrl = '', covOffset = 0, covUploading = false;
+
+  function openCoverSheet() {
+    if (!profile) return;
+    coverSheetView.hidden = !profile.coverUrl;
+    coverSheetMask.hidden = false;
+    syncBackButton();
+  }
+  coverBox.addEventListener('click', function (e) {
+    if (e.target && e.target.closest && e.target.closest('#refreshBtn')) return;
+    openCoverSheet();
+  });
+  coverEditBtn.addEventListener('click', function (e) { e.stopPropagation(); openCoverSheet(); });
+  coverSheetCancel.addEventListener('click', function () { coverSheetMask.hidden = true; syncBackButton(); });
+  coverSheetMask.addEventListener('click', function (e) { if (e.target === coverSheetMask) { coverSheetMask.hidden = true; syncBackButton(); } });
+  coverSheetView.addEventListener('click', function () {
+    coverSheetMask.hidden = true;
+    syncBackButton();
+    if (profile && profile.coverUrl) openLightbox(profile.coverUrl);
+  });
+  coverSheetChange.addEventListener('click', function () {
+    coverSheetMask.hidden = true;
+    syncBackButton();
+    coverFileInput.value = '';
+    coverFileInput.click();
+  });
+
+  function applyCoverCropOffset(v) {
+    covOffset = Math.max(-1, Math.min(1, isFinite(v) ? v : 0));
+    coverCropImg.style.objectPosition = '50% ' + coverOffsetPercent(covOffset * 10000) + '%';
+  }
+  function openCoverCrop(file) {
+    if (!file) return;
+    if (file.size > MAX_IMAGE_BYTES) { showToast('封面图片不能超过 10 MiB'); return; }
+    if (covObjUrl) { try { URL.revokeObjectURL(covObjUrl); } catch (e) {} }
+    covFile = file;
+    covObjUrl = URL.createObjectURL(file);
+    covUploading = false;
+    coverCropSave.disabled = false;
+    coverCropSave.textContent = '设为封面';
+    coverCropImg.src = covObjUrl;
+    applyCoverCropOffset(0);
+    coverCropMask.hidden = false;
+    syncBackButton();
+  }
+  function closeCoverCrop() {
+    if (covUploading) return;
+    coverCropMask.hidden = true;
+    covFile = null;
+    coverCropImg.removeAttribute('src');
+    if (covObjUrl) { try { URL.revokeObjectURL(covObjUrl); } catch (e) {} covObjUrl = ''; }
+    coverFileInput.value = '';
+    syncBackButton();
+  }
+  coverFileInput.addEventListener('change', function () {
+    var f = coverFileInput.files && coverFileInput.files[0];
+    if (f) openCoverCrop(f);
+  });
+  coverCropClose.addEventListener('click', closeCoverCrop);
+  coverCropCancel.addEventListener('click', closeCoverCrop);
+  coverCropMask.addEventListener('click', function (e) { if (e.target === coverCropMask) closeCoverCrop(); });
+
+  (function bindCoverDrag() {
+    var dragging = false, sy = 0, soff = 0;
+    coverCropStage.addEventListener('pointerdown', function (e) {
+      dragging = true; sy = e.clientY; soff = covOffset;
+      try { coverCropStage.setPointerCapture(e.pointerId); } catch (err) {}
+    });
+    coverCropStage.addEventListener('pointermove', function (e) {
+      if (!dragging) return;
+      var h = Math.max(120, coverCropStage.clientHeight || 210);
+      applyCoverCropOffset(soff - ((e.clientY - sy) / h) * 2);
+    });
+    function end(e) {
+      if (!dragging) return;
+      dragging = false;
+      try { coverCropStage.releasePointerCapture(e.pointerId); } catch (err) {}
+    }
+    coverCropStage.addEventListener('pointerup', end);
+    coverCropStage.addEventListener('pointercancel', end);
+  })();
+
+  coverCropSave.addEventListener('click', async function () {
+    if (!covFile || covUploading) return;
+    covUploading = true;
+    coverCropSave.disabled = true;
+    coverCropSave.textContent = '上传中…';
+    try {
+      var off = Math.round(covOffset * 10000) / 10000;
+      var res = await fetch(base + '/me/' + encodeURIComponent(eid) + '/cover?offset=' + encodeURIComponent(String(off)), {
+        method: 'POST',
+        headers: authHeaders({'Content-Type': covFile.type || 'application/octet-stream'}),
+        body: covFile,
+        cache: 'no-store'
+      });
+      var data = {};
+      try { data = await res.json(); } catch (e) {}
+      if (!res.ok || !data.ok) throw new Error(data.error || ('上传失败（' + res.status + '）'));
+      if (data.ticket) ticket = data.ticket;
+      profile = data.profile;
+      covUploading = false;
+      closeCoverCrop();
+      renderProfile();
+      showToast('朋友圈封面已更新');
+    } catch (err) {
+      covUploading = false;
+      coverCropSave.disabled = false;
+      coverCropSave.textContent = '设为封面';
+      showToast((err && err.message) || '更换封面失败');
+    }
+  });
+
+  // Personal QR Code Modal
+  var qrStyle = 'classic';
+  var qrBlobUrl = '';
+  var qrMime = 'image/png';
+  var qrLoading = false;
+
+  function setQrBusy(busy, msg) {
+    qrLoading = busy;
+    qrSaveBtn.disabled = busy || !qrBlobUrl;
+    qrResetBtn.disabled = busy;
+    if (busy) {
+      qrSpin.textContent = msg || '正在生成二维码…';
+      qrSpin.hidden = false;
+      qrImg.hidden = true;
+    }
+  }
+
+  async function fetchQr(reset) {
+    setQrBusy(true, reset ? '正在重置二维码…' : '正在生成二维码…');
+    try {
+      var path = base + '/me/' + encodeURIComponent(eid) + (reset ? '/qr/reset' : '/qr') + '?style=' + encodeURIComponent(qrStyle);
+      var res = await fetch(path, {
+        method: reset ? 'POST' : 'GET',
+        headers: authHeaders(),
+        cache: 'no-store'
+      });
+      if (!res.ok) {
+        var errObj = {};
+        try { errObj = await res.json(); } catch (e) {}
+        throw new Error(errObj.error || ('获取二维码失败（' + res.status + '）'));
+      }
+      var blob = await res.blob();
+      qrMime = (res.headers.get('Content-Type') || 'image/png').split(';')[0].trim();
+      var footerRaw = (res.headers.get('X-Qr-Code-Footer') || '').trim();
+      if (footerRaw) {
+        try { qrFooter.textContent = decodeURIComponent(footerRaw); } catch (e) { qrFooter.textContent = footerRaw; }
+      }
+      if (qrBlobUrl) { try { URL.revokeObjectURL(qrBlobUrl); } catch (e) {} }
+      qrBlobUrl = URL.createObjectURL(blob);
+      qrImg.src = qrBlobUrl;
+      qrImg.hidden = false;
+      qrSpin.hidden = true;
+      setQrBusy(false);
+      if (reset) showToast('已重置个人二维码');
+    } catch (err) {
+      qrSpin.textContent = (err && err.message) || '获取二维码失败';
+      qrSpin.hidden = false;
+      qrImg.hidden = true;
+      setQrBusy(false);
+    }
+  }
+
+  function openQrModal() {
+    qrStyleClassic.classList.toggle('active', qrStyle === 'classic');
+    qrStyleColorful.classList.toggle('active', qrStyle === 'colorful');
+    qrModalMask.hidden = false;
+    syncBackButton();
+    fetchQr(false);
+  }
+  function closeQrModal() {
+    qrModalMask.hidden = true;
+    qrResetConfirmMask.hidden = true;
+    syncBackButton();
+  }
+
+  heroQrBtn.addEventListener('click', function (e) { e.stopPropagation(); openQrModal(); });
+  qrModalClose.addEventListener('click', closeQrModal);
+  qrModalMask.addEventListener('click', function (e) { if (e.target === qrModalMask) closeQrModal(); });
+  [qrStyleClassic, qrStyleColorful].forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var st = btn.getAttribute('data-style');
+      if (st === qrStyle || qrLoading) return;
+      qrStyle = st;
+      qrStyleClassic.classList.toggle('active', qrStyle === 'classic');
+      qrStyleColorful.classList.toggle('active', qrStyle === 'colorful');
+      fetchQr(false);
+    });
+  });
+  qrSaveBtn.addEventListener('click', function () {
+    if (!qrBlobUrl) return;
+    var ext = qrMime.indexOf('jpeg') >= 0 ? 'jpg' : 'png';
+    var a = document.createElement('a');
+    a.href = qrBlobUrl;
+    a.download = 'wechat-qr-' + ((profile && (profile.alias || profile.username)) || 'me') + '.' + ext;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    showToast('已开始保存二维码');
+  });
+  qrResetBtn.addEventListener('click', function () {
+    if (qrLoading) return;
+    qrResetConfirmMask.hidden = false;
+    syncBackButton();
+  });
+  qrResetCancelBtn.addEventListener('click', function () { qrResetConfirmMask.hidden = true; syncBackButton(); });
+  qrResetConfirmMask.addEventListener('click', function (e) { if (e.target === qrResetConfirmMask) { qrResetConfirmMask.hidden = true; syncBackButton(); } });
+  qrResetConfirmBtn.addEventListener('click', function () {
+    qrResetConfirmMask.hidden = true;
+    syncBackButton();
+    fetchQr(true);
+  });
+
+  loadProfile(false);
+})();
+</script>
+</body>
+</html>

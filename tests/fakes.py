@@ -6,6 +6,7 @@ import json
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx
 from telethon import errors, functions, types
@@ -150,6 +151,11 @@ class FakeDaemon:
         self.own_avatar_missing: bool = False
         self.own_avatar_revision: str | None = None
         self.own_avatar_get_requests: int = 0
+        self.own_avatar_uploads: list[tuple[bytes, str]] = []
+        self.own_profile_patches: list[dict] = []
+        self.own_qr_requests: list[tuple[str, str]] = []
+        self.own_qr_version: int = 1
+        self.own_qr_error: tuple[int, str] | None = None
         self.own_cover: tuple[bytes, str] | None = None
         self.own_cover_offset: int = 0
         self.own_cover_revision: str | None = None
@@ -252,6 +258,46 @@ class FakeDaemon:
             if isinstance(self.own_profile_override, dict):
                 payload.update(self.own_profile_override)
             return httpx.Response(200, json=payload)
+        if rest == ["profile"] and m == "PATCH":
+            body = json.loads(request.content) if request.content else {}
+            self.own_profile_patches.append(body)
+            if isinstance(self.profile_error, tuple):
+                st, code = self.profile_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            cur = dict(self.own_profile_override or {})
+            if "gender" in body and body["gender"] == "unspecified" and cur.get("gender") in ("male", "female"):
+                return httpx.Response(400, json={"error": {"code": "gender_cannot_be_cleared"}})
+            for k in ("nickname", "gender", "region", "signature", "patSuffix"):
+                if k in body and body[k] is not None:
+                    cur[k] = body[k]
+                    if k == "patSuffix":
+                        cur["patSuffixVersion"] = int(cur.get("patSuffixVersion") or 0) + 1
+            self.own_profile_override = cur
+            cover_avail = self.own_cover is not None
+            av_avail = not self.own_avatar_missing
+            self_ct = self.contacts.get(self.self_wxid) or {}
+            payload = {
+                "accountId": ACC,
+                "username": self.self_wxid,
+                "alias": self_ct.get("alias") or "demo_self",
+                "nickname": self_ct.get("nickname") or self_ct.get("displayName") or "Demo Self",
+                "gender": "unspecified",
+                "region": {"country": "", "province": "", "city": ""},
+                "signature": self_ct.get("signature") or "",
+                "patSuffix": "",
+                "patSuffixVersion": 0,
+                "avatarAvailable": av_avail,
+                "avatarRevision": self.own_avatar_revision if av_avail else None,
+                "cover": {
+                    "available": cover_avail,
+                    "objectId": "100001" if cover_avail else None,
+                    "offset": self.own_cover_offset if cover_avail else 0,
+                    "revision": self.own_cover_revision if cover_avail else None,
+                },
+                "syncedAt": "2026-12-16T22:18:57Z",
+            }
+            payload.update(cur)
+            return httpx.Response(200, json=payload)
         if rest == ["profile", "avatar"] and m == "GET":
             self.own_avatar_get_requests += 1
             if self.own_avatar_missing:
@@ -260,6 +306,72 @@ class FakeDaemon:
                 raw, ctype = self.own_avatar
                 return httpx.Response(200, content=raw, headers={"content-type": ctype})
             return httpx.Response(200, content=AVATAR, headers={"content-type": "image/png"})
+        if rest == ["profile", "avatar"] and m == "PUT":
+            raw = bytes(request.content or b"")
+            ctype = request.headers.get("content-type") or ""
+            self.own_avatar_uploads.append((raw, ctype))
+            if isinstance(self.profile_error, tuple):
+                st, code = self.profile_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            self.own_avatar_missing = False
+            self.own_avatar = (raw, ctype or "image/png")
+            self.own_avatar_revision = f"av-rev-{len(self.own_avatar_uploads)}"
+            cover_avail = self.own_cover is not None
+            self_ct = self.contacts.get(self.self_wxid) or {}
+            payload = {
+                "accountId": ACC,
+                "username": self.self_wxid,
+                "alias": self_ct.get("alias") or "demo_self",
+                "nickname": self_ct.get("nickname") or self_ct.get("displayName") or "Demo Self",
+                "gender": "unspecified",
+                "region": {"country": "", "province": "", "city": ""},
+                "signature": self_ct.get("signature") or "",
+                "patSuffix": "",
+                "patSuffixVersion": 0,
+                "avatarAvailable": True,
+                "avatarRevision": self.own_avatar_revision,
+                "cover": {
+                    "available": cover_avail,
+                    "objectId": "100001" if cover_avail else None,
+                    "offset": self.own_cover_offset if cover_avail else 0,
+                    "revision": self.own_cover_revision if cover_avail else None,
+                },
+                "syncedAt": "2026-12-16T22:18:57Z",
+            }
+            if isinstance(self.own_profile_override, dict):
+                payload.update(self.own_profile_override)
+            return httpx.Response(200, json=payload)
+        if rest == ["profile", "qr-code"] and m == "GET":
+            style = request.url.params.get("style") or "classic"
+            self.own_qr_requests.append(("GET", style))
+            if self.own_qr_error:
+                st, code = self.own_qr_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            return httpx.Response(
+                200,
+                content=AVATAR,
+                headers={
+                    "content-type": "image/png",
+                    "x-qr-code-url": f"https://u.wechat.com/qr-{style}-v{self.own_qr_version}",
+                    "x-qr-code-footer": quote("扫一扫上面的二维码图案，加我为朋友。", safe=""),
+                },
+            )
+        if rest == ["profile", "qr-code", "reset"] and m == "POST":
+            style = request.url.params.get("style") or "classic"
+            self.own_qr_requests.append(("POST", style))
+            if self.own_qr_error:
+                st, code = self.own_qr_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            self.own_qr_version += 1
+            return httpx.Response(
+                200,
+                content=AVATAR,
+                headers={
+                    "content-type": "image/png",
+                    "x-qr-code-url": f"https://u.wechat.com/qr-{style}-v{self.own_qr_version}",
+                    "x-qr-code-footer": quote("扫一扫上面的二维码图案，加我为朋友。", safe=""),
+                },
+            )
         if rest == ["profile", "cover"] and m == "GET":
             self.cover_get_requests += 1
             if self.cover_error:

@@ -1242,7 +1242,7 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             rm_plain,
             {
-                "keyboard": [[{"text": "朋友圈"}, {"text": "通讯录"}]],
+                "keyboard": [[{"text": "朋友圈"}, {"text": "通讯录"}, {"text": "我"}]],
                 "resize_keyboard": True,
                 "is_persistent": True,
             },
@@ -1257,9 +1257,10 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(rm_wa["resize_keyboard"])
             self.assertTrue(rm_wa["is_persistent"])
             row = rm_wa["keyboard"][0]
-            self.assertEqual([b["text"] for b in row], ["朋友圈", "通讯录"])
+            self.assertEqual([b["text"] for b in row], ["朋友圈", "通讯录", "我"])
             self.assertTrue(row[0]["web_app"]["url"].startswith("https://example.com/wxcall/moments/feed?sig="))
             self.assertTrue(row[1]["web_app"]["url"].startswith("https://example.com/wxcall/directory/main?sig="))
+            self.assertTrue(row[2]["web_app"]["url"].startswith("https://example.com/wxcall/me/self?sig="))
 
             # List-of-lists with ButtonTypeSimpleWebView also serializes to reply keyboard (not inline_keyboard)
             rm_list = serialize_buttons([[

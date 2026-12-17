@@ -20,7 +20,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
@@ -673,6 +673,68 @@ class WeChatClient:
             headers={"Content-Type": ct},
             timeout=60.0,
         )
+
+    async def update_own_profile(
+        self,
+        *,
+        nickname: str | None = None,
+        gender: str | None = None,
+        region: dict[str, str] | None = None,
+        signature: str | None = None,
+        pat_suffix: str | None = None,
+    ) -> dict:
+        """Update one or more personal profile fields (`PATCH /profile`) and return the refreshed `OwnProfileView`."""
+        body: dict[str, Any] = {}
+        if nickname is not None:
+            body["nickname"] = nickname
+        if gender is not None:
+            body["gender"] = gender
+        if region is not None:
+            body["region"] = {
+                "country": str(region.get("country") or ""),
+                "province": str(region.get("province") or ""),
+                "city": str(region.get("city") or ""),
+            }
+        if signature is not None:
+            body["signature"] = signature
+        if pat_suffix is not None:
+            body["patSuffix"] = pat_suffix
+        if not body:
+            raise ValueError("at least one profile field must be provided")
+        return await self._req("PATCH", self._a("profile"), json=body)
+
+    async def upload_own_avatar(self, data: bytes, *, content_type: str = "image/png") -> dict:
+        """Upload a new personal avatar (`PUT /profile/avatar`) preserving binary `Content-Type`."""
+        ct = (content_type or "image/png").split(";")[0].strip().lower() or "image/png"
+        return await self._req(
+            "PUT",
+            self._a("profile/avatar"),
+            content=data,
+            headers={"Content-Type": ct},
+            timeout=60.0,
+        )
+
+    async def own_qr_code(self, *, style: str = "classic") -> tuple[bytes, str, str, str]:
+        """Fetch personal QR code live (`GET /profile/qr-code`) -> `(bytes, mime, qr_url, qr_footer)`."""
+        st = (style or "classic").strip().lower()
+        if st not in ("classic", "colorful"):
+            raise ValueError(f"unsupported QR style: {style!r}")
+        r = await self._req("GET", self._a("profile/qr-code"), params={"style": st}, raw=True)
+        ct = (r.headers.get("content-type") or "image/png").split(";")[0].strip().lower() or "image/png"
+        qr_url = (r.headers.get("x-qr-code-url") or "").strip()
+        qr_footer = unquote((r.headers.get("x-qr-code-footer") or "").strip())
+        return r.content, ct, qr_url, qr_footer
+
+    async def reset_own_qr_code(self, *, style: str = "classic") -> tuple[bytes, str, str, str]:
+        """Revoke previous personal QR code (`POST /profile/qr-code/reset`) -> `(bytes, mime, qr_url, qr_footer)`."""
+        st = (style or "classic").strip().lower()
+        if st not in ("classic", "colorful"):
+            raise ValueError(f"unsupported QR style: {style!r}")
+        r = await self._req("POST", self._a("profile/qr-code/reset"), params={"style": st}, raw=True)
+        ct = (r.headers.get("content-type") or "image/png").split(";")[0].strip().lower() or "image/png"
+        qr_url = (r.headers.get("x-qr-code-url") or "").strip()
+        qr_footer = unquote((r.headers.get("x-qr-code-footer") or "").strip())
+        return r.content, ct, qr_url, qr_footer
 
     async def connect(self) -> dict:
         return await self._req("POST", self._a("connect"), json={})

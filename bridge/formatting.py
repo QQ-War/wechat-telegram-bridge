@@ -370,9 +370,10 @@ WEBAPP_HELP = (
     "<b>📖 微信 ↔ Telegram 使用指南</b>\n\n"
     "每个微信会话对应一个 Telegram 群：发消息即发送到微信，<b>回复</b>即微信引用回复。\n\n"
     "<b>私聊命令</b>\n"
-    "<i>💡 底部快捷栏可直接打开「朋友圈 / 通讯录」</i>\n"
+    "<i>💡 底部快捷栏可直接打开「朋友圈 / 通讯录 / 我」</i>\n"
     "• <code>/contacts</code>（<code>/txl</code>）— 通讯录 Mini App（好友、新朋友、群聊、标签）\n"
     "• <code>/moments</code>（<code>/pyq</code>）[好友 | me | ID] — 朋友圈动态或好友相册\n"
+    "• <code>/me</code> [qr] — 个人资料 Mini App（昵称、头像、封面、拍一拍与个人二维码）\n"
     "• <code>/fav</code>（<code>/favorites</code>）[关键词 | 类型] — 微信收藏夹 Mini App\n"
     "• <code>/open</code> [关键词] — 搜索联系人/群并建群发起聊天\n"
     "• <code>/chats</code>（<code>/list</code>）[关键词] — 查看已连接的会话列表\n"
@@ -431,9 +432,10 @@ WEBAPP_TOPIC_HELP = (
     "<b>📖 微信 ↔ Telegram 使用指南（话题模式）</b>\n\n"
     "默认所有微信会话汇聚在同一个话题群（每会话一话题），也可按需把重要会话单独绑到普通群。\n\n"
     "<b>私聊命令</b>\n"
-    "<i>💡 底部快捷栏可直接打开「朋友圈 / 通讯录」</i>\n"
+    "<i>💡 底部快捷栏可直接打开「朋友圈 / 通讯录 / 我」</i>\n"
     "• <code>/contacts</code>（<code>/txl</code>）— 通讯录 Mini App（好友、新朋友、群聊、标签）\n"
     "• <code>/moments</code>（<code>/pyq</code>）[好友 | me | ID] — 朋友圈动态或好友相册\n"
+    "• <code>/me</code> [qr] — 个人资料 Mini App（昵称、头像、封面、拍一拍与个人二维码）\n"
     "• <code>/fav</code>（<code>/favorites</code>）[关键词 | 类型] — 微信收藏夹 Mini App\n"
     "• <code>/open</code> [关键词] — 为联系人/群新建话题并发起聊天\n"
     "• <code>/chats</code>（<code>/list</code>）[关键词] — 查看已连接的会话列表\n"
@@ -547,7 +549,7 @@ def format_start(
     if web_app:
         quick = (
             "<b>快速开始</b>\n"
-            "• <b>底部快捷栏</b>：点按下方「朋友圈 / 通讯录」直达微信面板\n"
+            "• <b>底部快捷栏</b>：点按下方「朋友圈 / 通讯录 / 我」直达微信面板\n"
             f"• <b>发起聊天</b>：发 <code>/open</code> [关键词] 打开或新建{noun}，<code>/chats</code> 查看已连接会话\n"
             f"• <b>{where}内常用</b>：<code>/info</code> 管理好友或群聊，<code>/call</code> 语音/视频通话，回复 <code>/recall</code> 撤回\n"
             "• <b>小技巧</b>：发 <code>@成员名</code> 触发提醒，<code>//</code> 开头仅留在 Telegram，支持原生转发\n\n"
@@ -601,6 +603,7 @@ PRIVATE_BOT_COMMANDS = [
     ("fav", "浏览、搜索与管理微信收藏夹"),
     ("moments", "浏览微信朋友圈动态与好友相册"),
     ("contacts", "打开微信通讯录（好友、新朋友、群聊、标签）"),
+    ("me", "查看或管理个人资料与微信二维码"),
     ("add", "按微信号添加微信好友"),
     ("newgroup", "勾选好友新建微信群"),
     ("syncnames", "从微信重新同步好友备注"),
@@ -656,6 +659,7 @@ TOPIC_PRIVATE_BOT_COMMANDS = [
     ("fav", "浏览、搜索与管理微信收藏夹"),
     ("moments", "浏览微信朋友圈动态与好友相册"),
     ("contacts", "打开微信通讯录（好友、新朋友、群聊、标签）"),
+    ("me", "查看或管理个人资料与微信二维码"),
     ("add", "按微信号添加微信好友"),
     ("newgroup", "勾选好友新建微信群"),
     ("syncnames", "从微信重新同步好友备注"),
@@ -704,6 +708,7 @@ TOPIC_GROUP_BOT_COMMANDS = [
 WEBAPP_PRIVATE_BOT_COMMANDS = [
     ("contacts", "微信通讯录（好友、新朋友、群聊、标签）"),
     ("moments", "微信朋友圈动态与好友相册"),
+    ("me", "个人资料、头像封面与我的二维码"),
     ("fav", "微信收藏夹"),
     ("open", "为微信会话建群发起聊天"),
     ("transfers", "查看待处理的微信转账（收款/退还）"),
@@ -717,6 +722,7 @@ WEBAPP_PRIVATE_BOT_COMMANDS = [
 WEBAPP_TOPIC_PRIVATE_BOT_COMMANDS = [
     ("contacts", "微信通讯录（好友、新朋友、群聊、标签）"),
     ("moments", "微信朋友圈动态与好友相册"),
+    ("me", "个人资料、头像封面与我的二维码"),
     ("fav", "微信收藏夹"),
     ("open", "为微信会话新建话题发起聊天"),
     ("transfers", "查看待处理的微信转账（收款/退还）"),

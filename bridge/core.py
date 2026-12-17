@@ -190,6 +190,7 @@ TOPIC_COLOR_OFFICIAL = 0xFFD67E
 _PRIVATE_NAV_ITEMS: tuple[tuple[str, str], ...] = (
     ("朋友圈", "moments"),
     ("通讯录", "directory"),
+    ("我", "me"),
 )
 
 
@@ -559,7 +560,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self.tg_ready.set()
 
     def _private_keyboard(self) -> types.ReplyKeyboardMarkup:
-        """Persistent bottom keyboard for the bot's private chat: 朋友圈 / 通讯录."""
+        """Persistent bottom keyboard for the bot's private chat: 朋友圈 / 通讯录 / 我."""
         wa = getattr(self, "web_app", None)
         use_webapp = bool(
             wa is not None and str(getattr(wa, "base_url", "") or "").lower().startswith("https://")
@@ -567,7 +568,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         btns: list[types.KeyboardButton] = []
         for label, kind in _PRIVATE_NAV_ITEMS:
             if use_webapp:
-                url = wa.moments_link(signed=True) if kind == "moments" else wa.directory_link(tab="main", signed=True)
+                if kind == "moments":
+                    url = wa.moments_link(signed=True)
+                elif kind == "me":
+                    url = wa.me_link(signed=True)
+                else:
+                    url = wa.directory_link(tab="main", signed=True)
                 btns.append(types.KeyboardButton(text=label, type=types.ButtonTypeSimpleWebView(url=url)))
             else:
                 btns.append(types.KeyboardButton(text=label, type=types.ButtonTypeDefault()))
@@ -673,6 +679,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if raw_s == "通讯录":
             self._link_wait = None
             await self.cmd_contacts(event, "")
+            return
+        if raw_s == "我":
+            self._link_wait = None
+            await self.cmd_me(event, "")
             return
         if raw.startswith("/"):
             self._link_wait = None

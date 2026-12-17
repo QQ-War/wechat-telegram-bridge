@@ -21,6 +21,7 @@ CONTACT_PREFIX = "c_"
 GROUP_PREFIX = "g_"
 DIRECTORY_PREFIX = "d_"
 RED_PACKET_PREFIX = "p_"
+ME_PREFIX = "u_"
 
 _ARTICLE_ID_RE = re.compile(r"[A-Za-z0-9]{8,32}")
 _CHINA_TZ = timezone(timedelta(hours=8))
@@ -162,6 +163,18 @@ def verify_red_packet_sig(sig: str, eid: str, bot_token: str) -> bool:
     if not sig or not eid or not bot_token:
         return False
     return hmac.compare_digest(make_red_packet_sig(eid, bot_token), sig)
+
+
+def make_me_sig(eid: str, bot_token: str) -> str:
+    """HMAC tag authenticating browser-mode `/me/{eid}?sig=...` links when `web_app_name` is unset."""
+    secret = hmac.new(b"MeProfileLink", bot_token.encode(), hashlib.sha256).digest()
+    return hmac.new(secret, eid.encode(), hashlib.sha256).hexdigest()[:24]
+
+
+def verify_me_sig(sig: str, eid: str, bot_token: str) -> bool:
+    if not sig or not eid or not bot_token:
+        return False
+    return hmac.compare_digest(make_me_sig(eid, bot_token), sig)
 
 
 def should_sign_inapp_nav(init_data: str, sig: str, bot_token: str) -> bool:

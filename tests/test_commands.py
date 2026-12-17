@@ -1178,7 +1178,7 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(kb_plain, tl_types.ReplyKeyboardMarkup)
         self.assertTrue(kb_plain.resize)
         self.assertTrue(kb_plain.persistent)
-        self.assertEqual([b.text for b in kb_plain.rows[0].buttons], ["朋友圈", "通讯录"])
+        self.assertEqual([b.text for b in kb_plain.rows[0].buttons], ["朋友圈", "通讯录", "我"])
         self.assertTrue(all(isinstance(b.type, tl_types.ButtonTypeDefault) for b in kb_plain.rows[0].buttons))
         self.assertGreater(len(bytes(kb_plain)), 0)
 
@@ -1196,10 +1196,11 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertTrue(kb_wa.resize)
             self.assertTrue(kb_wa.persistent)
             btns = kb_wa.rows[0].buttons
-            self.assertEqual([b.text for b in btns], ["朋友圈", "通讯录"])
+            self.assertEqual([b.text for b in btns], ["朋友圈", "通讯录", "我"])
             self.assertTrue(all(isinstance(b.type, tl_types.ButtonTypeSimpleWebView) for b in btns))
             self.assertTrue(btns[0].type.url.startswith("https://example.com/wxcall/moments/feed?sig="))
             self.assertTrue(btns[1].type.url.startswith("https://example.com/wxcall/directory/main?sig="))
+            self.assertTrue(btns[2].type.url.startswith("https://example.com/wxcall/me/self?sig="))
             self.assertGreater(len(bytes(kb_wa)), 0)
 
             # /start, /help, /status in private chat attach the persistent bottom keyboard
@@ -1214,7 +1215,7 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         finally:
             self.b.web_app = None
 
-        # 3) Text-button fallback in on_bot_private dispatches 朋友圈 / 通讯录 cleanly
+        # 3) Text-button fallback in on_bot_private dispatches 朋友圈 / 通讯录 / 我 cleanly
         called: list[str] = []
 
         async def rec_moments(ev, arg=""):
@@ -1223,23 +1224,27 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         async def rec_contacts(ev, arg=""):
             called.append("contacts")
 
-        orig_m, orig_c = self.b.cmd_moments, self.b.cmd_contacts
+        async def rec_me(ev, arg=""):
+            called.append("me")
+
+        orig_m, orig_c, orig_me = self.b.cmd_moments, self.b.cmd_contacts, self.b.cmd_me
         self.b.cmd_moments = rec_moments
         self.b.cmd_contacts = rec_contacts
+        self.b.cmd_me = rec_me
         try:
             priv_replies: list[tuple[str, dict]] = []
 
             async def p_reply(text, **kw):
                 priv_replies.append((text, kw))
 
-            for txt in ("朋友圈", "通讯录"):
+            for txt in ("朋友圈", "通讯录", "我"):
                 ev = SimpleNamespace(
                     sender_id=999, chat_id=999, raw_text=txt, message=SimpleNamespace(), reply=p_reply,
                 )
                 await self.b.on_bot_private(ev)
-            self.assertEqual(called, ["moments", "contacts"])
+            self.assertEqual(called, ["moments", "contacts", "me"])
         finally:
-            self.b.cmd_moments, self.b.cmd_contacts = orig_m, orig_c
+            self.b.cmd_moments, self.b.cmd_contacts, self.b.cmd_me = orig_m, orig_c, orig_me
 
     async def test_start_and_help_distinct_and_valid_html(self):
         from telethon.extensions import html as tl_html
@@ -1295,11 +1300,11 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(start_wa, help_wa)
             self.assertLess(len(start_wa), len(help_wa))
             self.assertIn("底部快捷栏", start_wa)
-            self.assertIn("朋友圈 / 通讯录", start_wa)
+            self.assertIn("朋友圈 / 通讯录 / 我", start_wa)
             self.assertNotIn("朋友圈 / 通讯录 / 收藏夹", start_wa)
             self.assertIn("<code>/info</code>", start_wa)
             self.assertIn("底部快捷栏", help_wa)
-            self.assertIn("朋友圈 / 通讯录", help_wa)
+            self.assertIn("朋友圈 / 通讯录 / 我", help_wa)
             self.assertNotIn("朋友圈 / 通讯录 / 收藏夹", help_wa)
         finally:
             self.b.web_app = None
