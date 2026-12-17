@@ -1323,6 +1323,21 @@
     pointer-events: none;
   }
   .toast[hidden] { display: none; }
+  .contact-profile-layer {
+    position: fixed;
+    inset: 0;
+    z-index: 130;
+    background: var(--bg);
+  }
+  .contact-profile-layer[hidden] { display: none; }
+  .contact-profile-frame {
+    display: block;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    border: 0;
+    background: var(--bg);
+  }
 </style>
 </head>
 <body>
@@ -1521,6 +1536,10 @@
   var modalMask = document.getElementById('modalMask');
   var modalSheet = document.getElementById('modalSheet');
   var toastEl = document.getElementById('toast');
+  var contactProfileLayer = null;
+  var contactProfileFrame = null;
+  var contactProfileOpen = false;
+  var contactProfileReady = false;
 
   var AVATAR_COLORS = ['#4f8ef7', '#07c160', '#f59f00', '#fa5151', '#7950f2', '#15aabf'];
   var PICK_MAX = 40;
@@ -2166,6 +2185,45 @@
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 
+  function ensureContactProfileFrame() {
+    if (contactProfileLayer) return;
+    contactProfileLayer = document.createElement('div');
+    contactProfileLayer.className = 'contact-profile-layer';
+    contactProfileLayer.hidden = true;
+    contactProfileFrame = document.createElement('iframe');
+    contactProfileFrame.className = 'contact-profile-frame';
+    contactProfileFrame.title = '联系人资料';
+    contactProfileFrame.addEventListener('load', function () {
+      contactProfileReady = contactProfileOpen && contactProfileFrame.src !== 'about:blank';
+    });
+    contactProfileLayer.appendChild(contactProfileFrame);
+    document.body.appendChild(contactProfileLayer);
+  }
+
+  function openContactProfileInPlace(url) {
+    var target;
+    try { target = new URL(url, location.href); } catch (e) { return false; }
+    if (target.origin !== location.origin) return false;
+    target.searchParams.set('embedded', '1');
+    target.hash = location.hash;
+    ensureContactProfileFrame();
+    contactProfileOpen = true;
+    contactProfileReady = false;
+    contactProfileLayer.hidden = false;
+    contactProfileFrame.src = target.href;
+    if (inTg) postTg('web_app_setup_back_button', {is_visible: true});
+    return true;
+  }
+
+  function closeContactProfileInPlace() {
+    if (!contactProfileOpen) return;
+    contactProfileOpen = false;
+    contactProfileReady = false;
+    if (contactProfileLayer) contactProfileLayer.hidden = true;
+    if (contactProfileFrame) contactProfileFrame.src = 'about:blank';
+    if (inTg) syncTgChrome(false, state.view !== 'main', true);
+  }
+
   async function openContactProfile(uid) {
     if (!uid || state.busyAction) return;
     haptic('light');
@@ -2173,6 +2231,7 @@
     try {
       var res = await apiCall({action: 'open_contact', uid: uid});
       if (res.pageUrl) {
+        if (openContactProfileInPlace(res.pageUrl)) return;
         saveReturnState();
         pushCrossPageBack();
         window.location.href = res.pageUrl + (inTg ? location.hash : '');
@@ -2358,6 +2417,16 @@
   }
 
   function goBack() {
+    if (contactProfileOpen) {
+      if (contactProfileReady && contactProfileFrame && contactProfileFrame.contentWindow) {
+        contactProfileFrame.contentWindow.postMessage(
+          JSON.stringify({eventType: 'back_button_pressed'}), location.origin,
+        );
+      } else {
+        closeContactProfileInPlace();
+      }
+      return true;
+    }
     if (!modalMask.hidden) { closeModal(); return true; }
     if (state.view === 'label_members') {
       state.view = 'label_detail';
@@ -2423,6 +2492,16 @@
       if (ev.source && ev.source !== window.parent) return;
       try {
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        if (contactProfileFrame && ev.source === contactProfileFrame.contentWindow && ev.origin === location.origin && d) {
+          if (d.eventType === 'contact_profile_close') {
+            closeContactProfileInPlace();
+            return;
+          }
+          if (typeof d.eventType === 'string' && d.eventType.indexOf('web_app_') === 0) {
+            postTg(d.eventType, d.eventData);
+          }
+          return;
+        }
         if (d && d.eventType === 'back_button_pressed') fire();
       } catch (e) {}
     });

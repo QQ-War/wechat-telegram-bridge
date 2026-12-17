@@ -1218,6 +1218,7 @@
   var eid = CFG.eid || '';
   var sig = CFG.sig || '';
   var initialTab = CFG.initialTab || '';
+  var embedded = CFG.embedded === true;
 
   // Telegram Mini App initData & theme extraction
   var hp = {};
@@ -1263,6 +1264,10 @@
 
   function postTg(type, data) {
     try {
+      if (embedded && window.parent !== window) {
+        window.parent.postMessage(JSON.stringify({eventType: type, eventData: data || ''}), location.origin);
+        return true;
+      }
       if (window.TelegramWebviewProxy && window.TelegramWebviewProxy.postEvent) {
         window.TelegramWebviewProxy.postEvent(type, JSON.stringify(data || ''));
       } else if (window.external && 'notify' in window.external) {
@@ -1319,6 +1324,10 @@
     } catch (e) {}
   }
   function navigateBackPrev() {
+    if (embedded) {
+      postTg('contact_profile_close');
+      return true;
+    }
     var prevUrl = '';
     try {
       var arr = JSON.parse(sessionStorage.getItem(BACK_STACK_KEY) || '[]');

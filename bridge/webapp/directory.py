@@ -640,6 +640,7 @@ class DirectoryWebMixin:
                 "sig": sig,
                 "initialTab": safe_eid or "main",
             },
+            allow_same_origin_frames=True,
         )
 
     async def _directory_page(self, request: web.Request) -> web.Response:

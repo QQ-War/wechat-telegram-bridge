@@ -581,7 +581,9 @@ class WebApp(
         if start.startswith(FAVORITES_PREFIX):  # Favorites viewer links share the Mini App's single URL
             return self._favorites_shell(start[len(FAVORITES_PREFIX):])
         if start.startswith(CONTACT_PREFIX):  # Contact profile & label editor links share the Mini App's single URL
-            return self._contact_shell(start[len(CONTACT_PREFIX):])
+            return self._contact_shell(
+                start[len(CONTACT_PREFIX):], embedded=request.query.get("embedded") == "1",
+            )
         if start.startswith(GROUP_PREFIX):  # Group info & management links share the Mini App's single URL
             return self._group_shell(start[len(GROUP_PREFIX):])
         if start.startswith(DIRECTORY_PREFIX):  # Address book / directory links share the Mini App's single URL

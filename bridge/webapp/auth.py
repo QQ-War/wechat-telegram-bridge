@@ -236,6 +236,7 @@ def render_miniapp_shell(
     cfg: dict,
     *,
     allow_media: bool = False,
+    allow_same_origin_frames: bool = False,
 ) -> web.Response:
     """Render a Mini App HTML shell directly on UTF-8 bytes with per-request CSP nonce and escaped config JSON."""
     if isinstance(template, bytes):
@@ -253,11 +254,13 @@ def render_miniapp_shell(
     )
     body = raw.replace(b"__NONCE__", nonce.encode("ascii")).replace(b"__CFG__", cfg_bytes)
     media_part = "media-src 'self' blob:; " if allow_media else ""
+    frame_part = "frame-src 'self'; " if allow_same_origin_frames else ""
     csp = (
         "default-src 'none'; "
         f"script-src 'nonce-{nonce}' 'self'; "
         "style-src 'unsafe-inline'; "
         "connect-src 'self'; "
+        f"{frame_part}"
         "img-src 'self' data: blob:; "
         f"{media_part}"
         "base-uri 'none'; "
