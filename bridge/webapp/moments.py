@@ -945,7 +945,10 @@ class MomentsWebMixin:
 
         author_name = await _name(author_id, post.get("authorName"))
         avatar_url = (
-            f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(author_id, safe='')}?ticket={quote(ticket, safe='')}"
+            self._append_avatar_ver(
+                f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(author_id, safe='')}?ticket={quote(ticket, safe='')}",
+                author_id,
+            )
             if author_id else ""
         )
 
@@ -1083,7 +1086,10 @@ class MomentsWebMixin:
             seen_uids.add(rt_user)
         rt_name = await self.bridge._moment_person_name(rt_user) if rt_user else ""
         avatar_url = (
-            f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(frm, safe='')}?ticket={quote(ticket, safe='')}"
+            self._append_avatar_ver(
+                f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(frm, safe='')}?ticket={quote(ticket, safe='')}",
+                frm,
+            )
             if frm else ""
         )
         return {
@@ -1198,9 +1204,11 @@ class MomentsWebMixin:
                         pname = replace_wx_emojis(remark or nick or "我")
                 else:
                     pname = await self.bridge._moment_person_name(uid_s)
-                av_url = f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(uid_s, safe='')}?ticket={quote(ticket, safe='')}"
-                if is_own and avatar_rev:
-                    av_url += f"&v={quote(avatar_rev, safe='')}"
+                av_url = self._append_avatar_ver(
+                    f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(uid_s, safe='')}?ticket={quote(ticket, safe='')}",
+                    uid_s,
+                    explicit_ver=avatar_rev if is_own else "",
+                )
                 return {
                     "id": uid_s,
                     "name": pname,
@@ -1315,7 +1323,10 @@ class MomentsWebMixin:
                         "letter": f.get("letter") or "#",
                         "py": f.get("py") or "",
                         "labelIds": list(f.get("labelIds") or []),
-                        "avatarUrl": f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(cid, safe='')}?ticket={t_q}",
+                        "avatarUrl": self._append_avatar_ver(
+                            f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(cid, safe='')}?ticket={t_q}",
+                            cid,
+                        ),
                     })
                 labels_out = [
                     {"id": lb["id"], "name": lb["name"], "count": lb.get("count", 0)}
@@ -1691,9 +1702,10 @@ class MomentsWebMixin:
                         u_from = str(u_items[0].get("from") or "").strip()
                         if u_from:
                             seen_uids.add(u_from)
-                            latest_notice_avatar = (
+                            latest_notice_avatar = self._append_avatar_ver(
                                 f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(u_from, safe='')}"
-                                f"?ticket={quote(ticket, safe='')}"
+                                f"?ticket={quote(ticket, safe='')}",
+                                u_from,
                             )
                 except WeChatError:
                     pass

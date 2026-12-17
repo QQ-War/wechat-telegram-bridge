@@ -93,6 +93,8 @@ class WebApp(
         self._avatar_owner: str = ""
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
         self._avatar_missing: OrderedDict[str, float] = OrderedDict()
+        self._avatar_versions: dict[str, int] = {}
+        self._avatar_global_version: int = 0
         self._avatar_fetches: dict[tuple[str, str, bool], asyncio.Task] = {}
         self._avatar_slots = asyncio.Semaphore(4)
         self._openim_rooms: OrderedDict[str, list[str]] = OrderedDict()
@@ -276,6 +278,15 @@ class WebApp(
         except asyncio.CancelledError:
             return
 
+    def _bump_avatar_version(self, wx_id: str | None) -> None:
+        if wx_id:
+            self._avatar_versions[wx_id] = self._avatar_versions.get(wx_id, 0) + 1
+            if len(self._avatar_versions) > 2048:
+                self._avatar_versions.pop(next(iter(self._avatar_versions)))
+        else:
+            self._avatar_global_version += 1
+            self._avatar_versions.clear()
+
     def invalidate_contact(self, wx_id: str | None = None) -> None:
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         if wx_id:
@@ -291,6 +302,7 @@ class WebApp(
             self._avatar_missing.clear()
             self._own_avatar_cache = None
             self._own_cover_cache = None
+        self._bump_avatar_version(wx_id)
         self._directory_cache = None
         self._directory_dirty = True
 
@@ -310,6 +322,7 @@ class WebApp(
             self._group_meta_cache.clear()
             self._avatar_cache.clear()
             self._avatar_missing.clear()
+        self._bump_avatar_version(room)
         self._directory_cache = None
         self._directory_dirty = True
 
@@ -320,6 +333,7 @@ class WebApp(
     def invalidate_all_caches(self) -> None:
         self._avatar_cache.clear()
         self._avatar_missing.clear()
+        self._bump_avatar_version(None)
         self._directory_preview = None
         if self._directory_job is not None:
             self._directory_job.cancel()

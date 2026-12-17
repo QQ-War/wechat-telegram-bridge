@@ -1757,7 +1757,7 @@ class ContactsMixin:
             async with self._media_dl_sem:
                 avatar_bytes = await self.wx.card_avatar(resolved_local)
         if not avatar_bytes and target_cid and not is_group_id(target_cid):
-            avatar_bytes = await self.wx.avatar(target_cid)
+            avatar_bytes = await self._fetch_avatar_bytes(target_cid)
 
         return summary, remark_val, avatar_bytes, resolved_local
 

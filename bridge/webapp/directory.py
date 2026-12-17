@@ -711,7 +711,10 @@ class DirectoryWebMixin:
         return bool(extra and uid in extra)
 
     def _directory_avatar_url(self, eid: str, uid: str, ticket: str) -> str:
-        return f"{self.prefix}/directory/{quote(eid)}/avatar/{quote(uid, safe='')}?ticket={quote(ticket, safe='')}"
+        return self._append_avatar_ver(
+            f"{self.prefix}/directory/{quote(eid)}/avatar/{quote(uid, safe='')}?ticket={quote(ticket, safe='')}",
+            uid,
+        )
 
     def _stable_directory_ticket(self, eid: str, incoming: str = "") -> str:
         """Keep directory avatar URLs cache-stable across navigations/actions within a 10-minute bucket."""
@@ -1398,7 +1401,10 @@ class DirectoryWebMixin:
             for it in items:
                 cid = it["id"]
                 row = dict(it)
-                row["avatarUrl"] = f"{av_prefix}{quote(cid, safe='')}?ticket={t_q}"
+                row["avatarUrl"] = self._append_avatar_ver(
+                    f"{av_prefix}{quote(cid, safe='')}?ticket={t_q}",
+                    cid,
+                )
                 row["hasChat"] = dest_for(cid) is not None
                 out.append(row)
             return out

@@ -1064,7 +1064,10 @@ class HistoryWebMixin:
                 src_mid = str(src.get("id") or "").strip()
                 if sender_id and not is_group_id(sender_id):
                     allowed_avatars.add(sender_id)
-                    avatar_url = f"{self.prefix}/history/{quote(hid)}/avatar/{quote(sender_id, safe='')}?ticket={q_ticket}"
+                    avatar_url = self._append_avatar_ver(
+                        f"{self.prefix}/history/{quote(hid)}/avatar/{quote(sender_id, safe='')}?ticket={q_ticket}",
+                        sender_id,
+                    )
                     note_avatar_room(sender_id, str(src.get("threadId") or "").strip())
                     for rid in sender_rooms.get(sender_id, ()):
                         note_avatar_room(sender_id, rid)

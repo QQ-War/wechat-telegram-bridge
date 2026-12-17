@@ -238,6 +238,19 @@ class WebAvatarMixin:
         while len(self._avatar_cache) > _AVATAR_CACHE_MAX:
             self._avatar_cache.popitem(last=False)
 
+    def _append_avatar_ver(self, url: str, uid: str, *, explicit_ver: str = "") -> str:
+        """Append `&v=<token>` to a Mini App avatar URL when a revision or invalidation version exists."""
+        ver = (explicit_ver or "").strip()
+        if not ver:
+            g = getattr(self, "_avatar_global_version", 0)
+            u = getattr(self, "_avatar_versions", {}).get(uid, 0)
+            if g or u:
+                ver = f"{g}-{u}" if (g and u) else str(u or g)
+        if not ver:
+            return url
+        sep = "&" if "?" in url else "?"
+        return f"{url}{sep}v={quote(ver, safe='')}"
+
     async def _get_own_avatar(self, *, ver: str = "") -> tuple[bytes, str] | None:
         """Fast-lane own avatar fetch via `GET /profile/avatar`, bypassing the friend `_avatar_slots` queue."""
         owner = self._directory_identity()
@@ -293,7 +306,7 @@ class WebAvatarMixin:
     ) -> tuple[bytes, str] | None:
         """Return `(image_bytes, content_type)` for `uid`, bounded by concurrency & negative cache."""
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
-        if not cache_only and self_id and uid == self_id:
+        if self_id and uid == self_id:
             return await self._get_own_avatar()
         owner = self._directory_identity()
         if owner != self._avatar_owner:

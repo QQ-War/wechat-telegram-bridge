@@ -490,8 +490,9 @@ class ContactsWebMixin:
             blocked = blocked_override[1]
             marks_syncing = True
         can_mark = bool(relation == "friend" and version and not is_self)
-        avatar_url = (
-            f"{self.prefix}/contact/{quote(eid)}/avatar/{quote(wx_id, safe='')}?ticket={quote(ticket, safe='')}"
+        avatar_url = self._append_avatar_ver(
+            f"{self.prefix}/contact/{quote(eid)}/avatar/{quote(wx_id, safe='')}?ticket={quote(ticket, safe='')}",
+            wx_id,
         )
 
         return {

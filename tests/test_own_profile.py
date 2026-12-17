@@ -214,6 +214,56 @@ class SelfWxidResolutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("wxid_old_account", self.b.web_app._avatar_cache)
         self.assertIsNone(self.b.web_app._directory_cache)
 
+    async def test_contact_updated_evicts_avatar_caches_and_bumps_url_version_once(self):
+        self.b._self_wxid = "wxid_exact_me"
+        self.b.web_app._avatar_cache["wxid_alice"] = (b"old-alice", "image/jpeg", 9999999999.0)
+        self.b.web_app._own_avatar_cache = ("acc1:wxid_exact_me", "r1", b"old-me", "image/png", 9999999999.0)
+        self.b.web_app._own_cover_cache = ("acc1:wxid_exact_me", "c1", b"old-cov", "image/jpeg", 9999999999.0)
+
+        # Remote own-profile sync (agent-wechat v4.10.0 #1313) clears own avatar + cover and bumps version once
+        await self.b.handle_event({
+            "cursor": "10",
+            "kind": "contact.updated",
+            "data": {"contactId": "wxid_exact_me", "source": "remote_sync"},
+        })
+        self.assertIsNone(self.b.web_app._own_avatar_cache)
+        self.assertIsNone(self.b.web_app._own_cover_cache)
+        self.assertEqual(self.b.web_app._avatar_versions.get("wxid_exact_me"), 1)
+        self.assertEqual(
+            self.b.web_app._append_avatar_ver("/contact/c1/avatar/wxid_exact_me?ticket=t", "wxid_exact_me"),
+            "/contact/c1/avatar/wxid_exact_me?ticket=t&v=1",
+        )
+
+        # Friend contact.updated evicts cached friend avatar and bumps friend URL version
+        await self.b.handle_event({
+            "cursor": "11",
+            "kind": "contact.updated",
+            "data": {"contactId": "wxid_alice"},
+        })
+        self.assertNotIn("wxid_alice", self.b.web_app._avatar_cache)
+        self.assertEqual(self.b.web_app._avatar_versions.get("wxid_alice"), 1)
+        self.assertEqual(
+            self.b.web_app._append_avatar_ver("/directory/main/avatar/wxid_alice?ticket=t", "wxid_alice"),
+            "/directory/main/avatar/wxid_alice?ticket=t&v=1",
+        )
+
+    async def test_own_avatar_direct_profile_path_in_cache_only_and_bot_card_helpers(self):
+        own_png = b"\x89PNG\r\n\x1a\n" + b"direct-own-avatar"
+        self.b._self_wxid = "wxid_exact_me"
+        self.daemon.own_avatar = (own_png, "image/png")
+        self.daemon.own_avatar_get_requests = 0
+
+        # Directory cache_only=True path still serves own avatar directly via GET /profile/avatar
+        got = await self.b.web_app._get_history_avatar("wxid_exact_me", cache_only=True)
+        self.assertEqual(got, (own_png, "image/png"))
+        self.assertEqual(self.daemon.own_avatar_get_requests, 1)
+
+        # Bot-side card/avatar helper also reads own avatar via GET /profile/avatar
+        card_bytes = await self.b._fetch_avatar_bytes("wxid_exact_me")
+        self.assertEqual(card_bytes, own_png)
+        self.assertEqual(self.daemon.own_avatar_get_requests, 2)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
+
 
 class LoginSelfWxidSyncTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

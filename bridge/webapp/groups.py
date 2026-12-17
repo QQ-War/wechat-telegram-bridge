@@ -328,7 +328,10 @@ class GroupsWebMixin:
                 "nickname": str(m.get("nickname") or "").strip(),
                 "role": role,
                 "isSelf": is_self,
-                "avatarUrl": f"{self.prefix}/group/{quote(eid)}/avatar/{quote(uid, safe='')}?ticket={t_q}",
+                "avatarUrl": self._append_avatar_ver(
+                    f"{self.prefix}/group/{quote(eid)}/avatar/{quote(uid, safe='')}?ticket={t_q}",
+                    uid,
+                ),
             })
 
         # Sort owner first, then admins, keeping WeChat's original order for regular members
@@ -707,7 +710,10 @@ class GroupsWebMixin:
                         "name": lbl,
                         "nameRendered": replace_wx_emojis(lbl),
                         "alias": str(c.get("alias") or "").strip(),
-                        "avatarUrl": f"{self.prefix}/group/{quote(eid)}/avatar/{quote(cid, safe='')}?ticket={t_q}",
+                        "avatarUrl": self._append_avatar_ver(
+                            f"{self.prefix}/group/{quote(eid)}/avatar/{quote(cid, safe='')}?ticket={t_q}",
+                            cid,
+                        ),
                     })
 
                 if not query:

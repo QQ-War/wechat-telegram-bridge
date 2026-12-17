@@ -953,16 +953,14 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 await self.on_moment_notice_removed(data)
             elif kind == "contact.updated":
                 cid = data.get("contactId")
-                if self.web_app is not None:
-                    if cid and is_group_id(cid):
-                        self.web_app.invalidate_group(cid)
-                    else:
-                        self.web_app.invalidate_contact(cid)
+                if not cid and self.web_app is not None:
+                    self.web_app.invalidate_contact(None)
                 await self.on_wx_profile_changed(cid)
             elif kind == "group.updated":
-                if self.web_app is not None:
-                    self.web_app.invalidate_group(data.get("groupId"))
-                await self.on_wx_profile_changed(data.get("groupId"))
+                gid = data.get("groupId")
+                if not gid and self.web_app is not None:
+                    self.web_app.invalidate_group(None)
+                await self.on_wx_profile_changed(gid)
             elif kind == "thread.updated":
                 if self.web_app is not None:
                     tid = data.get("threadId")
@@ -1812,10 +1810,24 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                               label, msg_ids, chat_id, e)
         return False
 
+    async def _fetch_avatar_bytes(self, uid: str) -> bytes | None:
+        """Fetch avatar bytes for `uid`, using `GET /profile/avatar` directly for our own account."""
+        if self._self_wxid and uid == self._self_wxid:
+            try:
+                got = await self.wx.own_avatar()
+            except (WeChatError, httpx.HTTPError):
+                return None
+            return got[0] if got is not None else None
+        return await self.wx.avatar(uid)
+
     async def sync_avatar(self, chat_id: int, thread_id: str) -> str:
         """Set the Telegram group photo to the WeChat avatar. "" when it was set, otherwise why not."""
         try:
-            data, why = await self.wx.fetch_avatar(thread_id)
+            if self._self_wxid and thread_id == self._self_wxid:
+                got = await self.wx.own_avatar()
+                data, why = (got[0], "") if got is not None else (None, "own_avatar_not_set")
+            else:
+                data, why = await self.wx.fetch_avatar(thread_id)
             if not data:
                 log.info("No WeChat avatar for %s: %s", thread_id, why)
                 return why
@@ -2447,7 +2459,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 summary.get("contactId") or (self._self_wxid if summary.get("isSelf") is True else "")
             ).strip()
             if not avatar_bytes and card_cid and not is_group_id(card_cid):
-                avatar_bytes = await self.wx.avatar(card_cid)
+                avatar_bytes = await self._fetch_avatar_bytes(card_cid)
             if self.cfg.bridge.link_card_images:
                 is_self_card = summary.get("isSelf") is True
                 raw_nick = _normalize_wx_text(summary.get("nickname"))
