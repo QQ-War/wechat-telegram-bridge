@@ -1905,7 +1905,7 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
             },
         }, resolve_name=lambda uid: "我")
         self.assertIn("🪪 <b>个人名片</b> · 本人", self_card)
-        self.assertIn("地区：Hangzhou, Zhejiang", self_card)
+        self.assertIn("地区：浙江 杭州", self_card)
         self.assertIn("微信号：<code>nick_id</code>", self_card)
         self.assertNotIn("备注：", self_card)
 

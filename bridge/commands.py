@@ -30,6 +30,7 @@ from .formatting import (
     format_start,
 )
 from .groups import GROUP_COMMANDS
+from .regions import format_region_zh
 from .wechat import APP, APP_GROUP_NOTE, SEND_OK, WeChatError, is_group_id, is_group_note_message
 
 log = logging.getLogger("bridge")
@@ -1340,11 +1341,7 @@ class CommandsMixin:
         gender_map = {"male": "男", "female": "女", "unspecified": "未设置"}
         gender = gender_map.get(str(prof.get("gender") or "unspecified").lower(), "未设置")
         reg = prof.get("region") if isinstance(prof.get("region"), dict) else {}
-        reg_str = " · ".join(p for p in (
-            str(reg.get("country") or "").strip(),
-            str(reg.get("province") or "").strip(),
-            str(reg.get("city") or "").strip(),
-        ) if p) or "未设置"
+        reg_str = format_region_zh(reg, sep=" · ", omit_cn=False) or "未设置"
         sig = str(prof.get("signature") or "").strip() or "未设置"
         pat = str(prof.get("patSuffix") or "").strip() or "未设置"
         lines = [

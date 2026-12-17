@@ -28,6 +28,7 @@ from .formatting import (
     contact_card_caption_tail,
     format_wx_summary,
 )
+from .regions import format_region_zh, localize_region_text
 from .wechat import _CHINA_TZ, CONTACT_CARD_TYPES, OP_OK, SEND_OK, Media, WeChatError, is_group_id
 
 log = logging.getLogger("contacts")
@@ -161,23 +162,18 @@ def one_line(text, limit: int = 200) -> str:
 
 
 def format_contact_region(contact: dict | None, fallback: str = "") -> str:
-    """Format a contact's structured `ContactRegion` dict (`country`/`province`/`city`)."""
+    """Format a contact's structured `ContactRegion` dict or legacy string region in Chinese."""
     if isinstance(contact, dict):
         raw_reg = contact.get("region")
         if isinstance(raw_reg, dict):
-            country = " ".join(str(raw_reg.get("country") or "").split())
-            province = " ".join(str(raw_reg.get("province") or "").split())
-            city = " ".join(str(raw_reg.get("city") or "").split())
-            parts: list[str] = []
-            # Omit redundant "CN" prefix when domestic province/city is present
-            if country and (not (province or city) or country.upper() != "CN"):
-                parts.append(country)
-            for p in (province, city):
-                if p and all(p.casefold() != x.casefold() for x in parts):
-                    parts.append(p)
-            if parts:
-                return " ".join(parts)
-    return " ".join(str(fallback or "").split())
+            formatted = format_region_zh(raw_reg, sep=" ", omit_cn=True)
+            if formatted:
+                return formatted
+        elif isinstance(raw_reg, str):
+            formatted = localize_region_text(raw_reg)
+            if formatted:
+                return formatted
+    return localize_region_text(fallback)
 
 
 def format_contact_source(contact: dict | None) -> str:
@@ -1491,7 +1487,7 @@ class ContactsMixin:
     def _remember_contact_region(self, contact_id: str, region: str) -> None:
         """Cache a contact's region seen on WeChat contact cards as a last-resort fallback."""
         cid = (contact_id or "").strip()
-        reg = _normalize_wx_text(region)
+        reg = localize_region_text(_normalize_wx_text(region))
         if not cid or not reg or is_group_id(cid):
             return
         self._contact_card_regions[cid] = reg
@@ -1730,8 +1726,10 @@ class ContactsMixin:
         if not str(summary.get("region") or "").strip() and target_cid:
             if cached_reg := self._contact_card_regions.get(target_cid):
                 summary["region"] = cached_reg
-        elif target_cid and str(summary.get("region") or "").strip():
-            self._remember_contact_region(target_cid, str(summary["region"]))
+        elif str(summary.get("region") or "").strip():
+            summary["region"] = localize_region_text(_normalize_wx_text(summary["region"]))
+            if target_cid:
+                self._remember_contact_region(target_cid, str(summary["region"]))
         if not str(summary.get("organization") or "").strip() and contact.get("organization"):
             summary["organization"] = str(contact["organization"]).strip()
         if not str(summary.get("certInfo") or "").strip() and contact.get("certInfo"):
@@ -2023,7 +2021,7 @@ class ContactsMixin:
                     remark=remark_val,
                     alias=str(summary.get("alias") or "").strip(),
                     username=str(summary.get("username") or "").strip(),
-                    region=_normalize_wx_text(summary.get("region")),
+                    region=localize_region_text(_normalize_wx_text(summary.get("region"))),
                     organization=_normalize_wx_text(summary.get("organization")),
                     cert_info=_normalize_wx_text(summary.get("certInfo")),
                     verified=summary.get("verified") is True,

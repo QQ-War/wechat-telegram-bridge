@@ -29,6 +29,7 @@ from .commands import CommandsMixin, _callback_msg_id, _split_command
 from .config import Config
 from .contacts import ContactsMixin
 from .emojis import WX_EMOJIS, replace_wx_emojis  # noqa: F401
+from .regions import localize_region_text
 from .favorites import FavoritesMixin
 from .formatting import (
     APP_TYPE_NAMES,  # noqa: F401
@@ -2726,7 +2727,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         raw_nick, str(summary.get("nickname") or "").strip(), raw_alias, raw_user, card_cid, "我",
                     ):
                         remark_val = r_cand
-                card_region = _normalize_wx_text(summary.get("region"))
+                card_region = localize_region_text(_normalize_wx_text(summary.get("region")))
                 if card_cid and card_region:
                     self._remember_contact_region(card_cid, card_region)
                 card_png = await asyncio.to_thread(

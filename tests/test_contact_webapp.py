@@ -522,7 +522,7 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
         ) as r:
             self.assertEqual(r.status, 200)
             bob_data = await r.json()
-        self.assertEqual(bob_data["contact"]["region"], "Guangdong Shenzhen")
+        self.assertEqual(bob_data["contact"]["region"], "广东 深圳")
         self.assertFalse(bob_data["contact"]["isWecom"])
         self.assertTrue(bob_data["contact"]["canEditLabels"])
 
@@ -542,7 +542,7 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.status, 200)
             wc = await r.json()
         self.assertTrue(wc["contact"]["isWecom"])
-        self.assertEqual(wc["contact"]["region"], "US California")
+        self.assertEqual(wc["contact"]["region"], "美国 加利福尼亚州")
         self.assertTrue(wc["contact"]["canEditRemark"])
         self.assertTrue(wc["contact"]["canRemove"])
         self.assertFalse(wc["contact"]["canEditLabels"])

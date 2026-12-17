@@ -1032,7 +1032,7 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         )
         with mock.patch("bridge.cards.render_contact_card", return_value=_png(800, 220, (255, 255, 255))) as render_mock:
             await self.b.on_tg_message(tg_event(-710, 6001, "/card wxid_demo_chen"))
-        self.assertEqual(render_mock.call_args.kwargs["region"], "Shanghai")
+        self.assertEqual(render_mock.call_args.kwargs["region"], "上海")
         self.assertEqual(render_mock.call_args.kwargs["remark"], "陈示例")
         self.assertEqual(render_mock.call_args.kwargs["avatar_bytes"], AVATAR)
         self.assertIn("m_card_901", self.daemon.card_avatar_requests)
@@ -1066,7 +1066,7 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
                 await self.b.on_tg_message(tg_event(-710, 6002, "/card wxid_ken"))
             finally:
                 await echo_task
-        self.assertEqual(render_mock2.call_args.kwargs["region"], "Tokyo")
+        self.assertEqual(render_mock2.call_args.kwargs["region"], "东京")
         self.assertEqual(len(self.b.bot.sent), bot_count_before)
         sent_card2 = self.b.user.sent[-1]
         self.assertEqual(self.b.store.wx_entry_for_tg(-710, sent_card2.id), ("9@chatroom", "m_card_902", "902"))
@@ -1091,7 +1091,7 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         self.b._card_commit_wait = 0.0
         with mock.patch("bridge.cards.render_contact_card", return_value=_png(800, 220, (255, 255, 255))) as render_mock3:
             await self.b.on_tg_message(tg_event(-710, 6003, "/card wxid_cached"))
-        self.assertEqual(render_mock3.call_args.kwargs["region"], "Paris")
+        self.assertEqual(render_mock3.call_args.kwargs["region"], "巴黎")
 
     async def test_card_command_uses_bot_inline_mode_with_buttons_and_falls_back_cleanly(self):
         from unittest import mock
@@ -1213,19 +1213,19 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             format_contact_region({"region": {"country": "CN", "province": "Guangdong", "city": "Shenzhen"}}),
-            "Guangdong Shenzhen",
+            "广东 深圳",
         )
         self.assertEqual(
             format_contact_region({"region": {"country": "CN", "province": "Beijing", "city": "Beijing"}}),
-            "Beijing",
+            "北京",
         )
         self.assertEqual(
             format_contact_region({"region": {"country": "CN", "province": None, "city": None}}),
-            "CN",
+            "中国大陆",
         )
         self.assertEqual(
             format_contact_region({"region": {"country": "US", "province": "California", "city": "San Francisco"}}),
-            "US California San Francisco",
+            "美国 加利福尼亚州 旧金山",
         )
         self.assertEqual(
             format_contact_region({"region": {"country": None, "province": None, "city": None}}, fallback="上海"),
@@ -1241,7 +1241,7 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         self.b.store.link("9@chatroom", -711, "👥 Team")
         with mock.patch("bridge.cards.render_contact_card", return_value=_png(800, 220, (255, 255, 255))) as render_mock:
             await self.b.on_tg_message(tg_event(-711, 8001, "/card wxid_v42_reg"))
-        self.assertEqual(render_mock.call_args.kwargs["region"], "Guangdong Shenzhen")
+        self.assertEqual(render_mock.call_args.kwargs["region"], "广东 深圳")
 
     async def test_v42_wecom_labels_guard_and_wecom_friend_request_flows(self):
         from unittest import mock

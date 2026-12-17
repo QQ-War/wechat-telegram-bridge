@@ -25,6 +25,7 @@ from aiohttp import web
 
 from .. import article as articles
 from ..mem import schedule_trim_memory
+from ..regions import clear_region_cache, region_cache_loaded
 from ..web import clear_web_cache, web_cache_bytes
 from .auth import (
     CONTACT_PREFIX,
@@ -260,6 +261,7 @@ class WebApp(
         app.router.add_get(p + "/red-packet/{eid}", self._red_packet_page)
         app.router.add_post(p + "/red-packet/{eid}/data", self._red_packet_data)
         app.router.add_get(p + "/red-packet/{eid}/avatar/{uid}", self._red_packet_avatar)
+        app.router.add_get(p + "/me/regions.json", self._me_regions)
         app.router.add_get(p + "/me/{eid}", self._me_page)
         app.router.add_post(p + "/me/{eid}/data", self._me_data)
         app.router.add_get(p + "/me/{eid}/avatar", self._me_avatar)
@@ -461,6 +463,9 @@ class WebApp(
             if web_cache_bytes() > 0:
                 evicted = True
             clear_web_cache()
+            if region_cache_loaded():
+                evicted = True
+            clear_region_cache()
             if await self.article_fetcher.close_if_idle(max_idle=min(120.0, idle_seconds), now=cur):
                 evicted = True
             shrink = getattr(getattr(self.bridge, "store", None), "shrink_memory", None)

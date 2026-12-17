@@ -261,6 +261,7 @@ class MeMiniAppServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prof["nickname"], "林清浅")
         self.assertEqual(prof["gender"], "female")
         self.assertEqual(prof["region"], {"country": "CN", "province": "广东", "city": "深圳"})
+        self.assertEqual(prof["regionDisplay"], "中国大陆 · 广东 · 深圳")
         self.assertIn("🙂", prof["signatureRendered"])
         self.assertEqual(prof["patSuffix"], "的肩膀")
         self.assertTrue(prof["avatarUrl"].startswith("/me/self/avatar?ticket="))
@@ -295,7 +296,38 @@ class MeMiniAppServerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(patched["profile"]["signature"], "海风轻拂")
         self.assertEqual(patched["profile"]["patSuffix"], "的小脑袋")
         self.assertEqual(patched["profile"]["region"]["city"], "厦门")
+        self.assertEqual(patched["profile"]["regionDisplay"], "中国大陆 · 福建 · 厦门")
         self.assertNotIn(("wxid_me_410", "wxid_me_410"), self.b.names)
+
+        # Standard WeChat wire codes (English/ISO) return Chinese regionDisplay while keeping raw codes
+        async with self.http.post(
+            f"{self.base}/me/self/data",
+            json={
+                "ticket": ticket,
+                "action": "patch",
+                "fields": {"region": {"country": "CN", "province": "Guangdong", "city": "Guangzhou"}},
+            },
+        ) as r:
+            self.assertEqual(r.status, 200)
+            patched_en = await r.json()
+        self.assertEqual(
+            patched_en["profile"]["region"],
+            {"country": "CN", "province": "Guangdong", "city": "Guangzhou"},
+        )
+        self.assertEqual(patched_en["profile"]["regionDisplay"], "中国大陆 · 广东 · 广州")
+
+        # GET /me/regions.json returns compact mmregioncode tree with ETag and 304 support
+        async with self.http.get(f"{self.base}/me/regions.json") as r:
+            self.assertEqual(r.status, 200)
+            self.assertIn("application/json", r.headers.get("Content-Type", ""))
+            reg_etag = r.headers.get("ETag", "")
+            self.assertTrue(reg_etag.startswith('"') and reg_etag.endswith('"'))
+            tree = await r.json()
+        self.assertEqual([n[0] for n in tree[:4]], ["CN", "HK", "MO", "TW"])
+        async with self.http.get(
+            f"{self.base}/me/regions.json", headers={"If-None-Match": reg_etag},
+        ) as r304:
+            self.assertEqual(r304.status, 304)
 
         # Validation error (empty nickname) -> 400
         async with self.http.post(
@@ -525,7 +557,7 @@ class MeBotCommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("林清浅", text)
         self.assertIn("lin_qingqian", text)
         self.assertIn("性别：女", text)
-        self.assertIn("CN · 广东 · 深圳", text)
+        self.assertIn("中国大陆 · 广东 · 深圳", text)
         self.assertIn("晚风吹过山海", text)
         self.assertIn("的肩膀", text)
 

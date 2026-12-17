@@ -72,7 +72,9 @@
       --skel-b: #25252f;
     }
   }
+  :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0e0e11;
     --card: #17171b;
     --card-raised: #1f1f26;
@@ -567,17 +569,197 @@
     font-size: 13px;
     color: var(--sub);
   }
-  .region-grid {
+  .region-sheet-box {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    height: min(76vh, 560px);
+    max-height: calc(100dvh - 36px);
   }
-  .region-row label {
-    display: block;
-    font-size: 12.5px;
+  .region-sheet-box .panel-head { margin-bottom: 8px; flex: 0 0 auto; }
+  .reg-tabs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-bottom: 0.5px solid var(--divider);
+    flex: 0 0 auto;
+    min-height: 38px;
+    overflow: hidden;
+  }
+  .reg-tab {
+    position: relative;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    padding: 8px 6px 10px;
+    max-width: 34%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    cursor: pointer;
+    flex: 0 1 auto;
+    transition: color 0.14s ease;
+  }
+  .reg-tab.empty { color: var(--muted); font-weight: 400; }
+  .reg-tab.active { color: var(--accent); font-weight: 600; }
+  .reg-tab.active::after {
+    content: "";
+    position: absolute;
+    left: 6px;
+    right: 6px;
+    bottom: 0;
+    height: 2.5px;
+    border-radius: 999px;
+    background: var(--accent);
+  }
+  .reg-tab-sep {
+    color: var(--muted);
+    font-size: 13px;
+    flex: 0 0 auto;
+    user-select: none;
+    padding-bottom: 2px;
+  }
+  .reg-notice {
+    margin-top: 8px;
+    padding: 8px 11px;
+    border-radius: 10px;
+    background: var(--card-raised);
     color: var(--sub);
-    margin: 0 0 4px 2px;
+    font-size: 12.5px;
+    line-height: 1.4;
+    flex: 0 0 auto;
   }
+  .reg-notice[hidden] { display: none; }
+  .reg-search-wrap {
+    margin-top: 10px;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 11px;
+    height: 38px;
+    border-radius: 11px;
+    background: var(--input-bg);
+    border: 0.5px solid var(--card-border);
+    transition: border-color 0.14s ease;
+  }
+  .reg-search-wrap:focus-within { border-color: var(--accent-border); }
+  .reg-search-ico {
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    flex: 0 0 auto;
+  }
+  .reg-search-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    border: 0;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 14.5px;
+    outline: none;
+    padding: 0;
+  }
+  .reg-search-input::placeholder { color: var(--muted); }
+  .reg-search-input::-webkit-search-decoration,
+  .reg-search-input::-webkit-search-cancel-button { -webkit-appearance: none; }
+  .reg-search-clear {
+    width: 22px;
+    height: 22px;
+    border: 0;
+    border-radius: 50%;
+    background: var(--card-active);
+    color: var(--sub);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex: 0 0 auto;
+    padding: 0;
+  }
+  .reg-search-clear[hidden] { display: none; }
+  .reg-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    scrollbar-color: var(--sheet-handle) transparent;
+    margin: 8px -8px 0;
+    padding: 0 8px 6px;
+  }
+  .reg-list::-webkit-scrollbar { width: 5px; }
+  .reg-list::-webkit-scrollbar-track { background: transparent; }
+  .reg-list::-webkit-scrollbar-thumb { background: var(--sheet-handle); border-radius: 999px; }
+  .reg-group-label {
+    padding: 8px 10px 4px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .reg-opt {
+    width: 100%;
+    border: 0;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--fg);
+    font: inherit;
+    font-size: 15px;
+    min-height: 44px;
+    padding: 10px 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.12s ease;
+  }
+  .reg-opt:active { background: var(--card-active); }
+  .reg-opt.any { color: var(--sub); font-size: 14px; }
+  .reg-opt.selected {
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 600;
+  }
+  .reg-opt-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .reg-opt-right {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+  }
+  .reg-opt.selected .reg-opt-right { color: var(--accent); }
+  .reg-empty {
+    padding: 36px 14px;
+    text-align: center;
+    font-size: 13.5px;
+    color: var(--muted);
+  }
+  .reg-summary {
+    flex: 0 0 auto;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 0.5px solid var(--divider);
+    font-size: 13px;
+    color: var(--sub);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .reg-summary strong { color: var(--fg); font-weight: 600; }
+  .region-sheet-box .sheet-actions { margin-top: 10px; flex: 0 0 auto; }
   .sheet-actions {
     display: flex;
     gap: 10px;
@@ -595,10 +777,10 @@
     transition: opacity 0.14s ease, transform 0.12s ease;
   }
   .act-btn:active { transform: scale(0.98); }
-  .act-btn:disabled { background: var(--btn-disabled-bg); color: var(--btn-disabled-fg); cursor: default; transform: none; }
   .act-btn.secondary { background: var(--sheet-tile-bg); color: var(--fg); }
   .act-btn.primary { background: var(--accent); color: #ffffff; }
   .act-btn.danger-soft { background: var(--danger-soft); color: var(--danger); }
+  .act-btn:disabled { background: var(--btn-disabled-bg); color: var(--btn-disabled-fg); cursor: default; transform: none; }
 
   /* Avatar Crop Dialog */
   .av-crop-wrap {
@@ -944,9 +1126,9 @@
   </div>
 </div>
 
-<!-- Region Edit Sheet -->
+<!-- Region Picker Sheet (Cascading Country/Region -> Province/State -> City) -->
 <div class="sheet-mask" id="regionSheetMask" hidden>
-  <div class="panel-sheet-box">
+  <div class="panel-sheet-box region-sheet-box">
     <div class="sheet-handle" aria-hidden="true"></div>
     <div class="panel-head">
       <div class="panel-title">设置地区</div>
@@ -954,20 +1136,19 @@
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
       </button>
     </div>
-    <div class="region-grid">
-      <div class="region-row">
-        <label for="regCountry">国家 / 地区</label>
-        <input type="text" class="field-input" id="regCountry" placeholder="例如 CN / 中国大陆">
-      </div>
-      <div class="region-row">
-        <label for="regProvince">省份 / 州</label>
-        <input type="text" class="field-input" id="regProvince" placeholder="例如 广东 / 福建">
-      </div>
-      <div class="region-row">
-        <label for="regCity">城市</label>
-        <input type="text" class="field-input" id="regCity" placeholder="例如 深圳 / 厦门">
-      </div>
+    <div class="reg-tabs" id="regTabs" role="tablist"></div>
+    <div class="reg-notice" id="regNotice" hidden></div>
+    <div class="reg-search-wrap">
+      <span class="reg-search-ico" aria-hidden="true">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><line x1="20.5" y1="20.5" x2="16.4" y2="16.4"/></svg>
+      </span>
+      <input type="search" class="reg-search-input" id="regSearch" placeholder="搜索国家或地区…" autocomplete="off" spellcheck="false">
+      <button type="button" class="reg-search-clear" id="regSearchClear" aria-label="清除搜索" hidden>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
     </div>
+    <div class="reg-list" id="regList" role="listbox"></div>
+    <div class="reg-summary" id="regSummary">未选择地区</div>
     <div class="sheet-actions">
       <button type="button" class="act-btn secondary" id="regionClear">清空</button>
       <button type="button" class="act-btn primary" id="regionSave">保存</button>
@@ -1197,9 +1378,12 @@
 
   var regionSheetMask = document.getElementById('regionSheetMask');
   var regionClose = document.getElementById('regionClose');
-  var regCountry = document.getElementById('regCountry');
-  var regProvince = document.getElementById('regProvince');
-  var regCity = document.getElementById('regCity');
+  var regTabs = document.getElementById('regTabs');
+  var regNotice = document.getElementById('regNotice');
+  var regSearch = document.getElementById('regSearch');
+  var regSearchClear = document.getElementById('regSearchClear');
+  var regList = document.getElementById('regList');
+  var regSummary = document.getElementById('regSummary');
   var regionClear = document.getElementById('regionClear');
   var regionSave = document.getElementById('regionSave');
 
@@ -1445,7 +1629,7 @@
     valGender.textContent = gLabel;
     valGender.classList.toggle('placeholder', profile.gender === 'unspecified');
 
-    var regText = formatRegion(profile.region);
+    var regText = (profile.regionDisplay || '').trim() || formatRegion(profile.region);
     valRegion.textContent = regText || '未设置';
     valRegion.classList.toggle('placeholder', !regText);
 
@@ -1657,39 +1841,511 @@
     });
   });
 
-  // Region Sheet
-  rowRegion.addEventListener('click', function () {
-    if (!profile) return;
+  // Cascading Chinese Region Picker (backed by official WeChat mmregioncode tree)
+  var regionTree = null;
+  var regionTreeLoading = false;
+  var regionTreeError = '';
+  var regDraft = {country: null, province: null, city: null};
+  var regStep = 0; // 0: country/region, 1: province/state, 2: city/district
+  var regUnmatchedRaw = '';
+
+  var COUNTRY_ALIASES = {
+    'china': 'cn',
+    'china mainland': 'cn',
+    'mainland china': 'cn',
+    "china's mainland": 'cn',
+    '中国': 'cn',
+    '中国大陆': 'cn',
+    'hong kong': 'hk',
+    'hongkong': 'hk',
+    'hong kong, china': 'hk',
+    '香港': 'hk',
+    '中国香港': 'hk',
+    'macao': 'mo',
+    'macau': 'mo',
+    'macao, china': 'mo',
+    '澳门': 'mo',
+    '中国澳门': 'mo',
+    'taiwan': 'tw',
+    'taiwan, china': 'tw',
+    '台湾': 'tw',
+    '中国台湾': 'tw',
+    'usa': 'us',
+    'u.s.': 'us',
+    'u.s.a.': 'us',
+    'uk': 'gb',
+    'u.k.': 'gb'
+  };
+  var CN_PROV_ALIASES = {
+    'neimenggu': 'inner mongolia',
+    'nei menggu': 'inner mongolia',
+    'xizang': 'tibet'
+  };
+  var CN_MUNICIPALITIES = {Beijing: 1, Shanghai: 1, Tianjin: 1, Chongqing: 1};
+
+  function parseRegionNodes(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    return rawList.map(function (item) {
+      var code = String(item[0] || '');
+      var zh = String(item[1] || code);
+      var en = code;
+      var rawKids = null;
+      for (var i = 2; i < item.length; i++) {
+        if (typeof item[i] === 'string') en = item[i];
+        else if (Array.isArray(item[i])) rawKids = item[i];
+      }
+      var kids = rawKids ? parseRegionNodes(rawKids) : [];
+      var hasGrandkids = kids.some(function (k) { return k.kids.length > 0; });
+      return {
+        code: code,
+        zh: zh,
+        en: en,
+        search: (zh + ' ' + en + ' ' + code).toLowerCase(),
+        kids: kids,
+        hasGrandkids: hasGrandkids
+      };
+    });
+  }
+
+  function findRegionNode(list, rawVal, aliases) {
+    if (!list || !list.length || !rawVal) return null;
+    var q = String(rawVal).trim().toLowerCase();
+    if (!q) return null;
+    if (aliases && aliases[q]) q = aliases[q];
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      if (n.code.toLowerCase() === q || n.en.toLowerCase() === q || n.zh.toLowerCase() === q) {
+        return n;
+      }
+    }
+    return null;
+  }
+
+  async function ensureRegionTree() {
+    if (regionTree) return regionTree;
+    if (regionTreeLoading) return null;
+    regionTreeLoading = true;
+    regionTreeError = '';
+    renderRegionSheet();
+    try {
+      var res = await fetch(base + '/me/regions.json', {cache: 'default'});
+      if (!res.ok) throw new Error('地区列表加载失败（' + res.status + '）');
+      var raw = await res.json();
+      regionTree = parseRegionNodes(raw);
+      return regionTree;
+    } catch (err) {
+      regionTreeError = (err && err.message) || '地区列表加载失败';
+      return null;
+    } finally {
+      regionTreeLoading = false;
+    }
+  }
+
+  function syncDraftFromProfile() {
+    regDraft = {country: null, province: null, city: null};
+    regUnmatchedRaw = '';
+    regStep = 0;
+    if (!regionTree || !profile) return;
     var r = profile.region || {};
-    regCountry.value = r.country || '';
-    regProvince.value = r.province || '';
-    regCity.value = r.city || '';
+    var cRaw = String(r.country || '').trim();
+    var pRaw = String(r.province || '').trim();
+    var cityRaw = String(r.city || '').trim();
+    if (!cRaw && !pRaw && !cityRaw) return;
+
+    var cNode = findRegionNode(regionTree, cRaw, COUNTRY_ALIASES);
+    if (!cNode && !cRaw && (pRaw || cityRaw)) {
+      cNode = findRegionNode(regionTree, 'CN', COUNTRY_ALIASES);
+    }
+    // Handle legacy CN + Hong Kong / Macao / Taiwan
+    if (cNode && cNode.code === 'CN' && pRaw) {
+      var sar = findRegionNode(regionTree, pRaw, COUNTRY_ALIASES);
+      if (sar && (sar.code === 'HK' || sar.code === 'MO' || sar.code === 'TW')) {
+        cNode = sar;
+        pRaw = cityRaw;
+        cityRaw = '';
+      }
+    }
+    if (!cNode) {
+      regUnmatchedRaw = formatRegion(r);
+      return;
+    }
+    regDraft.country = cNode;
+    var pAliases = cNode.code === 'CN' ? CN_PROV_ALIASES : null;
+    if (pRaw && cNode.kids.length) {
+      var pNode = findRegionNode(cNode.kids, pRaw, pAliases);
+      if (pNode) {
+        regDraft.province = pNode;
+        if (cityRaw && pNode.kids.length) {
+          var cityNode = findRegionNode(pNode.kids, cityRaw, null);
+          if (cityNode) {
+            regDraft.city = cityNode;
+          } else if (
+            cityRaw.toLowerCase() !== pNode.code.toLowerCase() &&
+            cityRaw.toLowerCase() !== pNode.en.toLowerCase() &&
+            cityRaw.toLowerCase() !== pNode.zh.toLowerCase()
+          ) {
+            regUnmatchedRaw = (profile.regionDisplay || '').trim() || formatRegion(r);
+          }
+        }
+      } else {
+        regUnmatchedRaw = (profile.regionDisplay || '').trim() || formatRegion(r);
+      }
+    } else if (!pRaw && cityRaw && cNode.kids.length) {
+      var subNode = findRegionNode(cNode.kids, cityRaw, pAliases);
+      if (subNode) regDraft.province = subNode;
+    }
+
+    if (regDraft.province && regDraft.province.kids.length) regStep = 2;
+    else if (regDraft.country && regDraft.country.kids.length) regStep = 1;
+    else regStep = 0;
+  }
+
+  function currentDraftRegionCodes() {
+    return {
+      country: regDraft.country ? regDraft.country.code : '',
+      province: regDraft.province ? regDraft.province.code : '',
+      city: regDraft.city ? regDraft.city.code : ''
+    };
+  }
+
+  function isDraftSameAsProfile() {
+    if (!profile) return true;
+    var r = profile.region || {};
+    var curC = String(r.country || '').trim();
+    var curP = String(r.province || '').trim();
+    var curCity = String(r.city || '').trim();
+    var d = currentDraftRegionCodes();
+    return d.country === curC && d.province === curP && d.city === curCity;
+  }
+
+  function makeSvgCheck() {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '16');
+    svg.setAttribute('height', '16');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2.4');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    var poly = document.createElementNS(ns, 'polyline');
+    poly.setAttribute('points', '20 6 9 17 4 12');
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function makeSvgChev() {
+    var ns = 'http://www.w3.org/2000/svg';
+    var svg = document.createElementNS(ns, 'svg');
+    svg.setAttribute('width', '14');
+    svg.setAttribute('height', '14');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('fill', 'none');
+    svg.setAttribute('stroke', 'currentColor');
+    svg.setAttribute('stroke-width', '2');
+    svg.setAttribute('stroke-linecap', 'round');
+    svg.setAttribute('stroke-linejoin', 'round');
+    var poly = document.createElementNS(ns, 'polyline');
+    poly.setAttribute('points', '9 18 15 12 9 6');
+    svg.appendChild(poly);
+    return svg;
+  }
+
+  function renderRegionSheet(scrollToSelected) {
+    // 1. Breadcrumb tabs
+    regTabs.innerHTML = '';
+    var c = regDraft.country;
+    var p = regDraft.province;
+    var city = regDraft.city;
+    var tabs = [
+      {step: 0, label: c ? c.zh : '国家 / 地区', empty: !c}
+    ];
+    if (c && c.kids.length) {
+      var lvl1Placeholder = c.hasGrandkids ? '省份 / 州' : '地区 / 城市';
+      tabs.push({step: 1, label: p ? p.zh : lvl1Placeholder, empty: !p});
+      if (p && p.kids.length) {
+        var lvl2Placeholder = (c.code === 'CN' && CN_MUNICIPALITIES[p.code]) ? '区 / 县' : '城市';
+        tabs.push({step: 2, label: city ? city.zh : lvl2Placeholder, empty: !city});
+      }
+    }
+    if (regStep >= tabs.length) regStep = tabs.length - 1;
+
+    tabs.forEach(function (t, idx) {
+      if (idx > 0) {
+        var sep = document.createElement('span');
+        sep.className = 'reg-tab-sep';
+        sep.textContent = '›';
+        sep.setAttribute('aria-hidden', 'true');
+        regTabs.appendChild(sep);
+      }
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'reg-tab' + (t.step === regStep ? ' active' : '') + (t.empty ? ' empty' : '');
+      btn.setAttribute('role', 'tab');
+      btn.setAttribute('aria-selected', t.step === regStep ? 'true' : 'false');
+      btn.textContent = t.label;
+      btn.addEventListener('click', function () {
+        if (regStep === t.step) return;
+        regStep = t.step;
+        regSearch.value = '';
+        regSearchClear.hidden = true;
+        renderRegionSheet(true);
+      });
+      regTabs.appendChild(btn);
+    });
+
+    // 2. Notice for unrecognized custom value
+    if (regUnmatchedRaw) {
+      regNotice.hidden = false;
+      regNotice.textContent = '当前资料包含自定义地区「' + regUnmatchedRaw + '」，可重新选择标准地区或点击清空。';
+    } else {
+      regNotice.hidden = true;
+    }
+
+    // 3. Search placeholder
+    if (regStep === 0) regSearch.placeholder = '搜索国家或地区（中文 / 英文 / 代码）';
+    else if (regStep === 1) regSearch.placeholder = (c && c.hasGrandkids) ? '搜索省份或州…' : '搜索地区或城市…';
+    else regSearch.placeholder = (c && c.code === 'CN' && p && CN_MUNICIPALITIES[p.code]) ? '搜索区或县…' : '搜索城市…';
+    regSearchClear.hidden = !regSearch.value;
+
+    // 4. List content
+    regList.innerHTML = '';
+    if (regionTreeLoading) {
+      var ld = document.createElement('div');
+      ld.className = 'reg-empty';
+      ld.textContent = '正在加载地区列表…';
+      regList.appendChild(ld);
+    } else if (regionTreeError) {
+      var er = document.createElement('div');
+      er.className = 'reg-empty';
+      er.textContent = regionTreeError;
+      var retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'retry-btn';
+      retry.style.display = 'block';
+      retry.style.margin = '12px auto 0';
+      retry.textContent = '重新加载';
+      retry.addEventListener('click', async function () {
+        var tree = await ensureRegionTree();
+        if (tree) syncDraftFromProfile();
+        renderRegionSheet(true);
+      });
+      er.appendChild(retry);
+      regList.appendChild(er);
+    } else if (regionTree) {
+      var q = regSearch.value.trim().toLowerCase();
+      var items = regStep === 0 ? regionTree : (regStep === 1 ? (c ? c.kids : []) : (p ? p.kids : []));
+      var selectedNode = regStep === 0 ? c : (regStep === 1 ? p : city);
+      var filtered = q ? items.filter(function (it) { return it.search.indexOf(q) >= 0; }) : items;
+      var selectedEl = null;
+
+      // Optional "parent-only" option at province/city level when not searching
+      if (!q && regStep === 1 && c) {
+        var any1 = document.createElement('button');
+        any1.type = 'button';
+        any1.className = 'reg-opt any' + (!p ? ' selected' : '');
+        any1.setAttribute('role', 'option');
+        any1.setAttribute('aria-selected', !p ? 'true' : 'false');
+        var lbl1 = document.createElement('span');
+        lbl1.className = 'reg-opt-name';
+        lbl1.textContent = (c.hasGrandkids ? '不限省份' : '不限地区') + '（仅显示「' + c.zh + '」）';
+        any1.appendChild(lbl1);
+        if (!p) {
+          var rt1 = document.createElement('span');
+          rt1.className = 'reg-opt-right';
+          rt1.appendChild(makeSvgCheck());
+          any1.appendChild(rt1);
+          selectedEl = any1;
+        }
+        any1.addEventListener('click', function () {
+          regDraft.province = null;
+          regDraft.city = null;
+          regUnmatchedRaw = '';
+          renderRegionSheet(false);
+        });
+        regList.appendChild(any1);
+      } else if (!q && regStep === 2 && c && p) {
+        var any2 = document.createElement('button');
+        any2.type = 'button';
+        any2.className = 'reg-opt any' + (!city ? ' selected' : '');
+        any2.setAttribute('role', 'option');
+        any2.setAttribute('aria-selected', !city ? 'true' : 'false');
+        var lbl2 = document.createElement('span');
+        lbl2.className = 'reg-opt-name';
+        var isMuni = c.code === 'CN' && CN_MUNICIPALITIES[p.code];
+        lbl2.textContent = (isMuni ? '不限区县' : '不限城市') + '（仅显示「' + c.zh + ' · ' + p.zh + '」）';
+        any2.appendChild(lbl2);
+        if (!city) {
+          var rt2 = document.createElement('span');
+          rt2.className = 'reg-opt-right';
+          rt2.appendChild(makeSvgCheck());
+          any2.appendChild(rt2);
+          selectedEl = any2;
+        }
+        any2.addEventListener('click', function () {
+          regDraft.city = null;
+          regUnmatchedRaw = '';
+          renderRegionSheet(false);
+        });
+        regList.appendChild(any2);
+      }
+
+      if (!filtered.length) {
+        var em = document.createElement('div');
+        em.className = 'reg-empty';
+        em.textContent = '未找到匹配的地区';
+        regList.appendChild(em);
+      } else {
+        var frag = document.createDocumentFragment();
+        var showGroups = !q && regStep === 0 && filtered.length > 4 &&
+          filtered[0].code === 'CN' && filtered[1].code === 'HK' &&
+          filtered[2].code === 'MO' && filtered[3].code === 'TW';
+
+        filtered.forEach(function (item, idx) {
+          if (showGroups && idx === 0) {
+            var g0 = document.createElement('div');
+            g0.className = 'reg-group-label';
+            g0.textContent = '常用地区';
+            frag.appendChild(g0);
+          } else if (showGroups && idx === 4) {
+            var g1 = document.createElement('div');
+            g1.className = 'reg-group-label';
+            g1.textContent = '全部国家与地区';
+            frag.appendChild(g1);
+          }
+          var isSel = !!(selectedNode && selectedNode.code === item.code);
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'reg-opt' + (isSel ? ' selected' : '');
+          btn.setAttribute('role', 'option');
+          btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+          var nameEl = document.createElement('span');
+          nameEl.className = 'reg-opt-name';
+          nameEl.textContent = item.zh;
+          btn.appendChild(nameEl);
+
+          var rightEl = document.createElement('span');
+          rightEl.className = 'reg-opt-right';
+          if (isSel) rightEl.appendChild(makeSvgCheck());
+          if (item.kids.length) rightEl.appendChild(makeSvgChev());
+          if (rightEl.childNodes.length) btn.appendChild(rightEl);
+
+          if (isSel) selectedEl = btn;
+
+          btn.addEventListener('click', function () {
+            regUnmatchedRaw = '';
+            if (regStep === 0) {
+              var changedCountry = !regDraft.country || regDraft.country.code !== item.code;
+              regDraft.country = item;
+              if (changedCountry) {
+                regDraft.province = null;
+                regDraft.city = null;
+              }
+              if (item.kids.length) {
+                regStep = 1;
+                regSearch.value = '';
+                regSearchClear.hidden = true;
+                renderRegionSheet(true);
+              } else {
+                renderRegionSheet(false);
+              }
+            } else if (regStep === 1) {
+              var changedProv = !regDraft.province || regDraft.province.code !== item.code;
+              regDraft.province = item;
+              if (changedProv) regDraft.city = null;
+              if (item.kids.length) {
+                regStep = 2;
+                regSearch.value = '';
+                regSearchClear.hidden = true;
+                renderRegionSheet(true);
+              } else {
+                renderRegionSheet(false);
+              }
+            } else {
+              regDraft.city = item;
+              renderRegionSheet(false);
+            }
+          });
+          frag.appendChild(btn);
+        });
+        regList.appendChild(frag);
+      }
+
+      if (scrollToSelected) {
+        if (selectedEl && selectedEl.scrollIntoView) {
+          setTimeout(function () {
+            try { selectedEl.scrollIntoView({block: 'center'}); } catch (e) {}
+          }, 0);
+        } else {
+          regList.scrollTop = 0;
+        }
+      }
+    }
+
+    // 5. Summary & Action buttons
+    var previewParts = [c && c.zh, p && p.zh, city && city.zh].filter(Boolean);
+    regSummary.innerHTML = '';
+    if (!regionTree) {
+      regSummary.textContent = regionTreeError ? '地区列表暂不可用' : '正在准备地区列表…';
+    } else if (previewParts.length) {
+      regSummary.appendChild(document.createTextNode('已选：'));
+      var st = document.createElement('strong');
+      st.textContent = previewParts.join(' · ');
+      regSummary.appendChild(st);
+    } else if (profile && formatRegion(profile.region) && !regUnmatchedRaw) {
+      regSummary.textContent = '已清空地区（点击「保存」生效）';
+    } else {
+      regSummary.textContent = '未选择地区';
+    }
+
+    var hasAnyDraft = !!(c || p || city || regUnmatchedRaw);
+    regionClear.disabled = saving || !regionTree || !hasAnyDraft;
+    regionSave.disabled = saving || !regionTree || (!!regUnmatchedRaw) || isDraftSameAsProfile();
+  }
+
+  rowRegion.addEventListener('click', async function () {
+    if (!profile) return;
+    regSearch.value = '';
+    regSearchClear.hidden = true;
     regionSheetMask.hidden = false;
     syncBackButton();
+    if (!regionTree) {
+      renderRegionSheet(false);
+      await ensureRegionTree();
+    }
+    if (regionTree) syncDraftFromProfile();
+    renderRegionSheet(true);
   });
   regionClose.addEventListener('click', function () { regionSheetMask.hidden = true; syncBackButton(); });
   regionSheetMask.addEventListener('click', function (e) { if (e.target === regionSheetMask) { regionSheetMask.hidden = true; syncBackButton(); } });
+  regSearch.addEventListener('input', function () { renderRegionSheet(false); });
+  regSearchClear.addEventListener('click', function () {
+    regSearch.value = '';
+    regSearchClear.hidden = true;
+    renderRegionSheet(false);
+    try { regSearch.focus(); } catch (e) {}
+  });
   regionClear.addEventListener('click', function () {
-    regCountry.value = '';
-    regProvince.value = '';
-    regCity.value = '';
+    regDraft = {country: null, province: null, city: null};
+    regUnmatchedRaw = '';
+    regStep = 0;
+    regSearch.value = '';
+    regSearchClear.hidden = true;
+    renderRegionSheet(false);
+    regList.scrollTop = 0;
   });
   regionSave.addEventListener('click', async function () {
-    if (saving) return;
+    if (saving || regionSave.disabled) return;
     regionSave.disabled = true;
     regionSave.textContent = '保存中…';
-    var ok = await patchProfile({
-      region: {
-        country: regCountry.value.trim(),
-        province: regProvince.value.trim(),
-        city: regCity.value.trim()
-      }
-    }, '地区已更新');
-    regionSave.disabled = false;
+    var ok = await patchProfile({region: currentDraftRegionCodes()}, '地区已更新');
     regionSave.textContent = '保存';
     if (ok) {
       regionSheetMask.hidden = true;
       syncBackButton();
+    } else {
+      renderRegionSheet(false);
     }
   });
 

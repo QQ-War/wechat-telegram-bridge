@@ -8,6 +8,8 @@ import httpx
 from aiohttp import web
 
 from ..emojis import replace_wx_emojis
+from ..regions import format_region_zh
+from ..web import load_bytes
 from ..wechat import WeChatError
 from .auth import (
     ME_PREFIX,
@@ -220,6 +222,7 @@ class MeWebMixin:
             "nicknameRendered": replace_wx_emojis(nickname),
             "gender": gender,
             "region": region,
+            "regionDisplay": format_region_zh(region, sep=" · ", omit_cn=False),
             "signature": signature,
             "signatureRendered": replace_wx_emojis(signature),
             "patSuffix": pat_suffix,
@@ -247,6 +250,15 @@ class MeWebMixin:
 
     async def _me_page(self, request: web.Request) -> web.Response:
         return self._me_shell(request.match_info["eid"], sig=request.query.get("sig", ""))
+
+    async def _me_regions(self, request: web.Request) -> web.Response:
+        raw = load_bytes("regions.json")
+        return cached_binary_response(
+            request,
+            raw,
+            "application/json",
+            cache_control="public, max-age=86400",
+        )
 
     async def _me_data(self, request: web.Request) -> web.Response:
         eid = request.match_info["eid"]

@@ -17,6 +17,7 @@ from telethon import Button, errors, types, utils
 
 from . import cards, stickers, tghtml
 from .emojis import replace_wx_emojis, unicode_to_wx_emojis
+from .regions import localize_region_text
 from .wechat import (
     APP,
     APP_BIG_XML,
@@ -2607,7 +2608,7 @@ def format_wx_summary(summary: object, *, direction: str | None = None, resolve_
         alias = _clean_summary_str(summary.get("alias"))
         org = _clean_summary_str(summary.get("organization"))
         cert = _clean_summary_str(summary.get("certInfo"))
-        region = _clean_summary_str(summary.get("region"))
+        region = localize_region_text(_clean_summary_str(summary.get("region")))
         contact_id = _clean_summary_str(summary.get("contactId"))
         is_self = summary.get("isSelf") is True
         verified = summary.get("verified") is True
