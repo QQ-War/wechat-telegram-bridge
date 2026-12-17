@@ -376,6 +376,9 @@ def _prepare_moment_image_upload(raw_or_path: bytes | Path, filename: str, mime:
         return raw, f"{stem}.bmp", "image/bmp"
     try:
         from PIL import Image, ImageOps
+        from ..mem import configure_pil_plugins
+
+        configure_pil_plugins()
 
         with Image.open(io.BytesIO(raw)) as im:
             im = ImageOps.exif_transpose(im)

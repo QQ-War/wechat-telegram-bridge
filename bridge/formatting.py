@@ -2015,6 +2015,8 @@ def _avatar_photo(data: bytes, size: int = 512) -> bytes:
     """WeChat hands out small avatars (~132 px) that Telegram rejects as a chat photo
     (PhotoCropSizeSmallError), so centre-crop to a square and scale up to size x size JPEG."""
     from PIL import Image
+    from .mem import configure_pil_plugins
+    configure_pil_plugins()
     if data.startswith(b"wxgf"):  # WeChat's own HEVC-based format, which Pillow can't read
         if not (ffmpeg := stickers.find_ffmpeg()):
             raise ValueError("avatar is in WeChat's wxgf format and ffmpeg is not installed")
@@ -2146,6 +2148,8 @@ def _image_from_file(data: bytes, mime: str, name: str, ext: str, *, path: str |
     if not is_img:
         return None
     from PIL import Image, ImageOps
+    from .mem import configure_pil_plugins
+    configure_pil_plugins()
     try:
         byte_len = os.path.getsize(path) if path is not None else len(data)
         src = path if path is not None else io.BytesIO(data)

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
 from . import stickers
+from .mem import configure_pil_plugins
 
 if TYPE_CHECKING:  # pragma: no cover
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -23,6 +24,7 @@ def _ensure_pil() -> None:
     global Image, ImageDraw, ImageFont, ImageOps
     if Image is None:
         from PIL import Image as _Image, ImageDraw as _ImageDraw, ImageFont as _ImageFont, ImageOps as _ImageOps
+        configure_pil_plugins()
         Image, ImageDraw, ImageFont, ImageOps = _Image, _ImageDraw, _ImageFont, _ImageOps
 
 CARD_WIDTH = 800

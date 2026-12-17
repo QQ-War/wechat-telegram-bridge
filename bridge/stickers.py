@@ -32,7 +32,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .mem import maybe_trim_memory
+from .mem import configure_pil_plugins, maybe_trim_memory
 
 if TYPE_CHECKING:  # pragma: no cover
     from PIL import Image, ImageChops, ImageSequence, ImageStat
@@ -50,6 +50,7 @@ def _ensure_pil() -> None:
             ImageSequence as _ImageSequence,
             ImageStat as _ImageStat,
         )
+        configure_pil_plugins()
         Image, ImageChops, ImageSequence, ImageStat = _Image, _ImageChops, _ImageSequence, _ImageStat
 
 log = logging.getLogger("stickers")

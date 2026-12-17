@@ -11,6 +11,7 @@ import contextvars
 import html
 import json
 import re
+import sys
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -19,7 +20,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
-from .mem import maybe_trim_memory
+from .mem import schedule_trim_memory
 from .web import load_bytes
 
 _UNSET = object()
@@ -46,7 +47,8 @@ MAX_PAGE_BYTES = 12 * 1024 * 1024  # note pages are mostly inline script; severa
 FETCH_TIMEOUT = 20.0
 MAX_REDIRECTS = 5
 MAX_FETCH_CONCURRENCY = 2
-SESSION_IDLE_TIMEOUT = 300.0  # close idle curl_cffi / httpx session after 5 min to free TLS/pool buffers
+SESSION_IDLE_TIMEOUT = 120.0  # close idle curl_cffi worker / session after 2 min to free TLS/pool memory
+_WORKER_STREAM_LIMIT = 4 * 1024 * 1024  # 4 MiB max JSON response line from isolated article worker
 IMPERSONATE_BROWSER = "safari_ios"
 USER_AGENT = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
               "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1")
@@ -76,6 +78,46 @@ class Article:
     image_urls: tuple[str, ...] = ()
     video_urls: tuple[str, ...] = ()
     video_size: tuple[int, int] = (0, 0)
+
+
+def article_to_dict(art: Article) -> dict[str, Any]:
+    """Serialize an `Article` into a JSON-compatible dict for subprocess IPC."""
+    return {
+        "url": art.url,
+        "title": art.title,
+        "account": art.account,
+        "author": art.author,
+        "published": int(art.published or 0),
+        "cover": art.cover,
+        "description": art.description,
+        "content": art.content,
+        "media_kind": art.media_kind,
+        "has_explicit_title": bool(art.has_explicit_title),
+        "image_urls": list(art.image_urls),
+        "video_urls": list(art.video_urls),
+        "video_size": [int(art.video_size[0]), int(art.video_size[1])],
+    }
+
+
+def article_from_dict(data: dict[str, Any]) -> Article:
+    """Reconstruct an `Article` from JSON-decoded subprocess IPC data."""
+    raw_size = data.get("video_size")
+    vsize = (int(raw_size[0]), int(raw_size[1])) if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2 else (0, 0)
+    return Article(
+        url=str(data.get("url") or ""),
+        title=str(data.get("title") or ""),
+        account=str(data.get("account") or ""),
+        author=str(data.get("author") or ""),
+        published=int(data.get("published") or 0),
+        cover=str(data.get("cover") or ""),
+        description=str(data.get("description") or ""),
+        content=str(data.get("content") or ""),
+        media_kind=str(data.get("media_kind") or ""),
+        has_explicit_title=bool(data.get("has_explicit_title")),
+        image_urls=tuple(str(u) for u in (data.get("image_urls") or ())),
+        video_urls=tuple(str(u) for u in (data.get("video_urls") or ())),
+        video_size=vsize,
+    )
 
 
 def _clean_https_host(parts) -> str:
@@ -120,22 +162,42 @@ async def _fetch_with_session(url: str, session: Any, *, uses_curl: bool) -> Art
     raise ArticleError("此链接不支持阅读模式", code="invalid_url")
 
 
+_DEFAULT_FETCH_WITH_SESSION = _fetch_with_session
+
+
 class ArticleFetcher:
-    """Reusable session (curl_cffi TLS impersonation + cookies, or httpx fallback) with concurrency cap."""
+    """Reusable session (isolated `curl_cffi` worker subprocess, or in-process session) with concurrency cap."""
 
     def __init__(self, *, proxy: str = "", max_concurrency: int = MAX_FETCH_CONCURRENCY,
-                 impersonate: str = IMPERSONATE_BROWSER, idle_timeout: float = SESSION_IDLE_TIMEOUT):
+                 impersonate: str = IMPERSONATE_BROWSER, idle_timeout: float = SESSION_IDLE_TIMEOUT,
+                 use_worker: bool = True):
         self.proxy = (proxy or "").strip()
         self.impersonate = impersonate
         self._max_concurrency = max(1, int(max_concurrency))
         self._idle_timeout = max(0.0, float(idle_timeout))
+        self._use_worker = bool(use_worker)
         self._sem: asyncio.Semaphore | None = None
         self._session: Any = None
         self._uses_curl = False
+        self._worker_proc: asyncio.subprocess.Process | None = None
+        self._worker_reader_task: asyncio.Task[None] | None = None
+        self._worker_lock: asyncio.Lock | None = None
+        self._worker_pending: dict[int, asyncio.Future[Article]] = {}
+        self._worker_next_id = 0
         self._active_requests = 0
         self._last_used: float = 0.0
         self._idle_handle: asyncio.TimerHandle | None = None
         self._idle_close_task: asyncio.Task | None = None
+
+    def _should_use_worker(self) -> bool:
+        return bool(
+            self._use_worker
+            and _CurlAsyncSession is _UNSET
+            and _fetch_with_session is _DEFAULT_FETCH_WITH_SESSION
+        )
+
+    def _has_active_backend(self) -> bool:
+        return self._session is not None or self._worker_proc is not None
 
     def _cancel_idle_close(self) -> None:
         if self._idle_handle is not None:
@@ -144,7 +206,7 @@ class ArticleFetcher:
 
     def _schedule_idle_close(self) -> None:
         self._cancel_idle_close()
-        if self._idle_timeout <= 0 or self._session is None or self._active_requests > 0:
+        if self._idle_timeout <= 0 or not self._has_active_backend() or self._active_requests > 0:
             return
         try:
             loop = asyncio.get_running_loop()
@@ -154,7 +216,7 @@ class ArticleFetcher:
 
     def _on_idle_timeout(self) -> None:
         self._idle_handle = None
-        if self._active_requests > 0 or self._session is None:
+        if self._active_requests > 0 or not self._has_active_backend():
             return
         self._idle_close_task = asyncio.create_task(self._close_on_idle())
 
@@ -163,7 +225,7 @@ class ArticleFetcher:
             await self._close_session()
         finally:
             self._idle_close_task = None
-            maybe_trim_memory(min_interval=0.0)
+            schedule_trim_memory(min_interval=0.0)
 
     def _ensure_session(self) -> tuple[Any, bool]:
         if self._session is None:
@@ -187,6 +249,162 @@ class ArticleFetcher:
                 self._uses_curl = False
         return self._session, self._uses_curl
 
+    async def _ensure_worker(self) -> asyncio.subprocess.Process:
+        if self._worker_lock is None:
+            self._worker_lock = asyncio.Lock()
+        async with self._worker_lock:
+            proc = self._worker_proc
+            if proc is not None and proc.returncode is None and proc.stdin is not None and not proc.stdin.is_closing():
+                return proc
+            await self._close_worker_unlocked()
+            opt_flags = ["-OO"] if sys.flags.optimize >= 2 else (["-O"] if sys.flags.optimize == 1 else [])
+            cmd = [sys.executable, *opt_flags, "-m", "bridge._article_worker"]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                limit=_WORKER_STREAM_LIMIT,
+            )
+            init_line = (
+                json.dumps(
+                    {
+                        "op": "init",
+                        "proxy": self.proxy,
+                        "impersonate": self.impersonate,
+                        "max_concurrency": self._max_concurrency,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            if proc.stdin is None or proc.stdout is None:
+                await self._terminate_proc(proc)
+                raise OSError("Article worker subprocess missing stdio pipes")
+            proc.stdin.write(init_line)
+            await proc.stdin.drain()
+            self._worker_proc = proc
+            self._worker_reader_task = asyncio.create_task(self._read_worker_stdout(proc))
+            return proc
+
+    async def _read_worker_stdout(self, proc: asyncio.subprocess.Process) -> None:
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        try:
+            while True:
+                line = await stdout.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                req_id = msg.get("id")
+                fut = self._worker_pending.pop(req_id, None) if isinstance(req_id, int) else None
+                if fut is None or fut.done():
+                    continue
+                if msg.get("ok") and isinstance(msg.get("article"), dict):
+                    fut.set_result(article_from_dict(msg["article"]))
+                elif isinstance(msg.get("error"), dict):
+                    err = msg["error"]
+                    fut.set_exception(
+                        ArticleError(
+                            str(err.get("message") or "无法抓取页面"),
+                            code=str(err.get("code") or "error"),
+                            fallback_original=bool(err.get("fallback_original")),
+                        )
+                    )
+                else:
+                    exc_info = msg.get("exception") if isinstance(msg.get("exception"), dict) else {}
+                    fut.set_exception(
+                        ArticleError(
+                            str(exc_info.get("message") or "抓取页面失败"),
+                            code="fetch_failed",
+                            fallback_original=True,
+                        )
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if self._worker_proc is proc:
+                self._worker_proc = None
+            pending = list(self._worker_pending.values())
+            self._worker_pending.clear()
+            for fut in pending:
+                if not fut.done():
+                    fut.set_exception(ArticleError("抓取工作进程意外退出", code="fetch_failed", fallback_original=True))
+
+    async def _fetch_via_worker(self, url: str) -> Article:
+        proc = await self._ensure_worker()
+        if self._worker_lock is None:
+            self._worker_lock = asyncio.Lock()
+        loop = asyncio.get_running_loop()
+        req_id = self._worker_next_id + 1
+        self._worker_next_id = req_id
+        fut: asyncio.Future[Article] = loop.create_future()
+        self._worker_pending[req_id] = fut
+        payload = (
+            json.dumps({"op": "fetch", "id": req_id, "url": url}, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        try:
+            async with self._worker_lock:
+                if proc.stdin is None or proc.stdin.is_closing() or proc.returncode is not None:
+                    raise BrokenPipeError("Article worker pipe closed")
+                proc.stdin.write(payload)
+                await proc.stdin.drain()
+            return await fut
+        except BaseException:
+            self._worker_pending.pop(req_id, None)
+            raise
+
+    @staticmethod
+    async def _terminate_proc(proc: asyncio.subprocess.Process) -> None:
+        if proc.stdin is not None and not proc.stdin.is_closing():
+            try:
+                proc.stdin.write(b'{"op":"shutdown"}\n')
+                await proc.stdin.drain()
+            except Exception:
+                pass
+            try:
+                proc.stdin.close()
+                await proc.stdin.wait_closed()
+            except Exception:
+                pass
+        if proc.returncode is None:
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    await proc.wait()
+
+    async def _close_worker_unlocked(self) -> None:
+        proc, self._worker_proc = self._worker_proc, None
+        reader, self._worker_reader_task = self._worker_reader_task, None
+        if proc is not None:
+            await self._terminate_proc(proc)
+        if reader is not None and reader is not asyncio.current_task():
+            if not reader.done():
+                reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+        pending = list(self._worker_pending.values())
+        self._worker_pending.clear()
+        for fut in pending:
+            if not fut.done():
+                fut.set_exception(ArticleError("抓取服务已关闭", code="fetch_failed", fallback_original=True))
+
     async def fetch(self, url: str) -> Article:
         self._cancel_idle_close()
         self._active_requests += 1
@@ -197,6 +415,11 @@ class ArticleFetcher:
             if self._sem is None:
                 self._sem = asyncio.Semaphore(self._max_concurrency)
             async with self._sem:
+                if self._should_use_worker():
+                    try:
+                        return await self._fetch_via_worker(url)
+                    except OSError:
+                        await self._close_session()
                 session, uses_curl = self._ensure_session()
                 return await _fetch_with_session(url, session, uses_curl=uses_curl)
         finally:
@@ -206,8 +429,8 @@ class ArticleFetcher:
                 self._schedule_idle_close()
 
     async def close_if_idle(self, max_idle: float = 300.0, *, now: float | None = None) -> bool:
-        """Close the cached curl_cffi / httpx session if idle for at least `max_idle` seconds."""
-        if self._session is None or self._active_requests > 0:
+        """Close the cached worker subprocess or in-process session if idle for at least `max_idle` seconds."""
+        if not self._has_active_backend() or self._active_requests > 0:
             return False
         cur = time.monotonic() if now is None else now
         if self._last_used > 0.0 and (cur - self._last_used) < max_idle:
@@ -216,12 +439,17 @@ class ArticleFetcher:
         task = self._idle_close_task
         if task is not None and not task.done() and task is not asyncio.current_task():
             await task
-        if self._session is None:
+        if not self._has_active_backend():
             return True
         await self._close_session()
         return True
 
     async def _close_session(self) -> None:
+        if self._worker_lock is not None:
+            async with self._worker_lock:
+                await self._close_worker_unlocked()
+        elif self._worker_proc is not None or self._worker_reader_task is not None:
+            await self._close_worker_unlocked()
         if self._session is None:
             return
         sess, self._session = self._session, None
@@ -291,6 +519,12 @@ class ArticleCache:
 
     def delete(self, url: str) -> None:
         self._items.pop(url, None)
+
+    def clear(self) -> bool:
+        if not self._items:
+            return False
+        self._items.clear()
+        return True
 
 
 # ---------------------------------------------------------------------- reader page

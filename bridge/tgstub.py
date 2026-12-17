@@ -51,7 +51,9 @@ def _patch_telethon_uploads_pil() -> None:
             try:
                 import PIL
                 import PIL.Image
+                from .mem import configure_pil_plugins
 
+                configure_pil_plugins()
                 uploads.PIL = PIL
             except ImportError:
                 pass

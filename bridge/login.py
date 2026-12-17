@@ -1384,11 +1384,21 @@ class LoginMixin:
         finally:
             self._wx_login_phase = ""
 
-    async def wechat_monitor(self, interval: float = 60.0) -> None:
+    async def wechat_monitor(self, interval: float = 60.0, *, idle_trim_interval: float = 300.0) -> None:
         """Tell the owner when WeChat goes offline or gets signed out, and when it is back."""
         failures = 0
+        last_trim = time.monotonic()
         while True:
             await asyncio.sleep(interval)
+            now = time.monotonic()
+            if idle_trim_interval > 0 and now - last_trim >= idle_trim_interval:
+                last_trim = now
+                if self._xhs_fetcher is not None:
+                    try:
+                        await self._xhs_fetcher.close_if_idle(max_idle=120.0, now=now)
+                    except Exception:
+                        log.debug("Idle XHS fetcher cleanup failed", exc_info=True)
+                self._trim_idle_memory(min_interval=60.0)
             try:
                 info = await self.wx.account_info()
                 failures = 0

@@ -15,6 +15,27 @@ _TRIM_IN_FLIGHT = False
 _MALLOC_TRIM: Any = None
 _LIBC_CHECKED = False
 
+_PIL_ALLOWED_PLUGINS = frozenset({
+    "BmpImagePlugin",
+    "GifImagePlugin",
+    "IcoImagePlugin",
+    "JpegImagePlugin",
+    "PngImagePlugin",
+    "PpmImagePlugin",
+    "TiffImagePlugin",
+    "WebPImagePlugin",
+})
+
+
+def configure_pil_plugins() -> None:
+    """Restrict Pillow's `Image.init()` plugin scan to common raster formats (skipping libavif & ~35 niche plugins)."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    if getattr(Image, "_initialized", 0) < 2 and isinstance(getattr(Image, "_plugins", None), list):
+        Image._plugins[:] = [p for p in Image._plugins if p in _PIL_ALLOWED_PLUGINS]
+
 
 def _get_malloc_trim():
     global _MALLOC_TRIM, _LIBC_CHECKED

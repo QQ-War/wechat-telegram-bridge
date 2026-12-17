@@ -57,6 +57,21 @@ class LazyImportTests(unittest.TestCase):
         res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
 
+    def test_pil_plugin_filter_supports_webp_without_loading_avif_or_niche_plugins(self):
+        code = (
+            "import io, sys, bridge.stickers as st\n"
+            "st._ensure_pil()\n"
+            "buf = io.BytesIO()\n"
+            "st.Image.new('RGBA', (8, 8), (10, 20, 30, 255)).save(buf, 'WEBP')\n"
+            "buf.seek(0)\n"
+            "with st.Image.open(buf) as im:\n"
+            "    assert im.format == 'WEBP' and im.size == (8, 8)\n"
+            "bad = [m for m in ('PIL._avif', 'PIL.AvifImagePlugin', 'PIL.PsdImagePlugin', 'PIL.PdfImagePlugin', 'PIL.EpsImagePlugin') if m in sys.modules]\n"
+            "assert not bad, f'unexpected niche PIL plugins loaded: {bad}'\n"
+        )
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
 
 class ClientAndStoreMemoryTests(unittest.TestCase):
     def test_topics_mode_skips_user_client_and_caps_entity_cache(self):
@@ -92,6 +107,54 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
                 self.assertEqual(b_groups.user.session._conn.execute("PRAGMA cache_size").fetchone()[0], -512)
             finally:
                 asyncio.run(b_groups.close())
+
+    def test_wechat_client_skips_tls_verify_only_for_plain_http(self):
+        from bridge import wechat
+
+        seen_verify: list[object] = []
+
+        class FakeAsyncClient:
+            def __init__(self, **kw):
+                seen_verify.append(kw.get("verify", "DEFAULT"))
+
+            async def aclose(self):
+                pass
+
+        with mock.patch.object(wechat.httpx, "AsyncClient", FakeAsyncClient):
+            c_http = wechat.WeChatClient("http://127.0.0.1:6174", "tok")
+            c_https = wechat.WeChatClient("https://wechat.example.com", "tok")
+            asyncio.run(c_http.close())
+            asyncio.run(c_https.close())
+        self.assertEqual(seen_verify, [False, True])
+
+    def test_trim_idle_memory_sweeps_ttl_caches_and_shrinks_tg_sessions(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            cfg = Config(
+                WeChatConfig(token="tok"),
+                TelegramConfig(api_id=1, api_hash="h", bot_token="1:a"),
+                BridgeConfig(mode="groups"),
+                Path(tmp) / "config.toml",
+            )
+            b = core.Bridge(cfg)
+            try:
+                now = 10_000.0
+                b._contact_name_cache["wxid_old"] = ("R", "N", now - core.CONTACT_NAME_TTL - 10.0)
+                b._contact_name_cache["wxid_fresh"] = ("R2", "N2", now - 5.0)
+                b._sent_card_echoes[("t1", "c1")] = ({"id": "1"}, now - 120.0)
+                b._self_sent_user_msgs[(1, 2)] = now - 1.0
+                shrink_calls: list[object] = []
+                with mock.patch.object(core, "_shrink_tg_session", side_effect=shrink_calls.append), \
+                     mock.patch.object(core, "schedule_trim_memory") as sched, \
+                     mock.patch.object(core.time, "monotonic", return_value=now):
+                    b._trim_idle_memory(min_interval=0.0)
+                self.assertNotIn("wxid_old", b._contact_name_cache)
+                self.assertIn("wxid_fresh", b._contact_name_cache)
+                self.assertEqual(b._sent_card_echoes, {})
+                self.assertEqual(b._self_sent_user_msgs, {})
+                self.assertEqual(shrink_calls, [b.user, b.bot])
+                sched.assert_called_once_with(min_interval=0.0)
+            finally:
+                asyncio.run(b.close())
 
     def test_store_sets_bounded_sqlite_cache_and_journal_limit(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -132,6 +195,8 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
         self.assertIn("MALLOC_ARENA_MAX=2", dockerfile)
         self.assertIn("MALLOC_TRIM_THRESHOLD_=65536", dockerfile)
         self.assertIn("bridge._slim_telethon", dockerfile)
+        self.assertIn("AS stdlib-compiled", dockerfile)
+        self.assertIn("COPY --from=stdlib-compiled /stage/usr/lib/python3.13 /usr/lib/python3.13", dockerfile)
         self.assertIn("compileall -b -q -f /opt/dist-packages/telethon/tl", dockerfile)
         self.assertIn("compileall -q", dockerfile)
         self.assertIn('"/usr/bin/python", "-OO", "-m", "bridge"', dockerfile)
@@ -171,6 +236,53 @@ class IdleCleanupAndBoundsTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(created[1].closed)
             await fetcher.close()
             self.assertTrue(created[1].closed)
+
+    def test_article_fetcher_isolates_curl_cffi_in_idle_exiting_worker_subprocess(self):
+        env = os.environ.copy()
+        env["PYTHONWARNINGS"] = "error::ResourceWarning"
+        script = (
+            "import asyncio, json, sys\n"
+            "from bridge import article as A\n"
+            "async def run():\n"
+            "    fetcher = A.ArticleFetcher(idle_timeout=0.15)\n"
+            "    err_code = ''\n"
+            "    try:\n"
+            "        await fetcher.fetch('https://example.com/not-supported')\n"
+            "    except A.ArticleError as e:\n"
+            "        err_code = e.code\n"
+            "    pid1 = fetcher._worker_proc.pid if fetcher._worker_proc is not None else None\n"
+            "    await asyncio.sleep(0.35)\n"
+            "    closed_on_idle = fetcher._worker_proc is None\n"
+            "    # Second fetch transparently spawns a fresh worker.\n"
+            "    try:\n"
+            "        await fetcher.fetch('https://example.com/not-supported-2')\n"
+            "    except A.ArticleError:\n"
+            "        pass\n"
+            "    pid2 = fetcher._worker_proc.pid if fetcher._worker_proc is not None else None\n"
+            "    await fetcher.close()\n"
+            "    closed_after_close = fetcher._worker_proc is None\n"
+            "    print(json.dumps({\n"
+            "        'err_code': err_code,\n"
+            "        'pid1': pid1,\n"
+            "        'pid2': pid2,\n"
+            "        'closed_on_idle': closed_on_idle,\n"
+            "        'closed_after_close': closed_after_close,\n"
+            "        'curl_in_parent': 'curl_cffi' in sys.modules,\n"
+            "        'cffi_in_parent': '_cffi_backend' in sys.modules,\n"
+            "    }))\n"
+            "asyncio.run(run())\n"
+        )
+        res = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+        self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        out = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["err_code"], "invalid_url")
+        self.assertIsNotNone(out["pid1"])
+        self.assertIsNotNone(out["pid2"])
+        self.assertNotEqual(out["pid1"], out["pid2"])
+        self.assertTrue(out["closed_on_idle"])
+        self.assertTrue(out["closed_after_close"])
+        self.assertFalse(out["curl_in_parent"])
+        self.assertFalse(out["cffi_in_parent"])
 
     async def test_cards_clear_caches_and_idle_timer(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
@@ -798,6 +910,8 @@ class TelethonStubAndSlimmerTests(unittest.TestCase):
             self.assertGreater(stats["requests_pruned"], 500)
             self.assertEqual(stats["alltlobjects_pruned"], stats["requests_pruned"])
             self.assertGreater(stats["errors_pruned"], 300)
+            self.assertGreater(stats["types_lazy"], 1000)
+            self.assertGreater(stats["types_shards"], 10)
             self.assertEqual(stats["downloads_patched"], 1)
             self.assertEqual(stats["uploads_patched"], 1)
 
@@ -808,31 +922,60 @@ class TelethonStubAndSlimmerTests(unittest.TestCase):
                 "import telethon\n"
                 "import bridge.core\n"
                 "import telethon.errors as te\n"
+                "import telethon.hints as th\n"
+                "import telethon.tl.alltlobjects as alltl\n"
                 "import telethon.tl.types as tt\n"
+                "from telethon.extensions import BinaryReader\n"
                 "from types import SimpleNamespace\n"
                 "gc.collect()\n"
                 "cur, _ = tracemalloc.get_traced_memory()\n"
+                "lazy_at_startup = [m for m in sys.modules if 'telethon.tl.types._lazy.' in m]\n"
+                "slim_types = len([n for n in dir(tt) if n[0].isupper()])\n"
                 "err = te.rpc_message_to_error(SimpleNamespace(error_code=400, error_message='ABOUT_TOO_LONG'), object())\n"
                 "fw = te.rpc_message_to_error(SimpleNamespace(error_code=420, error_message='FLOOD_WAIT_17'), object())\n"
-                "slim_types = len([n for n in dir(tt) if n[0].isupper()])\n"
+                "# Cold wire deserialization via BinaryReader + tlobjects.get()\n"
+                "cold_cid = 0x5f32df20  # types.storage.FileUnknown (0-arg cold constructor) or dynamic pick\n"
+                "picked_cid = next(iter(alltl._LAZY_TLOBJECTS))\n"
+                "picked_cls = alltl.tlobjects.get(picked_cid)\n"
+                "picked_mod_ok = picked_cls.__module__.startswith('telethon.tl.types') and '._lazy' not in picked_cls.__module__\n"
+                "# Cold submodule attribute access + round-trip BinaryReader deserialization\n"
+                "pf_cls = tt.payments.PaymentReceipt\n"
+                "raw_ap = bytes(tt.AccessPointRule(phone_prefix_rules='1', dc_id=2, ips=[]))\n"
+                "decoded_ap = BinaryReader(raw_ap).tgread_object()\n"
+                "roundtrip_ok = type(decoded_ap) is tt.AccessPointRule and decoded_ap.dc_id == 2\n"
+                "# Lazy Type* alias and runtime isinstance check (used in telethon/client/uploads.py)\n"
+                "entity_isinstance_ok = isinstance(tt.MessageEntityBold(0, 4), tt.TypeMessageEntity)\n"
+                "hints_ok = th.EntityLike is not None and th.TotalList is telethon.helpers.TotalList\n"
                 "print(json.dumps({\n"
                 "    'cur': cur,\n"
+                "    'lazy_at_startup': lazy_at_startup,\n"
                 "    'slim_types': slim_types,\n"
                 "    'from_tmp': str(telethon.__file__).startswith(sys.path[0]),\n"
                 "    'aiohttp_loaded': 'aiohttp' in sys.modules,\n"
                 "    'pil_loaded': 'PIL' in sys.modules,\n"
                 "    'pruned_err_ok': isinstance(err, te.BadRequestError) and err.message == 'ABOUT_TOO_LONG',\n"
                 "    'capture_err_ok': isinstance(fw, te.FloodWaitError) and fw.seconds == 17,\n"
+                "    'picked_ok': picked_cls is not None and picked_cls.CONSTRUCTOR_ID == picked_cid and picked_mod_ok,\n"
+                "    'submod_ok': pf_cls.__name__ == 'PaymentReceipt' and pf_cls.__module__ == 'telethon.tl.types.payments',\n"
+                "    'roundtrip_ok': roundtrip_ok,\n"
+                "    'entity_isinstance_ok': entity_isinstance_ok,\n"
+                "    'hints_ok': hints_ok,\n"
                 "}))\n"
             )
             self.assertTrue(slim["from_tmp"])
+            self.assertEqual(slim["lazy_at_startup"], [])
             self.assertEqual(slim["slim_types"], stock["stock_types"])
             self.assertFalse(slim["aiohttp_loaded"])
             self.assertFalse(slim["pil_loaded"])
             self.assertTrue(slim["pruned_err_ok"])
             self.assertTrue(slim["capture_err_ok"])
+            self.assertTrue(slim["picked_ok"])
+            self.assertTrue(slim["submod_ok"])
+            self.assertTrue(slim["roundtrip_ok"])
+            self.assertTrue(slim["entity_isinstance_ok"])
+            self.assertTrue(slim["hints_ok"])
             saved_mib = (stock_full["cur"] - slim["cur"]) / (1024 * 1024)
-            self.assertGreater(saved_mib, 5.0, f"Expected >5 MiB savings from slimmer, got {saved_mib:.2f} MiB")
+            self.assertGreater(saved_mib, 12.0, f"Expected >12 MiB savings from slimmer, got {saved_mib:.2f} MiB")
 
     def test_no_bare_asserts_in_owned_runtime_modules(self):
         root = Path(__file__).resolve().parent.parent / "bridge"
@@ -843,6 +986,8 @@ class TelethonStubAndSlimmerTests(unittest.TestCase):
             "mem.py",
             "tgstub.py",
             "_slim_telethon.py",
+            "_article_worker.py",
+            "article.py",
             "botapi.py",
             "wechat.py",
             "tgtransfer.py",

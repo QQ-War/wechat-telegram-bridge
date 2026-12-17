@@ -501,9 +501,14 @@ class WeChatClient:
         self._poll_initial_delay = max(0.0, float(poll_initial_delay))
         self._avatar_poll_interval = max(0.0, float(avatar_poll_interval))
         self._recall_timeout = max(0.0, float(recall_timeout))
-        # trust_env=False: never route the local daemon (and its token) through a system HTTP proxy
-        self.http = httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}, trust_env=False,
-                                      timeout=_DEFAULT_TIMEOUT)
+        # trust_env=False: never route the local daemon (and its token) through a system HTTP proxy.
+        # Plain http:// (e.g. loopback 127.0.0.1:6174) needs no TLS CA bundle (~1.3 MiB OpenSSL heap).
+        self.http = httpx.AsyncClient(
+            headers={"Authorization": f"Bearer {token}"},
+            trust_env=False,
+            verify=not self.base.lower().startswith("http://"),
+            timeout=_DEFAULT_TIMEOUT,
+        )
 
     async def close(self) -> None:
         await self.http.aclose()

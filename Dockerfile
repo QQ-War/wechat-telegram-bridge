@@ -167,6 +167,13 @@ RUN PYTHONPATH=/stage/app python3 -m bridge._slim_telethon /opt/dist-packages/te
     && find /opt/dist-packages/telethon/tl /opt/dist-packages/telethon/errors -type f -name '*.py' -delete \
     && PYTHONNODEBUGRANGES=1 python3 -OO -m compileall -q -j"$(nproc)" /opt/dist-packages /stage/app/bridge
 
+# Precompile distroless Python 3.13 stdlib with -OO + PYTHONNODEBUGRANGES=1 using the exact runtime
+# interpreter so startup never parses ~250 stdlib .py files from source (distroless ships zero .pyc).
+# Stage only the generated .opt-2.pyc files to avoid duplicating the base layer's .py files.
+FROM gcr.io/distroless/python3-debian13 AS stdlib-compiled
+ENV PYTHONNODEBUGRANGES=1
+RUN ["/usr/bin/python", "-OO", "-c", "import compileall, os, pathlib, py_compile, shutil; os.umask(0o022); root = pathlib.Path('/usr/lib/python3.13'); stage = pathlib.Path('/stage/usr/lib/python3.13'); compileall.compile_dir(str(root), optimize=2, quiet=2, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH); [((dst := stage / p.relative_to(root)).parent.mkdir(parents=True, exist_ok=True), shutil.copy2(p, dst)) for p in root.rglob('*.opt-2.pyc')]"]
+
 FROM gcr.io/distroless/python3-debian13:nonroot
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -178,6 +185,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     BRIDGE_DATA_DIR=/app/data \
     HOME=/app
 
+COPY --from=stdlib-compiled /stage/usr/lib/python3.13 /usr/lib/python3.13
 COPY --from=ffmpeg-builder /stage/usr/local/ /usr/local/
 COPY --from=builder /stage/usr/bin/ /usr/bin/
 COPY --from=builder /stage/usr/share/fonts/ /usr/share/fonts/

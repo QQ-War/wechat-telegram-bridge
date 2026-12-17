@@ -2040,10 +2040,19 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         app._fav_preview_cache[(1, 1)] = {"title": "preview"}
         app._avatar_cache["wxid_live"] = (b"a" * 64, "image/jpeg", access_ts + 600.0)
         app._avatar_cache["wxid_old"] = (b"b" * 64, "image/jpeg", access_ts - 1.0)
+        app._avatar_cache_bytes = 128
+        app._own_avatar_cache = ("acc:self", "1", b"o" * 512, "image/jpeg", access_ts + 3600.0)
+        app._own_cover_cache = ("acc:self", "1", b"c" * 4096, "image/jpeg", access_ts + 3600.0)
+        app._directory_preview = {"friends": [{"id": "wxid_1"}]}
+        app._labels_cache = (([{"id": 1, "name": "vip"}], False, ""), access_ts)
+        app.article_cache.put("https://www.xiaohongshu.com/explore/1", srv_mod.articles.Article(url="u", title="t"))
         app._avatar_missing["wxid_miss_old"] = access_ts - 1.0
         app._contact_cache["wxid_c_old"] = ({"id": "wxid_c_old"}, access_ts - 400.0)
+        app._contact_cache["wxid_c_fresh"] = ({"id": "wxid_c_fresh"}, access_ts)
         app._group_cache["g_old@chatroom"] = (({}, [], False), access_ts - 400.0)
+        app._group_cache["g_fresh@chatroom"] = (({}, [], False), access_ts)
         app._group_meta_cache["gm_old@chatroom"] = ({"isInGroup": True}, "1", access_ts - 4000.0)
+        app._group_meta_cache["gm_fresh@chatroom"] = ({"isInGroup": True}, "1", access_ts)
         draft_old = app.create_moments_share_draft(
             url="https://example.com/old", title="old", cover_bytes=b"\xff\xd8\xff\xe0" + b"1" * 100,
         )
@@ -2115,11 +2124,33 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(app._fav_note_full_text), 0)
         self.assertEqual(len(app._fav_preview_cache), 0)
         self.assertEqual(len(app._avatar_cache), 0)
+        self.assertEqual(app._avatar_cache_bytes, 0)
+        self.assertIsNone(app._own_avatar_cache)
+        self.assertIsNone(app._own_cover_cache)
+        self.assertIsNone(app._directory_preview)
+        self.assertIsNone(app._labels_cache)
+        self.assertEqual(len(app._contact_cache), 0)
+        self.assertEqual(len(app._group_cache), 0)
+        self.assertEqual(len(app._group_meta_cache), 0)
+        self.assertIsNone(app.article_cache.get("https://www.xiaohongshu.com/explore/1"))
         self.assertEqual(web_assets.web_cache_bytes(), 0)
         self.assertTrue(fake_sess.closed)
         self.assertIsNone(app.article_fetcher._session)
         self.assertEqual(shrink_calls, [1])
         trim_idle.assert_called_once()
+
+        # 4) _avatar_cache enforces a byte budget in addition to item count
+        with patch("bridge.webapp.media._AVATAR_CACHE_MAX_BYTES", 1024), \
+             patch("bridge.webapp.media._AVATAR_CACHE_ITEM_MAX_BYTES", 600):
+            app._remember_avatar("u1", (b"1" * 500, "image/jpeg"), 600.0)
+            app._remember_avatar("u2", (b"2" * 500, "image/jpeg"), 600.0)
+            app._remember_avatar("u3", (b"3" * 500, "image/jpeg"), 600.0)
+            app._remember_avatar("u_huge", (b"x" * 700, "image/jpeg"), 600.0)
+            self.assertNotIn("u1", app._avatar_cache)
+            self.assertIn("u2", app._avatar_cache)
+            self.assertIn("u3", app._avatar_cache)
+            self.assertNotIn("u_huge", app._avatar_cache)
+            self.assertEqual(app._avatar_cache_bytes, 1000)
 
 
 if __name__ == "__main__":

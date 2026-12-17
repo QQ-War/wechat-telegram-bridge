@@ -387,6 +387,17 @@ def _tune_tg_session(client: TelegramClient | None) -> None:
             pass
 
 
+def _shrink_tg_session(client: object | None) -> None:
+    """Release unused SQLite page-cache memory from a Telethon SQLiteSession outside transactions."""
+    conn = getattr(getattr(client, "session", None), "_conn", None)
+    if conn is None or getattr(conn, "in_transaction", False):
+        return
+    try:
+        conn.execute("PRAGMA shrink_memory")
+    except Exception:
+        pass
+
+
 def _extract_action_service_msg_ids(
     result: object,
     action_types: tuple[type, ...],
@@ -812,6 +823,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.error("Could not start the Web App server on %s: %s", self.cfg.bridge.web_app_listen, e)
             else:
                 self.web_app.start_background_cache()
+        self._trim_idle_memory(min_interval=0.0)
         await asyncio.gather(*tasks)
 
     async def on_bot_private(self, event) -> None:
@@ -2932,9 +2944,18 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         return removed
 
     def _trim_idle_memory(self, *, min_interval: float = 15.0) -> None:
-        """Sweep stale pairing entries, shrink SQLite page cache, and schedule allocator trim."""
-        self._sweep_unpaired()
+        """Sweep expired TTL caches, shrink SQLite page caches, and schedule allocator trim."""
+        now = time.monotonic()
+        self._sweep_unpaired(now)
+        for uid in [k for k, (_, _, ts) in self._contact_name_cache.items() if now - ts >= CONTACT_NAME_TTL]:
+            self._contact_name_cache.pop(uid, None)
+        for key in [k for k, (_, ts) in self._sent_card_echoes.items() if now - ts > 60.0]:
+            self._sent_card_echoes.pop(key, None)
+        for key in [k for k, exp in self._self_sent_user_msgs.items() if exp <= now]:
+            self._self_sent_user_msgs.pop(key, None)
         self.store.shrink_memory()
+        _shrink_tg_session(self.user)
+        _shrink_tg_session(self.bot)
         schedule_trim_memory(min_interval=min_interval)
 
     # --- pairing the two views of a bridged message ----------------------

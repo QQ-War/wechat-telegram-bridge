@@ -20,6 +20,8 @@ log = logging.getLogger(__name__)
 
 _RANGE_RE = re.compile(r"^\s*bytes=(\d*)-(\d*)\s*$")
 _AVATAR_CACHE_MAX = 256
+_AVATAR_CACHE_MAX_BYTES = 4 * 1024 * 1024
+_AVATAR_CACHE_ITEM_MAX_BYTES = 512 * 1024
 _AVATAR_CACHE_TTL = 600.0
 _OWN_AVATAR_CACHE_TTL = 3600.0
 _AVATAR_NEGATIVE_MAX = 10000
@@ -358,6 +360,19 @@ class WebAvatarMixin:
                     missing.popitem(last=False)
             return found
 
+    def _pop_avatar_cache(self, uid: str) -> bool:
+        old = self._avatar_cache.pop(uid, None)
+        if old is None:
+            return False
+        self._avatar_cache_bytes = max(0, getattr(self, "_avatar_cache_bytes", 0) - len(old[0]))
+        return True
+
+    def _clear_avatar_cache(self) -> bool:
+        had = bool(self._avatar_cache) or bool(getattr(self, "_avatar_cache_bytes", 0))
+        self._avatar_cache.clear()
+        self._avatar_cache_bytes = 0
+        return had
+
     def _remember_avatar(self, uid: str, result: tuple[bytes, str] | None, ttl: float) -> None:
         expires = time.monotonic() + ttl
         if result is None:
@@ -367,10 +382,19 @@ class WebAvatarMixin:
                 self._avatar_missing.popitem(last=False)
             return
         self._avatar_missing.pop(uid, None)
+        self._pop_avatar_cache(uid)
+        raw_len = len(result[0])
+        if raw_len > _AVATAR_CACHE_ITEM_MAX_BYTES:
+            return
         self._avatar_cache[uid] = (*result, expires)
         self._avatar_cache.move_to_end(uid)
-        while len(self._avatar_cache) > _AVATAR_CACHE_MAX:
-            self._avatar_cache.popitem(last=False)
+        self._avatar_cache_bytes = getattr(self, "_avatar_cache_bytes", 0) + raw_len
+        while (
+            len(self._avatar_cache) > _AVATAR_CACHE_MAX
+            or self._avatar_cache_bytes > _AVATAR_CACHE_MAX_BYTES
+        ):
+            _, evicted = self._avatar_cache.popitem(last=False)
+            self._avatar_cache_bytes = max(0, self._avatar_cache_bytes - len(evicted[0]))
 
     def _append_avatar_ver(self, url: str, uid: str, *, explicit_ver: str = "") -> str:
         """Append `&v=<token>` to a Mini App avatar URL when a revision or invalidation version exists."""
@@ -444,7 +468,7 @@ class WebAvatarMixin:
             return await self._get_own_avatar()
         owner = self._directory_identity()
         if owner != self._avatar_owner:
-            self._avatar_cache.clear()
+            self._clear_avatar_cache()
             self._avatar_missing.clear()
             missing_openim = getattr(self, "_openim_rooms_missing", None)
             if missing_openim is not None:
@@ -456,7 +480,7 @@ class WebAvatarMixin:
             if now < cached[2]:
                 self._avatar_cache.move_to_end(uid)
                 return cached[0], cached[1]
-            self._avatar_cache.pop(uid, None)
+            self._pop_avatar_cache(uid)
 
         if cache_only and now < self._avatar_missing.get(uid, 0.0):
             return None

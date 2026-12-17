@@ -146,6 +146,7 @@ class WebApp(
         self._history_sticker_cache_bytes: int = 0
         self._avatar_owner: str = ""
         self._avatar_cache: OrderedDict[str, tuple[bytes, str, float]] = OrderedDict()
+        self._avatar_cache_bytes: int = 0
         self._avatar_missing: OrderedDict[str, float] = OrderedDict()
         self._avatar_versions: dict[str, int] = {}
         self._avatar_global_version: int = 0
@@ -372,8 +373,8 @@ class WebApp(
         evicted = False
 
         for uid in [k for k, v in self._avatar_cache.items() if cur >= v[2]]:
-            self._avatar_cache.pop(uid, None)
-            evicted = True
+            if self._pop_avatar_cache(uid):
+                evicted = True
         for uid in [k for k, exp in self._avatar_missing.items() if cur >= exp]:
             self._avatar_missing.pop(uid, None)
             evicted = True
@@ -427,25 +428,53 @@ class WebApp(
                 self._history_sticker_cache.clear()
                 self._history_sticker_cache_bytes = 0
                 evicted = True
+            if self._clear_avatar_cache():
+                evicted = True
             for cache_obj in (
                 self._fav_note_html_cache,
                 self._fav_note_full_text,
                 self._fav_preview_cache,
-                self._avatar_cache,
+                self._contact_cache,
+                self._group_cache,
+                self._group_meta_cache,
             ):
                 if cache_obj:
                     cache_obj.clear()
                     evicted = True
+            if self._own_avatar_cache is not None:
+                self._own_avatar_cache = None
+                evicted = True
+            if self._own_cover_cache is not None:
+                self._own_cover_cache = None
+                evicted = True
+            if self._directory_preview is not None:
+                self._directory_preview = None
+                evicted = True
+            if self._directory_cache is not None:
+                self._directory_cache = None
+                evicted = True
+            if self._labels_cache is not None:
+                self._labels_cache = None
+                evicted = True
+            if self.article_cache.clear():
+                evicted = True
             if web_cache_bytes() > 0:
                 evicted = True
             clear_web_cache()
-            if await self.article_fetcher.close_if_idle(max_idle=min(300.0, idle_seconds), now=cur):
+            if await self.article_fetcher.close_if_idle(max_idle=min(120.0, idle_seconds), now=cur):
                 evicted = True
             shrink = getattr(getattr(self.bridge, "store", None), "shrink_memory", None)
             if callable(shrink):
                 shrink()
+            for client in (getattr(self.bridge, "user", None), getattr(self.bridge, "bot", None)):
+                conn = getattr(getattr(client, "session", None), "_conn", None)
+                if conn is not None and not getattr(conn, "in_transaction", False):
+                    try:
+                        conn.execute("PRAGMA shrink_memory")
+                    except Exception:
+                        pass
 
-        if evicted:
+        if evicted or is_idle:
             schedule_trim_memory()
         return evicted
 
@@ -462,14 +491,14 @@ class WebApp(
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         if wx_id:
             self._contact_cache.pop(wx_id, None)
-            self._avatar_cache.pop(wx_id, None)
+            self._pop_avatar_cache(wx_id)
             self._avatar_missing.pop(wx_id, None)
             if self_id and wx_id == self_id:
                 self._own_avatar_cache = None
                 self._own_cover_cache = None
         else:
             self._contact_cache.clear()
-            self._avatar_cache.clear()
+            self._clear_avatar_cache()
             self._avatar_missing.clear()
             self._own_avatar_cache = None
             self._own_cover_cache = None
@@ -486,12 +515,12 @@ class WebApp(
         if room:
             self._group_cache.pop(room, None)
             self._group_meta_cache.pop(room, None)
-            self._avatar_cache.pop(room, None)
+            self._pop_avatar_cache(room)
             self._avatar_missing.pop(room, None)
         else:
             self._group_cache.clear()
             self._group_meta_cache.clear()
-            self._avatar_cache.clear()
+            self._clear_avatar_cache()
             self._avatar_missing.clear()
         self._bump_avatar_version(room)
         self._directory_cache = None
@@ -502,7 +531,7 @@ class WebApp(
         self._directory_dirty = True
 
     def invalidate_all_caches(self) -> None:
-        self._avatar_cache.clear()
+        self._clear_avatar_cache()
         self._avatar_missing.clear()
         self._openim_rooms_missing.clear()
         self._bump_avatar_version(None)
