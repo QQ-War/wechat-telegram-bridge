@@ -1111,6 +1111,8 @@ class CallsMixin:
         return text, rows
 
     async def _group_dial_members(self, group_id: str) -> list[dict]:
+        if not self._self_wxid:
+            await self._resolve_self_wxid()
         members = await self.wx.group_members(group_id)
         out = []
         for m in members:

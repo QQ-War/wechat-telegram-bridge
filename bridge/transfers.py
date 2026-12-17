@@ -222,7 +222,7 @@ class TransfersMixin:
         summary = msg.get("summary") or {}
         thread_id = str(msg.get("threadId") or "")
         if ((summary.get("isGroup") is True) or is_group_id(thread_id)) and not self._self_wxid:
-            await self._resolve_self_wxid(thread_id)
+            await self._resolve_self_wxid()
         if not self._is_actionable_transfer(msg):
             return None
         return _persistent_transfer_buttons(str(msg.get("id") or ""))

@@ -1003,14 +1003,37 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return False
         return created >= getattr(self, "since", 0) - 60  # small allowance for clock differences
 
-    def _note_self_id(self, sender: str | None, thread_id: str) -> None:
-        """agent-wechat has no "who am I" call: learn our own WeChat ID from the sender of our own messages,
-        so the group-call member picker can leave us out."""
-        sender = (sender or "").strip()
-        if not sender or sender == thread_id or is_group_id(sender) or sender == self._self_wxid:
-            return
-        self._self_wxid = sender
-        self.store.set("self_wxid", sender)
+    def _set_self_wxid(self, wxid: str | None) -> str:
+        """Store our own WeChat ID (`wxid_...`), invalidating WebApp caches if the signed-in account changed."""
+        uid = (wxid or "").strip()
+        if not uid or is_group_id(uid):
+            return ""
+        prev = self._self_wxid
+        if uid != prev:
+            self._self_wxid = uid
+            self.store.set("self_wxid", uid)
+            if prev and self.web_app is not None:
+                self.web_app.invalidate_all_caches()
+        return self._self_wxid
+
+    async def _sync_self_wxid(self, *, refresh: bool = False) -> str:
+        """Fetch our exact WeChat ID from `GET /profile`."""
+        try:
+            profile = await self.wx.own_profile(refresh=refresh)
+        except (WeChatError, httpx.HTTPError) as e:
+            log.debug("Could not fetch own profile for self_wxid (%s)", e)
+            return ""
+        except Exception:
+            log.debug("Unexpected error fetching own profile for self_wxid", exc_info=True)
+            return ""
+        username = profile.get("username") if isinstance(profile, dict) else None
+        return self._set_self_wxid(username if isinstance(username, str) else None)
+
+    async def _resolve_self_wxid(self, *, refresh: bool = False) -> str:
+        """Return our own WeChat ID (`wxid_...`), fetching `GET /profile` when unset or `refresh=True`."""
+        if self._self_wxid and not refresh:
+            return self._self_wxid
+        return await self._sync_self_wxid(refresh=refresh) or self._self_wxid
 
     @staticmethod
     def _is_user_outgoing(msg: dict) -> bool:
@@ -1036,7 +1059,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         thread_id = msg["threadId"]
         outgoing = self._is_user_outgoing(msg)
         if outgoing:
-            self._note_self_id(msg.get("senderId"), thread_id)
             self._note_sent_card_echo(thread_id, msg)
             # Our own sends from Telegram come back as outgoing messages: drop the echo.
             if self.pending_sends.get(thread_id):

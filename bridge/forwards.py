@@ -1334,10 +1334,8 @@ class ForwardsMixin:
         ordered_meta: list[dict] = []
         combine_title: str | None = None
         if mode == "combine":
-            for e in entries:
-                wm = e["wx_msg"]
-                if wm.get("direction") == "outgoing":
-                    self._note_self_id(wm.get("senderId"), src_thread)
+            if not self._self_wxid:
+                await self._resolve_self_wxid()
             self_name = await self._self_display_name()
             combine_title = await self._build_combine_title(src_thread, self_name)
             for e in entries:

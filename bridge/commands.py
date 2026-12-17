@@ -1283,20 +1283,6 @@ class CommandsMixin:
     # ======================================================================
     # /pat (拍一拍)
     # ======================================================================
-    async def _resolve_self_wxid(self, thread_id: str = "") -> str:
-        if self._self_wxid:
-            return self._self_wxid
-        if thread_id:
-            try:
-                for m in await self.wx.thread_messages(thread_id, limit=20):
-                    if self._is_user_outgoing(m) and m.get("senderId"):
-                        self._note_self_id(m.get("senderId"), thread_id)
-                        if self._self_wxid:
-                            return self._self_wxid
-            except (WeChatError, Exception):
-                pass
-        return self._self_wxid
-
     @staticmethod
     def _format_send_failure(res_or_err: dict | WeChatError) -> str:
         if isinstance(res_or_err, WeChatError):
@@ -1450,9 +1436,9 @@ class CommandsMixin:
         reply_id = _reply_target(msg)
 
         if q.lower() in _PAT_SELF_TOKENS or q_clean.lower() in _PAT_SELF_TOKENS:
-            self_id = await self._resolve_self_wxid(thread_id)
+            self_id = await self._resolve_self_wxid()
             if not self_id:
-                await say("⚠️ 暂未识别到你的微信账号 ID，请先在任意会话发一条消息后再拍自己。")
+                await say("⚠️ 暂时无法获取你的微信账号 ID，请稍后重试。")
                 return
             ok, err = await self._execute_pat(
                 chat_id, reply_to, thread_id, self_id, target_name="自己", cmd_msg=msg.id,
@@ -1491,7 +1477,7 @@ class CommandsMixin:
             if orig:
                 sid = str(orig.get("senderId") or "").strip()
                 if not sid and self._is_user_outgoing(orig):
-                    sid = await self._resolve_self_wxid(thread_id)
+                    sid = await self._resolve_self_wxid()
                 if sid and not is_group_id(sid):
                     ref_mid = self.store._norm_id(orig.get("id"))
                     t_name = "自己" if (self._self_wxid and sid == self._self_wxid) else (await self._sender_name(orig))
@@ -1538,7 +1524,7 @@ class CommandsMixin:
             return
 
         # No reply and no keyword: show member picker (exclude self from member grid and show dedicated self button)
-        await self._resolve_self_wxid(thread_id)
+        await self._resolve_self_wxid()
         others = [m for m in members if str(m.get("id") or "").strip() != self._self_wxid]
         if not others and not self._self_wxid:
             await say("暂时没有获取到群成员，请直接回复对方消息发 <code>/pat</code> 或发 <code>/pat 成员名</code>。")

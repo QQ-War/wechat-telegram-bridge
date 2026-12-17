@@ -626,9 +626,9 @@ class WeComExternalGroupAndMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("外部客户群", self.b.bot.sent[-1].text)
         self.assertNotIn("这是单聊", self.b.bot.sent[-1].text)
 
-        # _note_self_id ignores @im.chatroom ids
+        # _set_self_wxid ignores @im.chatroom ids
         self.b._self_wxid = ""
-        self.b._note_self_id(room, "wxid_other")
+        self.b._set_self_wxid(room)
         self.assertEqual(self.b._self_wxid, "")
 
         # _friend_candidates excludes @im.chatroom threads

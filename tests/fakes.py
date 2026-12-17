@@ -140,8 +140,12 @@ class FakeDaemon:
         self.forward_ops_by_key: dict[str, dict] = {}
         self.forward_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
         self.forward_op_override: dict | list[dict | None] | None = None
-        self.daemon_version: str = "4.9.0"
+        self.daemon_version: str = "4.10.0"
         self.thread_list_queries: list[dict[str, str]] = []
+        # personal profile (agent-wechat >= 4.10.0)
+        self.profile_requests: list[dict[str, str]] = []
+        self.profile_error: tuple[int, str] | Exception | None = None
+        self.own_profile_override: dict | None = None
         # red packets (agent-wechat >= 4.7.0)
         self.red_packet_views: dict[str, dict] = {}
         self.red_packet_details: dict[tuple[str, int, str], dict] = {}
@@ -203,6 +207,31 @@ class FakeDaemon:
             return httpx.Response(200, json={"items": [{"id": ACC, "alias": "me"}]})
         assert parts[:2] == ["accounts", ACC], path
         rest = parts[2:]
+        if rest == ["profile"] and m == "GET":
+            self.profile_requests.append(dict(request.url.params))
+            if isinstance(self.profile_error, Exception):
+                raise self.profile_error
+            if isinstance(self.profile_error, tuple):
+                st, code = self.profile_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            payload = {
+                "accountId": ACC,
+                "username": self.self_wxid,
+                "alias": "demo_self",
+                "nickname": "Demo Self",
+                "gender": "unspecified",
+                "region": {"country": "", "province": "", "city": ""},
+                "signature": "",
+                "patSuffix": "",
+                "patSuffixVersion": 0,
+                "avatarAvailable": False,
+                "avatarRevision": None,
+                "cover": {"available": False, "objectId": None, "offset": 0, "revision": None},
+                "syncedAt": "2026-12-16T22:18:57Z",
+            }
+            if isinstance(self.own_profile_override, dict):
+                payload.update(self.own_profile_override)
+            return httpx.Response(200, json=payload)
         if rest[0] == "messages" and len(rest) == 2:
             msg_obj = self.messages.get(rest[1])
             return httpx.Response(200, json=msg_obj) if msg_obj is not None else httpx.Response(
@@ -1551,6 +1580,10 @@ class LoginDaemon:
         self.account_infos: list[dict] = []  # optional scripted responses for GET accounts/{ACC}
         self.login_errors: list[tuple[int, str]] = []  # optional scripted errors for POST auth/login
         self.connect_errors: list[tuple[int, str]] = []  # optional scripted errors for POST connect
+        self.self_wxid: str = "wxid_login_self"
+        self.profile_requests: list[dict[str, str]] = []
+        self.profile_error: tuple[int, str] | Exception | None = None
+        self.own_profile_override: dict | None = None
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v1/")
@@ -1594,6 +1627,31 @@ class LoginDaemon:
         if path == f"accounts/{ACC}/operations/op1/qr":
             self.qr_fetches.append(request.url.params.get("generation"))
             return httpx.Response(200, content=b"\x89PNG-qr", headers={"content-type": "image/png"})
+        if path == f"accounts/{ACC}/profile" and m == "GET":
+            self.profile_requests.append(dict(request.url.params))
+            if isinstance(self.profile_error, Exception):
+                raise self.profile_error
+            if isinstance(self.profile_error, tuple):
+                st, code = self.profile_error
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            payload = {
+                "accountId": ACC,
+                "username": self.self_wxid,
+                "alias": "login_self",
+                "nickname": "Login Self",
+                "gender": "unspecified",
+                "region": {"country": "", "province": "", "city": ""},
+                "signature": "",
+                "patSuffix": "",
+                "patSuffixVersion": 0,
+                "avatarAvailable": False,
+                "avatarRevision": None,
+                "cover": {"available": False, "objectId": None, "offset": 0, "revision": None},
+                "syncedAt": "2026-12-16T22:18:57Z",
+            }
+            if isinstance(self.own_profile_override, dict):
+                payload.update(self.own_profile_override)
+            return httpx.Response(200, json=payload)
         if path == f"accounts/{ACC}/contact-requests" and m == "GET":
             return httpx.Response(200, json={"items": [], "pendingIncomingCount": 0})
         if path == f"accounts/{ACC}/transfers" and m == "GET":

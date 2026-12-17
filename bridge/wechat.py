@@ -619,6 +619,11 @@ class WeChatClient:
         """Includes `authenticated` (bool) and `connection` (online / reconnecting / disconnected)."""
         return await self._req("GET", f"accounts/{_id(self.account)}")
 
+    async def own_profile(self, *, refresh: bool = False) -> dict:
+        """Fetch the logged-in account's personal profile (`GET /profile`, agent-wechat >= 4.10.0)."""
+        params = {"refresh": "true"} if refresh else None
+        return await self._req("GET", self._a("profile"), params=params)
+
     async def connect(self) -> dict:
         return await self._req("POST", self._a("connect"), json={})
 

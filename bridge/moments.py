@@ -448,7 +448,7 @@ class MomentsMixin:
                 self_id = await self._resolve_self_wxid()
                 if not self_id:
                     await event.reply(
-                        "⚠️ 暂时还不知道你自己的微信号，发一条消息后再试 <code>/moments me</code>。",
+                        "⚠️ 暂时无法获取你的微信账号 ID，请稍后重试。",
                         parse_mode="html",
                     )
                     return

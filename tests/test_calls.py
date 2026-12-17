@@ -1362,14 +1362,12 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_group_dial_member_picker_and_call(self):
         chat = self._team()
-        # Our own WeChat ID is learned from a message we sent from the phone, and left out of the picker
-        self.daemon.add_message("o1", "123@chatroom", "hi", direction="outgoing", sender="wxid_me")
-        await self.b.handle_event({"cursor": "1", "kind": "message.committed", "data": {
-            "messageId": "o1", "threadId": "123@chatroom", "origin": "live", "direction": "outgoing"}})
-        self.assertEqual(self.b._self_wxid, "wxid_me")
-        self.assertEqual(self.b.store.get("self_wxid"), "wxid_me")
+        # Our own WeChat ID is learned from GET /profile when opening the group dial picker, and left out of the picker
+        self.daemon.self_wxid = "wxid_me"
 
         await self.b.on_tg_message(tg_event(chat, 10, "/call bobby"))
+        self.assertEqual(self.b._self_wxid, "wxid_me")
+        self.assertEqual(self.b.store.get("self_wxid"), "wxid_me")
         msg = self.b.bot.sent[-1]
         self.assertIn("微信群语音通话", msg.text)
         self.assertIn("群：<b>Team</b>", msg.text)

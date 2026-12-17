@@ -507,7 +507,7 @@ class RedPacketsMixin:
             return None
         thread_id = str(msg.get("threadId") or "")
         if is_group_id(thread_id) and not self._self_wxid:
-            await self._resolve_self_wxid(thread_id)
+            await self._resolve_self_wxid()
         rpid = self.store.red_packet_id(mid, thread_id, msg.get("serverId"))
         url = self._red_packet_link_for_rpid(rpid)
 

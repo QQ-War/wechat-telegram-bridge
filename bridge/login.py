@@ -746,6 +746,7 @@ class LoginMixin:
                     raise
         self.wx_ready = True
         self._mark_wx_online()
+        await self._sync_self_wxid()
 
     async def _wait_wx_busy(self, deadline: float) -> dict | None:
         """Poll account_info() quietly while agent-wechat is restoring/reconnecting on startup."""
@@ -1216,6 +1217,7 @@ class LoginMixin:
                     except (httpx.HTTPError, WeChatError):
                         pass
                 self._mark_wx_online()
+                await self._sync_self_wxid()
                 await self.notify("✅ 微信已恢复在线，无需自动重新登录。")
                 return
             if _is_wx_restoring(info):
@@ -1273,6 +1275,7 @@ class LoginMixin:
                             connected = False
                 if connected:
                     self._mark_wx_online()
+                    await self._sync_self_wxid()
                 else:
                     self.wx_state = "disconnected"
                     self._wx_auto_relogin_attempted = False
@@ -1330,6 +1333,7 @@ class LoginMixin:
                             connected = False
                     if connected:
                         self._mark_wx_online()
+                        await self._sync_self_wxid()
                     else:
                         self.wx_state = "disconnected"
                         self._wx_auto_relogin_attempted = False
@@ -1429,4 +1433,5 @@ class LoginMixin:
                     self._cancel_auto_relogin()
                 if not self.wx_login_lock.locked():
                     self._mark_wx_online()
+                    await self._sync_self_wxid()
                     await self.notify("✅ 微信已恢复在线。")
