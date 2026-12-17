@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from . import stickers
 from .mem import configure_pil_plugins
+from .regions import localize_region_text
 
 if TYPE_CHECKING:  # pragma: no cover
     from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -1217,6 +1218,8 @@ def render_contact_card(
     clean_alias = " ".join((alias or "").split())
     clean_user = " ".join((username or "").split())
     clean_region = " ".join((region or "").split())
+    if has_cjk and clean_region:
+        clean_region = localize_region_text(clean_region)
     clean_org = " ".join((organization or "").split())
     clean_cert = " ".join((cert_info or "").split())
 

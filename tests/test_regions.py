@@ -178,6 +178,31 @@ class RegionDatasetAndLocalizationTests(unittest.TestCase):
         clear_region_cache()
         self.assertFalse(region_cache_loaded())
 
+    def test_render_contact_card_localizes_region_only_when_cjk_font_available(self):
+        from unittest import mock
+        from bridge import cards
+
+        with mock.patch("bridge.cards._font_paths", return_value=(None, None, None, False)):
+            png = cards.render_contact_card(
+                card_kind="personal",
+                nickname="Eva",
+                alias="eva_wx",
+                region="Beijing",
+            )
+        self.assertIsNotNone(png)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+
+        if cards._font_paths()[3]:
+            with mock.patch("bridge.cards.localize_region_text", wraps=cards.localize_region_text) as loc_mock:
+                png_zh = cards.render_contact_card(
+                    card_kind="personal",
+                    nickname="Eva",
+                    alias="eva_wx",
+                    region="Beijing",
+                )
+            self.assertIsNotNone(png_zh)
+            loc_mock.assert_called_once_with("Beijing")
+
 
 if __name__ == "__main__":
     unittest.main()
