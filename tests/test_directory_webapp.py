@@ -136,7 +136,7 @@ class DirectoryDaemon(GroupDaemon):
                         "displayName": g.get("displayName"),
                         "ownerId": g.get("ownerId"),
                         "announcement": g.get("announcement"),
-                        "version": "1",
+                        "version": str(g.get("version") or "1"),
                     })
                 else:
                     items.append(g)
@@ -2151,6 +2151,276 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("u3", app._avatar_cache)
             self.assertNotIn("u_huge", app._avatar_cache)
             self.assertEqual(app._avatar_cache_bytes, 1000)
+
+    async def test_group_meta_persists_in_sqlite_survives_idle_prune_restart_and_revalidates_on_version_change(self):
+        from unittest.mock import patch
+        from bridge.webapp import server as srv_mod
+
+        left_room = "9834973782@chatroom"
+        removed_wecom = "505@im.chatroom"
+        self.daemon.minimal_group_list = True
+        self.daemon.groups[ROOM_SAVED].update({
+            "remark": "核心群V1",
+            "savedToContacts": True,
+            "isInGroup": True,
+            "version": "1",
+        })
+        self.daemon.groups[ROOM_OTHER].update({
+            "savedToContacts": False,
+            "isInGroup": True,
+            "version": "1",
+        })
+        self.daemon.add_group(left_room, "已退群", isInGroup=False, savedToContacts=False, version="1")
+        self.daemon.add_group(removed_wecom, "已删企微群", isInGroup=None, savedToContacts=False, version="1")
+        self.daemon.group_detail_errors[removed_wecom] = (409, "group_contact_unavailable")
+
+        app = self.b.web_app
+        app.invalidate_all_caches()
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        def _detail_calls() -> list[str]:
+            return [
+                p.rsplit("/groups/", 1)[1]
+                for m, p in self.daemon.http_calls
+                if m == "GET" and "/groups/" in p
+            ]
+
+        # 1) Cold load enriches all <=200 groups, excludes left/removed groups, and persists group meta to SQLite
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            first = await r.json()
+        self.assertFalse(first["summaryGroups"])
+        self.assertEqual({g["id"] for g in first["groups"]}, {ROOM_SAVED, ROOM_OTHER})
+        self.assertEqual(set(_detail_calls()), {ROOM_SAVED, ROOM_OTHER, left_room, removed_wecom})
+
+        # 2) 10-minute idle prune wipes RAM caches; next directory load restores group meta from SQLite with 0 detail calls
+        access_ts = time.monotonic()
+        app._last_web_access_at = access_ts
+        with patch.object(srv_mod, "schedule_trim_memory"):
+            await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 700.0)
+        self.assertEqual(len(app._group_meta_cache), 0)
+        self.assertIsNone(app._directory_cache)
+
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_idle = await r.json()
+        self.assertFalse(after_idle["summaryGroups"])
+        self.assertEqual({g["id"] for g in after_idle["groups"]}, {ROOM_SAVED, ROOM_OTHER})
+        self.assertEqual(_detail_calls(), [])
+
+        # 3) Simulated process restart (no RAM cache and no directory:v1 snapshot) reuses SQLite group meta by version
+        app._group_meta_cache.clear()
+        app._directory_cache = None
+        if hasattr(app, "_group_meta_disk_owner"):
+            app._group_meta_disk_owner = ""
+        self.b.store.set("directory:v1", "")
+
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_restart = await r.json()
+        self.assertFalse(after_restart["summaryGroups"])
+        self.assertEqual({g["id"] for g in after_restart["groups"]}, {ROOM_SAVED, ROOM_OTHER})
+        self.assertEqual(_detail_calls(), [])
+
+        # 4) When one group's catalog version changes (e.g. re-joined or updated), only that group is re-fetched
+        self.daemon.groups[left_room]["isInGroup"] = True
+        self.daemon.groups[left_room]["version"] = "2"
+        app.invalidate_directory()
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_ver = await r.json()
+        self.assertEqual(_detail_calls(), [left_room])
+        self.assertEqual({g["id"] for g in after_ver["groups"]}, {ROOM_SAVED, ROOM_OTHER, left_room})
+
+    async def test_background_batched_group_enrichment_for_over_200_groups_persists_and_excludes_left_groups(self):
+        from unittest.mock import patch
+        from bridge.webapp import directory as dir_mod, server as srv_mod
+
+        self.daemon.minimal_group_list = True
+        left_ids = {f"880{i}@chatroom" for i in range(5)}
+        for i in range(205):
+            gid = f"880{i}@chatroom"
+            self.daemon.add_group(
+                gid, f"大群{i}", isInGroup=(gid not in left_ids), savedToContacts=False, version="1",
+            )
+
+        app = self.b.web_app
+        app.invalidate_all_caches()
+        app._bg_prewarm_enabled = True
+        self.b.wx_state = "online"
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        active_calls = 0
+        max_concurrent = 0
+        orig_group = self.b.wx.group
+
+        async def tracked_group(room: str) -> dict:
+            nonlocal active_calls, max_concurrent
+            active_calls += 1
+            if active_calls > max_concurrent:
+                max_concurrent = active_calls
+            try:
+                await asyncio.sleep(0)
+                return await orig_group(room)
+            finally:
+                active_calls -= 1
+
+        with (
+            patch.object(self.b.wx, "group", side_effect=tracked_group),
+            patch.object(dir_mod, "_GROUP_BG_ENRICH_YIELD", 0.0),
+        ):
+            async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+                self.assertEqual(r.status, 200)
+                first = await r.json()
+            self.assertTrue(first["summaryGroups"])
+            task = getattr(app, "_group_meta_enrich_task", None)
+            self.assertIsNotNone(task)
+            await asyncio.wait_for(task, timeout=10.0)
+
+        self.assertLessEqual(max_concurrent, dir_mod._GROUP_BG_ENRICH_CONCURRENCY)
+
+        # After background batched enrichment finishes, directory serves clean filtered groups with summaryGroups=False
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            done = await r.json()
+        self.assertFalse(done["summaryGroups"])
+        done_ids = {g["id"] for g in done["groups"]}
+        self.assertTrue(left_ids.isdisjoint(done_ids))
+        self.assertEqual(done["counts"]["groups"], 202)
+
+        # Idle 10-minute prune clears RAM, yet next load restores SQLite group meta and stays filtered with 0 detail calls
+        access_ts = time.monotonic()
+        app._last_web_access_at = access_ts
+        with patch.object(srv_mod, "schedule_trim_memory"):
+            await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 700.0)
+        self.assertEqual(len(app._group_meta_cache), 0)
+
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_idle = await r.json()
+        self.assertFalse(after_idle["summaryGroups"])
+        self.assertTrue(left_ids.isdisjoint({g["id"] for g in after_idle["groups"]}))
+        self.assertFalse(any(m == "GET" and "/groups/" in p for m, p in self.daemon.http_calls))
+
+        # Explicit refresh on >200 groups must not resurrect known left groups while re-validating in background
+        with patch.object(dir_mod, "_GROUP_BG_ENRICH_YIELD", 0.0):
+            async with self.http.post(
+                f"{self.base}/directory/groups/data",
+                json={"initData": owner_init, "refresh": True},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                refreshed = await r.json()
+            self.assertTrue(left_ids.isdisjoint({g["id"] for g in refreshed["groups"]}))
+            bg_task = getattr(app, "_group_meta_enrich_task", None)
+            if bg_task is not None:
+                await asyncio.wait_for(bg_task, timeout=10.0)
+
+    async def test_left_group_snapshot_guards_null_is_in_group_and_leave_actions(self):
+        from unittest.mock import AsyncMock, patch
+        from bridge.webapp import server as srv_mod
+
+        # 1) A catalog row with isInGroup=None + savedToContacts=False must still be verified via GET /groups/{id}
+        removed_wecom = "606@im.chatroom"
+        self.daemon.minimal_group_list = False
+        self.daemon.add_group(removed_wecom, "已删企微群", isInGroup=None, savedToContacts=False)
+        self.daemon.group_detail_errors[removed_wecom] = (409, "group_contact_unavailable")
+
+        app = self.b.web_app
+        app.invalidate_all_caches()
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            data = await r.json()
+        self.assertNotIn(removed_wecom, {g["id"] for g in data["groups"]})
+
+        # 2) Clean disk snapshot (summaryGroups=False) is not overwritten by a partial stop_enrich snapshot,
+        #    and a stale summaryGroups=True disk snapshot is never short-circuited as fresh by _progressive_directory
+        self.daemon.minimal_group_list = True
+        left_room = "777@chatroom"
+        self.daemon.add_group(left_room, "临时退群", isInGroup=False, savedToContacts=False, version="1")
+        app.invalidate_all_caches()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            clean = await r.json()
+        self.assertFalse(clean["summaryGroups"])
+        self.assertNotIn(left_room, {g["id"] for g in clean["groups"]})
+
+        # Force an aborted enrichment on refresh: must not overwrite clean disk snapshot with summaryGroups=True
+        self.daemon.group_detail_errors[ROOM_SAVED] = (409, "profile_unavailable")
+        self.daemon.group_detail_errors[ROOM_OTHER] = (409, "profile_unavailable")
+        self.daemon.group_detail_errors[left_room] = (409, "profile_unavailable")
+        async with self.http.post(
+            f"{self.base}/directory/groups/data",
+            json={"initData": owner_init, "refresh": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+        loaded = await app._load_directory_snapshot(app._directory_identity())
+        self.assertIsNotNone(loaded)
+        self.assertFalse(loaded[0].get("summaryGroups"))
+        self.assertNotIn(left_room, {g["id"] for g in loaded[0]["groups"]})
+
+        # Clear detail errors; write a summaryGroups=True disk snapshot and verify _progressive_directory refreshes it
+        for k in (ROOM_SAVED, ROOM_OTHER, left_room):
+            self.daemon.group_detail_errors.pop(k, None)
+        app.invalidate_all_caches()
+        dirty_snap = dict(clean, summaryGroups=True, groups=list(clean["groups"]) + [{"id": left_room, "name": "临时退群"}])
+        await app._save_directory_snapshot(app._directory_identity(), dirty_snap)
+        app._directory_dirty = False
+        async with self.http.post(
+            f"{self.base}/directory/groups/data",
+            json={"initData": owner_init, "progressive": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            prog = await r.json()
+        while prog.get("pending"):
+            async with self.http.post(
+                f"{self.base}/directory/groups/data",
+                json={"initData": owner_init, "progressive": True, "poll": True},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                prog = await r.json()
+        self.assertFalse(prog.get("summaryGroups"))
+        self.assertNotIn(left_room, {g["id"] for g in prog["groups"]})
+
+        # 3) Mini App leave immediately records left status in SQLite even if daemon lags in flipping isInGroup
+        self.daemon.groups[ROOM_OTHER]["isInGroup"] = True
+        self.daemon.group_members[ROOM_OTHER] = [{"id": SELF_ID, "displayName": "我"}]
+        async with self.http.post(
+            f"{self.base}/group/i_202/data",
+            json={"initData": owner_init, "action": "leave"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+        access_ts = time.monotonic()
+        app._last_web_access_at = access_ts
+        with patch.object(srv_mod, "schedule_trim_memory"):
+            await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 700.0)
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_leave = await r.json()
+        self.assertNotIn(ROOM_OTHER, {g["id"] for g in after_leave["groups"]})
+
+        # 4) Telegram /leave (_ui_leave) also marks group left and persists it
+        ev = SimpleNamespace(
+            answer=AsyncMock(),
+            edit=AsyncMock(),
+            chat_id=-902,
+            message_id=10,
+        )
+        with patch.object(self.b, "_edit_ui_msg", new=AsyncMock()):
+            await self.b._ui_leave(ev, {"room": ROOM_SAVED, "title": "核心研发群", "key": "k-leave-1"})
+        with patch.object(srv_mod, "schedule_trim_memory"):
+            await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 1500.0)
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_tg_leave = await r.json()
+        self.assertNotIn(ROOM_SAVED, {g["id"] for g in after_tg_leave["groups"]})
 
 
 if __name__ == "__main__":

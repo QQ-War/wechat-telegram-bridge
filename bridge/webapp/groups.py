@@ -806,8 +806,11 @@ class GroupsWebMixin:
                         headers={"Cache-Control": "no-store"},
                     )
                 self.bridge._forget_names(room)
-                self.invalidate_group(room)
+                self.mark_group_left(room)
                 state = await self._build_group_state(room, eid, ticket, force=True)
+                # Keep the left-group tombstone even if the daemon lags in flipping isInGroup
+                self.mark_group_left(room)
+                await self._save_group_meta_snapshot(self._directory_identity())
                 return web.json_response(
                     {"ticket": ticket, "ok": True, "message": "已退出群聊", **state},
                     headers={"Cache-Control": "no-store"},

@@ -1029,6 +1029,13 @@ class GroupsMixin:
         status, detail = op_outcome(op)
         title = p.get("title") or p["room"]
         if status == "ok":
+            if self.web_app is not None:
+                if hasattr(self.web_app, "mark_group_left"):
+                    self.web_app.mark_group_left(p["room"])
+                    if hasattr(self.web_app, "_save_group_meta_snapshot") and hasattr(self.web_app, "_directory_identity"):
+                        await self.web_app._save_group_meta_snapshot(self.web_app._directory_identity())
+                else:
+                    self.web_app.invalidate_group(p["room"])
             cb_chat = p.get("chat_id") or getattr(event, "chat_id", None)
             cb_mid = (
                 getattr(event, "message_id", None)
