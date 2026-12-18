@@ -48,6 +48,9 @@ class MomentsDaemon(FakeDaemon):
         self.media_error: tuple[int, str] | None = None
         self.notices: list[dict] = []
         self.notices_read_override: dict | None = None
+        self.feed_indicator: dict | None = None
+        self.moments_status_error: tuple[int, str] | None = None
+        self.moments_read_error: tuple[int, str] | None = None
         self.native_range: bool = True
         self.media_etag: dict[tuple[str, int], str] = {}
         self.moment_ops: dict[str, dict] = {}
@@ -195,6 +198,53 @@ class MomentsDaemon(FakeDaemon):
             uid = f"up_{self._next_up}"
             self.uploads.append((request.headers.get("content-type", ""), request.content))
             return httpx.Response(200, json={"id": uid})
+
+        if rest == ["moments", "status"] and m == "GET":
+            self.calls.append((m, "moments/status", params))
+            if self.moments_status_error:
+                st, code = self.moments_status_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            if self.http_error:
+                st, code = self.http_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            unread_cnt = sum(1 for n in self.notices if n.get("unread"))
+            return httpx.Response(
+                200,
+                json={
+                    "feed": dict(self.feed_indicator) if self.feed_indicator is not None else None,
+                    "unreadNoticeCount": unread_cnt,
+                },
+            )
+
+        if rest == ["moments", "read"] and m == "POST":
+            assert request.headers.get("idempotency-key") is None, "POST moments/read must not send Idempotency-Key"
+            body = json.loads(request.content) if request.content else {}
+            self.calls.append((m, "moments/read", body))
+            if self.moments_read_error:
+                st, code = self.moments_read_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            if self.http_error:
+                st, code = self.http_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            unknown = set(body) - {"upTo"}
+            up_to = body.get("upTo")
+            if unknown or (up_to is not None and (not isinstance(up_to, int) or isinstance(up_to, bool) or up_to <= 0 or up_to > 0x7FFF_FFFE)):
+                return httpx.Response(400, json={"error": {"code": "invalid_moments_request"}})
+            if self.feed_indicator is None:
+                return httpx.Response(200, json={"cleared": False, "upTo": None, "remoteSync": "not_needed"})
+            created_at = int(self.feed_indicator.get("createdAt") or 0)
+            target_ts = min(up_to, created_at) if up_to is not None else created_at
+            prev_read = self.feed_indicator.get("lastReadAt")
+            new_read = max(int(prev_read or 0), target_ts)
+            was_unread = bool(self.feed_indicator.get("hasUnread"))
+            self.feed_indicator["lastReadAt"] = new_read
+            if new_read >= created_at:
+                self.feed_indicator["hasUnread"] = False
+            cleared = was_unread and not self.feed_indicator["hasUnread"]
+            return httpx.Response(
+                200,
+                json={"cleared": cleared, "upTo": new_read, "remoteSync": "not_supported"},
+            )
 
         if len(rest) == 2 and rest[0] == "moments" and m == "GET":
             pid = rest[1]
@@ -2826,6 +2876,213 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
         await app.prune_idle_caches(idle_seconds=600.0, now=created + 1850.0)
         self.assertNotIn(did, app._moments_share_drafts)
         self.assertEqual(app._moments_share_draft_bytes, 0)
+
+    async def test_v411_moments_feed_status_wakeup_pill_auto_read_and_legacy_fallback(self):
+        import re
+        import shutil
+        import subprocess
+        from bridge.core import _event_session_key
+        from bridge.web import load_text
+
+        # 1) SSE session key serializes moment_feed.updated and moment_feed.read together
+        self.assertEqual(
+            _event_session_key({"kind": "moment_feed.updated", "data": {"latestMomentId": "300"}}),
+            _event_session_key({"kind": "moment_feed.read", "data": {"origin": "remote", "upTo": 100, "cleared": True}}),
+        )
+
+        now_ts = int(time.time())
+        self.daemon.add_post("10000000000100", ALICE, author_name="Alice", text="旧动态", created_at=now_ts - 600)
+        self.daemon.feed_indicator = {
+            "hasUnread": True,
+            "latestMomentId": "10000000000200",
+            "author": BOB,
+            "createdAt": now_ts - 30,
+            "lastReadAt": now_ts - 600,
+        }
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 2) moment_feed.updated stores wakeup hint without pushing any Telegram chat message
+        sent_before = len(self.b.bot.sent)
+        await self.b.handle_event({
+            "cursor": "801",
+            "kind": "moment_feed.updated",
+            "data": {
+                "latestMomentId": "10000000000200",
+                "author": BOB,
+                "authorName": "老王同步名",
+                "createdAt": now_ts - 30,
+            },
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+
+        # 3) Cached Feed load (refresh=False) when latestMomentId is NOT in page 1:
+        #    returns feedUpdate, skips unnecessary moment-notices call (unreadNoticeCount==0), does NOT mark read
+        self.daemon.calls.clear()
+        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            f1 = await r.json()
+        ticket = f1["ticket"]
+        self.assertTrue(f1["feedStatusSupported"])
+        self.assertEqual(f1["unreadNotices"], 0)
+        fu = f1["feedUpdate"]
+        self.assertIsInstance(fu, dict)
+        self.assertTrue(fu["hasUnread"])
+        self.assertEqual(fu["latestMomentId"], "10000000000200")
+        self.assertEqual(fu["author"], BOB)
+        self.assertTrue(fu["authorName"])
+        self.assertTrue(fu["authorAvatarUrl"])
+        self.assertTrue(self.daemon.feed_indicator["hasUnread"])
+        self.assertFalse(any(ep == "moments/read" for _, ep, _ in self.daemon.calls))
+        self.assertFalse(any(ep == "moment-notices" for _, ep, _ in self.daemon.calls))
+
+        # Author avatar in feedUpdate is authorized for this Mini App session
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{fu['authorAvatarUrl']}") as rav:
+            self.assertEqual(rav.status, 200)
+
+        # 4) Lightweight feed_status poll reads local /moments/status without querying GET /moments
+        self.daemon.calls.clear()
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "action": "feed_status"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            st = await r.json()
+        self.assertTrue(st["supported"])
+        self.assertEqual(st["feedUpdate"]["latestMomentId"], "10000000000200")
+        self.assertEqual(st["unreadNotices"], 0)
+        self.assertTrue(any(ep == "moments/status" for _, ep, _ in self.daemon.calls))
+        self.assertFalse(any(ep == "moments" for _, ep, _ in self.daemon.calls))
+
+        # 5) Explicit refresh (refresh=True) fetches fresh page 1 and marks feed read with upTo=createdAt
+        self.daemon.add_post("10000000000200", BOB, author_name="Bob", text="刚发的动态", created_at=now_ts - 30)
+        self.daemon.posts.sort(key=lambda p: int(p["createdAt"]), reverse=True)
+        self.daemon.calls.clear()
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "refresh": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            f2 = await r.json()
+        self.assertIsNone(f2["feedUpdate"])
+        self.assertFalse(self.daemon.feed_indicator["hasUnread"])
+        read_calls = [body for _, ep, body in self.daemon.calls if ep == "moments/read"]
+        self.assertEqual(len(read_calls), 1)
+        self.assertEqual(read_calls[0], {"upTo": now_ts - 30})
+
+        # 6) Cached Feed load when page 1 ALREADY contains latestMomentId auto-marks read
+        self.daemon.feed_indicator = {
+            "hasUnread": True,
+            "latestMomentId": "10000000000200",
+            "author": BOB,
+            "createdAt": now_ts - 30,
+            "lastReadAt": now_ts - 600,
+        }
+        self.daemon.calls.clear()
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "refresh": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            f3 = await r.json()
+        self.assertIsNone(f3["feedUpdate"])
+        self.assertFalse(self.daemon.feed_indicator["hasUnread"])
+
+        # 7) Remote moment_feed.read clears wakeup state and suppresses older stale updates
+        await self.b.handle_event({
+            "cursor": "802",
+            "kind": "moment_feed.updated",
+            "data": {
+                "latestMomentId": "10000000000300",
+                "author": ALICE,
+                "authorName": "Alice",
+                "createdAt": now_ts + 10,
+            },
+        })
+        self.assertIsNotNone(self.b._moment_feed_wakeup)
+        await self.b.handle_event({
+            "cursor": "803",
+            "kind": "moment_feed.read",
+            "data": {"origin": "remote", "upTo": now_ts + 20, "cleared": True},
+        })
+        self.assertIsNone(self.b._moment_feed_wakeup)
+        # Stale older update is ignored
+        await self.b.handle_event({
+            "cursor": "804",
+            "kind": "moment_feed.updated",
+            "data": {
+                "latestMomentId": "10000000000299",
+                "author": ALICE,
+                "authorName": "Alice",
+                "createdAt": now_ts + 5,
+            },
+        })
+        self.assertIsNone(self.b._moment_feed_wakeup)
+
+        # 8) When unreadNoticeCount > 0 on v4.11.0, feed_status fetches limit=1 notice for avatar only
+        self.daemon.notices = [
+            {
+                "id": "9951", "kind": "like", "momentId": "10000000000200",
+                "from": ALICE, "fromName": "Alice", "text": "",
+                "commentId": None, "replyTo": None,
+                "at": now_ts - 5, "unread": True, "relatedToMe": True,
+            },
+            {
+                "id": "9950", "kind": "like", "momentId": "10000000000200",
+                "from": BOB, "fromName": "Bob", "text": "",
+                "commentId": None, "replyTo": None,
+                "at": now_ts - 15, "unread": True, "relatedToMe": True,
+            },
+        ]
+        self.daemon.calls.clear()
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "action": "feed_status"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            st_n = await r.json()
+        self.assertEqual(st_n["unreadNotices"], 2)
+        self.assertTrue(st_n["latestNoticeAvatarUrl"])
+        notice_calls = [p for _, ep, p in self.daemon.calls if ep == "moment-notices"]
+        self.assertEqual(len(notice_calls), 1)
+        self.assertEqual(notice_calls[0].get("limit"), "1")
+
+        # 9) Legacy daemon (<= v4.10.1 returning 400 invalid_moments_request on /moments/status) degrades cleanly
+        self.daemon.moments_status_error = (400, "invalid_moments_request")
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "refresh": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            f_old = await r.json()
+        self.assertFalse(f_old["feedStatusSupported"])
+        self.assertIsNone(f_old["feedUpdate"])
+        self.assertEqual(f_old["unreadNotices"], 2)
+
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "action": "feed_status"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            st_old = await r.json()
+        self.assertFalse(st_old["supported"])
+        self.assertIsNone(st_old["feedUpdate"])
+        self.daemon.moments_status_error = None
+
+        # 10) Client validation for mark_moments_read rejects non-positive up_to
+        with self.assertRaises(ValueError):
+            await self.b.wx.mark_moments_read(up_to=0)
+
+        # 11) moments.html compiles cleanly and preserves template invariants
+        html_src = load_text("moments.html")
+        self.assertNotIn("backdrop-filter", html_src)
+        self.assertNotIn(".src !== ", html_src)
+        for needle in ("feedPillWrap", "feed_status", "pollFeedStatus"):
+            self.assertIn(needle, html_src)
+        node = shutil.which("node")
+        if node:
+            m_js = re.search(r"<script[^>]*>(.*)</script>", html_src, re.S)
+            self.assertIsNotNone(m_js)
+            proc = subprocess.run(
+                [node, "--check"],
+                input=m_js.group(1).replace("__CFG__", "{}"),
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

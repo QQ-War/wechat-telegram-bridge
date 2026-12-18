@@ -372,6 +372,8 @@ def _proxy(url: str):
 def _event_session_key(event: dict) -> str:
     data = event.get("data") or {}
     kind = str(event.get("kind") or "")
+    if kind in ("moment_feed.updated", "moment_feed.read"):
+        return "moment_feed"
     if mid := data.get("momentId"):
         return f"moment:{mid}"
     key = data.get("threadId") or data.get("groupId") or data.get("contactId") or kind
@@ -517,6 +519,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._fav_sessions: dict[str, dict] = {}  # sid -> /fav cursor pagination state
         self._fav_tag_picks: dict[str, dict] = {}  # pid -> /fav item tag editor
         self._moment_notices_read_up_to: int = 0  # latest Unix cutoff from `moment_notice.read` (v4.5.0+)
+        self._moment_feed_wakeup: dict | None = None  # latest unread friend post hint from `moment_feed.updated` (v4.11.0+)
+        self._moment_feed_read_up_to: int = 0  # latest Unix cutoff from `moment_feed.read` (v4.11.0+)
         self._calls_retry_sleep: float = 300.0
         self._calls_client_id: str = ""
         self._calls_caps: dict = {}
@@ -1163,6 +1167,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 await self.on_moment_notice_read(data)
             elif kind == "moment_notice.removed":
                 await self.on_moment_notice_removed(data)
+            elif kind == "moment_feed.updated":
+                await self.on_moment_feed_updated(data)
+            elif kind == "moment_feed.read":
+                await self.on_moment_feed_read(data)
             elif kind == "contact.updated":
                 cid = data.get("contactId")
                 if not cid and self.web_app is not None:

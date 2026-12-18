@@ -1175,6 +1175,10 @@ class FakeDaemon:
             return httpx.Response(200, json={"items": [], "refreshPending": False})
         if rest == ["moment-notices"] and m == "GET":
             return httpx.Response(200, json={"items": [], "next": None})
+        if rest == ["moments", "status"] and m == "GET":
+            return httpx.Response(200, json={"feed": None, "unreadNoticeCount": 0})
+        if rest == ["moments", "read"] and m == "POST":
+            return httpx.Response(200, json={"cleared": False, "upTo": None, "remoteSync": "not_needed"})
         raise AssertionError(f"unexpected {m} {path}")
 
 

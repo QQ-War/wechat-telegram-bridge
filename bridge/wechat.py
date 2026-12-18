@@ -1818,6 +1818,32 @@ class WeChatClient:
         data = await self._req("POST", self._a("moment-notices/read"), timeout=_SEND_TIMEOUT)
         return data if isinstance(data, dict) else {}
 
+    async def moments_status(self) -> dict:
+        """Read local Moments feed indicator and unread notice count (`read` scope, >= 4.11.0)."""
+        data = await self._req("GET", self._a("moments/status"))
+        if not isinstance(data, dict):
+            return {"feed": None, "unreadNoticeCount": 0}
+        feed = data.get("feed")
+        try:
+            unread_cnt = max(0, int(data.get("unreadNoticeCount") or 0))
+        except (TypeError, ValueError):
+            unread_cnt = 0
+        return {
+            "feed": feed if isinstance(feed, dict) else None,
+            "unreadNoticeCount": unread_cnt,
+        }
+
+    async def mark_moments_read(self, *, up_to: int | None = None) -> dict:
+        """Mark stored Moments feed indicator read locally (`read-state` scope, >= 4.11.0).
+        Takes no Idempotency-Key: repeating it leaves the same state."""
+        kw: dict[str, Any] = {}
+        if up_to is not None:
+            if isinstance(up_to, bool) or not isinstance(up_to, int) or up_to <= 0 or up_to > 0x7FFF_FFFE:
+                raise ValueError(f"up_to must be an integer in 1..2147483646, not {up_to!r}")
+            kw["json"] = {"upTo": up_to}
+        data = await self._req("POST", self._a("moments/read"), timeout=_SEND_TIMEOUT, **kw)
+        return data if isinstance(data, dict) else {}
+
     async def cached_avatar(self, username: str) -> bytes | None:
         """One local avatar lookup with no retries or remote refresh. Only 404 means missing."""
         url = self.base + self._a(f"avatars/{_id(username)}")

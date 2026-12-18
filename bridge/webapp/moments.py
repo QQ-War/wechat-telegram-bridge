@@ -1840,6 +1840,22 @@ class MomentsWebMixin:
                     headers={"Cache-Control": "no-store"},
                 )
 
+            if action == "feed_status":
+                supported, feed_update, unread_notices, latest_notice_avatar = (
+                    await self._moments_feed_status_snapshot(eid, ticket, seen_uids)
+                )
+                self._note_moments_allowed(eid, seen_uids, seen_pids)
+                return web.json_response(
+                    {
+                        "ticket": ticket,
+                        "supported": supported,
+                        "feedUpdate": feed_update,
+                        "unreadNotices": unread_notices,
+                        "latestNoticeAvatarUrl": latest_notice_avatar,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
             if moment_id:
                 if not _MOMENT_ID_RE.fullmatch(moment_id):
                     return web.json_response({"error": "朋友圈动态 ID 无效"}, status=400, headers={"Cache-Control": "no-store"})
@@ -1879,22 +1895,42 @@ class MomentsWebMixin:
 
             unread_notices = 0
             latest_notice_avatar = ""
+            feed_status_supported = False
+            feed_update: dict | None = None
             if not author and not before:
-                try:
-                    u_page = await self.bridge.wx.moment_notices(unread=True, limit=20)
-                    u_items = u_page.get("items") or []
-                    unread_notices = len(u_items)
-                    if u_items:
-                        u_from = str(u_items[0].get("from") or "").strip()
-                        if u_from:
-                            seen_uids.add(u_from)
-                            latest_notice_avatar = self._append_avatar_ver(
-                                f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(u_from, safe='')}"
-                                f"?ticket={quote(ticket, safe='')}",
-                                u_from,
-                            )
-                except WeChatError:
-                    pass
+                feed_status_supported, feed_update, unread_notices, latest_notice_avatar = (
+                    await self._moments_feed_status_snapshot(eid, ticket, seen_uids)
+                )
+                if feed_status_supported:
+                    if feed_update is not None:
+                        latest_id = str(feed_update.get("latestMomentId") or "")
+                        feed_ts = int(feed_update.get("createdAt") or 0)
+                        page_ids = {str(p.get("id") or "") for p in raw_items if isinstance(p, dict)}
+                        if refresh or (latest_id and latest_id in page_ids):
+                            up_to_arg = feed_ts if 1 <= feed_ts <= 0x7FFF_FFFE else None
+                            try:
+                                if hasattr(self.bridge.wx, "mark_moments_read"):
+                                    await self.bridge.wx.mark_moments_read(up_to=up_to_arg)
+                                self._clear_moment_feed_wakeup(latest_id=latest_id, up_to=feed_ts)
+                                feed_update = None
+                            except WeChatError as e:
+                                log.debug("Could not auto-mark Moments feed read: %s", e)
+                else:
+                    try:
+                        u_page = await self.bridge.wx.moment_notices(unread=True, limit=20)
+                        u_items = u_page.get("items") or []
+                        unread_notices = len(u_items)
+                        if u_items:
+                            u_from = str(u_items[0].get("from") or "").strip()
+                            if u_from:
+                                seen_uids.add(u_from)
+                                latest_notice_avatar = self._append_avatar_ver(
+                                    f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(u_from, safe='')}"
+                                    f"?ticket={quote(ticket, safe='')}",
+                                    u_from,
+                                )
+                    except WeChatError:
+                        pass
 
             share_draft_out = None
             if not before and eid.startswith("s_"):
@@ -1915,6 +1951,8 @@ class MomentsWebMixin:
                     "notice": page.get("notice") or "",
                     "unreadNotices": unread_notices,
                     "latestNoticeAvatarUrl": latest_notice_avatar,
+                    "feedStatusSupported": feed_status_supported,
+                    "feedUpdate": feed_update,
                     "shareDraft": share_draft_out,
                 },
                 headers={"Cache-Control": "no-store"},
@@ -1925,6 +1963,102 @@ class MomentsWebMixin:
                 status=e.status if 400 <= e.status < 600 else 502,
                 headers={"Cache-Control": "no-store"},
             )
+
+    def _clear_moment_feed_wakeup(self, *, latest_id: str = "", up_to: int = 0) -> None:
+        if up_to > 0 and up_to > int(getattr(self.bridge, "_moment_feed_read_up_to", 0) or 0):
+            self.bridge._moment_feed_read_up_to = up_to
+        wakeup = getattr(self.bridge, "_moment_feed_wakeup", None)
+        if not isinstance(wakeup, dict):
+            return
+        w_id = str(wakeup.get("latestMomentId") or "")
+        w_ts = int(wakeup.get("createdAt") or 0)
+        if (latest_id and w_id == latest_id) or (up_to > 0 and (w_ts <= 0 or up_to >= w_ts)):
+            self.bridge._moment_feed_wakeup = None
+
+    async def _moments_feed_status_snapshot(
+        self,
+        eid: str,
+        ticket: str,
+        seen_uids: set[str],
+    ) -> tuple[bool, dict | None, int, str]:
+        """Read local `GET /moments/status` (v4.11.0+) and enrich author name/avatar for the Mini App."""
+        if not hasattr(self.bridge.wx, "moments_status"):
+            return False, None, 0, ""
+        try:
+            st = await self.bridge.wx.moments_status()
+        except WeChatError as e:
+            if e.status in (400, 404, 405, 501) or e.code in ("invalid_moments_request", "not_found"):
+                return False, None, 0, ""
+            log.debug("Could not read local Moments status: %s", e)
+            return False, None, 0, ""
+        except (httpx.HTTPError, OSError) as e:
+            log.debug("Could not read local Moments status: %s", e)
+            return False, None, 0, ""
+
+        unread_notices = max(0, int(st.get("unreadNoticeCount") or 0))
+        latest_notice_avatar = ""
+        if unread_notices > 0:
+            try:
+                u_page = await self.bridge.wx.moment_notices(unread=True, limit=1)
+                u_items = u_page.get("items") or []
+                if u_items:
+                    u_from = str(u_items[0].get("from") or "").strip()
+                    if u_from:
+                        seen_uids.add(u_from)
+                        latest_notice_avatar = self._append_avatar_ver(
+                            f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(u_from, safe='')}"
+                            f"?ticket={quote(ticket, safe='')}",
+                            u_from,
+                        )
+            except WeChatError:
+                pass
+
+        feed = st.get("feed")
+        feed_update: dict | None = None
+        if isinstance(feed, dict):
+            latest_id = str(feed.get("latestMomentId") or "").strip()
+            author = str(feed.get("author") or "").strip()
+            try:
+                created_at = int(feed["createdAt"]) if feed.get("createdAt") is not None else 0
+            except (TypeError, ValueError):
+                created_at = 0
+            if feed.get("hasUnread") and latest_id:
+                wakeup = getattr(self.bridge, "_moment_feed_wakeup", None)
+                fallback_name = ""
+                if isinstance(wakeup, dict) and (
+                    str(wakeup.get("latestMomentId") or "") == latest_id
+                    or (author and str(wakeup.get("author") or "") == author)
+                ):
+                    fallback_name = str(wakeup.get("authorName") or "").strip()
+                author_name = ""
+                if author or fallback_name:
+                    author_name = replace_wx_emojis(
+                        await self.bridge._moment_person_name(author, fallback_name),
+                    )
+                author_avatar_url = ""
+                if author:
+                    seen_uids.add(author)
+                    author_avatar_url = self._append_avatar_ver(
+                        f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(author, safe='')}"
+                        f"?ticket={quote(ticket, safe='')}",
+                        author,
+                    )
+                feed_update = {
+                    "hasUnread": True,
+                    "latestMomentId": latest_id,
+                    "author": author,
+                    "authorName": author_name,
+                    "authorAvatarUrl": author_avatar_url,
+                    "createdAt": created_at,
+                }
+            else:
+                try:
+                    last_read_at = int(feed["lastReadAt"]) if feed.get("lastReadAt") is not None else 0
+                except (TypeError, ValueError):
+                    last_read_at = 0
+                self._clear_moment_feed_wakeup(latest_id=latest_id, up_to=last_read_at)
+
+        return True, feed_update, unread_notices, latest_notice_avatar
 
     async def _moments_upload(self, request: web.Request) -> web.Response:
         """Stream an image or video from the Moments Mini App composer into daemon `POST /uploads`."""

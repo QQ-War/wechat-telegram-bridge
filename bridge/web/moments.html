@@ -1632,6 +1632,80 @@
     align-items: center;
   }
 
+  /* Live Moments feed update wakeup pill (agent-wechat >= 4.11.0) */
+  .feed-pill-wrap {
+    position: sticky;
+    top: calc(54px + var(--safe-top));
+    z-index: 24;
+    padding: 6px 16px;
+    display: flex;
+    justify-content: center;
+    pointer-events: none;
+  }
+  .feed-pill-wrap[hidden] { display: none; }
+  .feed-pill {
+    pointer-events: auto;
+    border: 0.5px solid var(--border-strong);
+    background: var(--surface-raised);
+    color: var(--fg);
+    border-radius: 999px;
+    height: 36px;
+    max-width: calc(100vw - 32px);
+    padding: 4px 14px 4px 5px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    box-shadow: var(--shadow-sm);
+    transition: transform 0.14s var(--ease), background-color 0.14s ease, opacity 0.14s ease;
+  }
+  .feed-pill:active {
+    transform: scale(0.97);
+    background: var(--surface-active);
+  }
+  .feed-pill:disabled {
+    opacity: 0.72;
+    cursor: default;
+  }
+  .feed-pill-av {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
+    overflow: hidden;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #ffffff;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .feed-pill-av img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .feed-pill-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .feed-pill-spin {
+    display: none;
+    align-items: center;
+    justify-content: center;
+    color: var(--accent);
+    flex: 0 0 auto;
+    transform-origin: 50% 50%;
+  }
+  .feed-pill.is-refreshing .feed-pill-spin {
+    display: inline-flex;
+    animation: feedPillSpin 0.85s linear infinite;
+  }
+  @keyframes feedPillSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+
   /* Notices list view */
   .notices-tabs {
     display: flex;
@@ -2920,6 +2994,16 @@
       </button>
     </div>
 
+    <div class="feed-pill-wrap" id="feedPillWrap" hidden>
+      <button class="feed-pill" id="feedPill" type="button" aria-label="查看朋友圈新动态">
+        <span class="feed-pill-av" id="feedPillAv"></span>
+        <span class="feed-pill-text" id="feedPillText">有新动态</span>
+        <span class="feed-pill-spin" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.34-5.66"/><polyline points="20 4 20 10 14 10"/></svg>
+        </span>
+      </button>
+    </div>
+
     <main class="feed" id="feed"></main>
     <div class="footer" id="footer"></div>
   </div>
@@ -3225,6 +3309,11 @@
   var noticePill = document.getElementById('noticePill');
   var noticePillAv = document.getElementById('noticePillAv');
   var noticePillText = document.getElementById('noticePillText');
+  var feedPillWrap = document.getElementById('feedPillWrap');
+  var feedPill = document.getElementById('feedPill');
+  var feedPillAv = document.getElementById('feedPillAv');
+  var feedPillText = document.getElementById('feedPillText');
+  var lastFeedPillAvatarKey = '';
   var composerMask = document.getElementById('composerMask');
   var composerBar = document.getElementById('composerBar');
   var composerInput = document.getElementById('composerInput');
@@ -3355,6 +3444,9 @@
     shareDraftConsumed: false,
     unreadNotices: 0,
     latestNoticeAvatarUrl: '',
+    feedUpdate: null,
+    feedStatusSupported: null,
+    feedRefreshing: false,
     notices: [],
     noticesNext: null,
     noticesUnreadOnly: false,
@@ -4918,6 +5010,7 @@
       renderAll();
       window.scrollTo(0, prev.scrollY || 0);
       updateNavbar();
+      if (state.mode === 'feed') pollFeedStatus({force: false});
       return;
     }
     if (backToPrev) {
@@ -5436,6 +5529,24 @@
   }
   noticesBtn.addEventListener('click', function () { openNoticesView(false); });
   noticePill.addEventListener('click', function () { openNoticesView(true); });
+  if (feedPill) {
+    feedPill.addEventListener('click', async function () {
+      if (loading || state.feedRefreshing || state.mode !== 'feed') return;
+      state.feedRefreshing = true;
+      renderHeader();
+      try {
+        window.scrollTo({top: 0, behavior: 'smooth'});
+      } catch (e) {
+        window.scrollTo(0, 0);
+      }
+      try {
+        await loadPage({reset: true, refresh: true});
+      } finally {
+        state.feedRefreshing = false;
+        renderHeader();
+      }
+    });
+  }
 
   function newClientKey(prefix) {
     return (prefix || 'm') + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
@@ -7728,6 +7839,24 @@
       noticePillText.textContent = state.unreadNotices + ' 条新互动';
     }
 
+    var fu = state.feedUpdate;
+    var showFeedPill = !!(state.mode === 'feed' && (state.feedRefreshing || (fu && fu.hasUnread)));
+    if (feedPillWrap) {
+      feedPillWrap.hidden = !showFeedPill;
+      if (showFeedPill) {
+        var fuName = (fu && fu.authorName) ? String(fu.authorName).trim() : '';
+        var fuAv = (fu && fu.authorAvatarUrl) ? String(fu.authorAvatarUrl) : '';
+        var avKey = (fuName || '新') + '|' + fuAv;
+        if (avKey !== lastFeedPillAvatarKey) {
+          lastFeedPillAvatarKey = avKey;
+          fillAvatar(feedPillAv, fuName || '新', fuAv);
+        }
+        feedPillText.textContent = fuName ? ('有新动态 · ' + fuName) : '有新朋友圈动态';
+        feedPill.disabled = !!state.feedRefreshing;
+        feedPill.classList.toggle('is-refreshing', !!state.feedRefreshing);
+      }
+    }
+
     if (state.mode === 'album') {
       var label = (state.profile && state.profile.name) || state.author || '好友';
       navTitle.textContent = label + '的朋友圈';
@@ -8076,6 +8205,88 @@
     }
   }
 
+  var feedStatusEpoch = 0;
+  var feedStatusInflight = false;
+  var feedStatusLastAt = 0;
+  var feedStatusTimer = null;
+
+  function feedHasPostId(mid) {
+    if (!mid) return false;
+    for (var i = 0; i < state.posts.length; i++) {
+      if (state.posts[i] && String(state.posts[i].id || '') === String(mid)) return true;
+    }
+    return false;
+  }
+
+  function applyFeedUpdate(fu) {
+    if (fu && fu.hasUnread && fu.latestMomentId && !feedHasPostId(fu.latestMomentId)) {
+      state.feedUpdate = fu;
+    } else {
+      state.feedUpdate = null;
+    }
+  }
+
+  function stopFeedStatusPoll() {
+    if (feedStatusTimer) {
+      clearInterval(feedStatusTimer);
+      feedStatusTimer = null;
+    }
+  }
+
+  function startFeedStatusPoll() {
+    if (feedStatusTimer || state.feedStatusSupported === false) return;
+    feedStatusTimer = setInterval(function () {
+      pollFeedStatus({force: false});
+    }, 20000);
+  }
+
+  async function pollFeedStatus(opts) {
+    if (
+      state.mode !== 'feed'
+      || !state.hasLoaded
+      || loading
+      || state.feedRefreshing
+      || state.feedStatusSupported === false
+      || feedStatusInflight
+      || document.visibilityState === 'hidden'
+    ) {
+      return;
+    }
+    var now = Date.now();
+    if (!(opts && opts.force) && now - feedStatusLastAt < 3000) return;
+    var epoch = feedStatusEpoch;
+    feedStatusInflight = true;
+    try {
+      var data = await apiFetch({action: 'feed_status'});
+      if (epoch !== feedStatusEpoch || state.mode !== 'feed') return;
+      feedStatusLastAt = Date.now();
+      if (data && data.supported === false) {
+        state.feedStatusSupported = false;
+        state.feedUpdate = null;
+        stopFeedStatusPoll();
+        renderHeader();
+        return;
+      }
+      state.feedStatusSupported = true;
+      if (data && typeof data.unreadNotices === 'number') {
+        state.unreadNotices = Number(data.unreadNotices || 0);
+        state.latestNoticeAvatarUrl = data.latestNoticeAvatarUrl || '';
+      }
+      applyFeedUpdate(data ? (data.feedUpdate || null) : null);
+      renderHeader();
+    } catch (e) {
+      // Quietly ignore transient status poll errors; next tick or visibility restore retries.
+    } finally {
+      feedStatusInflight = false;
+    }
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') {
+      pollFeedStatus({force: false});
+    }
+  });
+
   async function loadPage(opts) {
     if (state.mode === 'notices') {
       await loadNotices({reset: !!opts.reset});
@@ -8083,6 +8294,9 @@
     }
     if (loading) return;
     loading = true;
+    if (opts.reset && state.mode === 'feed') {
+      feedStatusEpoch += 1;
+    }
     if (opts.reset) {
       renderHeader();
       if (!state.posts.length) {
@@ -8122,6 +8336,18 @@
           var seen = {};
           state.posts.forEach(function (p) { seen[p.id] = true; });
           incoming.forEach(function (p) { if (!seen[p.id]) state.posts.push(p); });
+        }
+        if (state.mode === 'feed' && opts.reset) {
+          if (typeof data.feedStatusSupported === 'boolean') {
+            state.feedStatusSupported = data.feedStatusSupported;
+          }
+          applyFeedUpdate(data.feedUpdate || null);
+          feedStatusLastAt = Date.now();
+          if (state.feedStatusSupported === false) {
+            stopFeedStatusPoll();
+          } else {
+            startFeedStatusPoll();
+          }
         }
         state.next = data.next || null;
         state.notice = data.notice || '';

@@ -386,6 +386,59 @@ class MomentsMixin:
             origin, up_to or None, updated,
         )
 
+    async def on_moment_feed_updated(self, data: dict) -> None:
+        """Record live `moment_feed.updated` friend-post wakeup metadata for the Moments Mini App (v4.11.0+)."""
+        latest_id = str(data.get("latestMomentId") or "").strip()
+        if not latest_id:
+            return
+        author = str(data.get("author") or "").strip()
+        if author and self._self_wxid and author == self._self_wxid:
+            return
+        try:
+            created_at = int(data["createdAt"]) if data.get("createdAt") is not None else 0
+        except (TypeError, ValueError):
+            created_at = 0
+        read_up_to = int(getattr(self, "_moment_feed_read_up_to", 0) or 0)
+        if created_at > 0 and read_up_to > 0 and created_at <= read_up_to:
+            return
+        prev = getattr(self, "_moment_feed_wakeup", None)
+        if isinstance(prev, dict):
+            prev_ts = int(prev.get("createdAt") or 0)
+            if created_at > 0 and prev_ts > created_at:
+                return
+        author_name = str(data.get("authorName") or "").strip()
+        self._moment_feed_wakeup = {
+            "latestMomentId": latest_id,
+            "author": author,
+            "authorName": author_name,
+            "createdAt": created_at,
+        }
+        log.debug(
+            "Moments feed wakeup observed (latestMomentId=%s, author=%s, createdAt=%s)",
+            latest_id, author or None, created_at or None,
+        )
+
+    async def on_moment_feed_read(self, data: dict) -> None:
+        """Handle `moment_feed.read` local/remote read-state sync events (agent-wechat >= 4.11.0)."""
+        origin = str(data.get("origin") or "").strip() or "unknown"
+        cleared = bool(data.get("cleared"))
+        raw_up_to = data.get("upTo")
+        try:
+            up_to = int(raw_up_to) if raw_up_to is not None else 0
+        except (TypeError, ValueError):
+            up_to = 0
+        if up_to > 0 and up_to > int(getattr(self, "_moment_feed_read_up_to", 0) or 0):
+            self._moment_feed_read_up_to = up_to
+        wakeup = getattr(self, "_moment_feed_wakeup", None)
+        if isinstance(wakeup, dict):
+            w_ts = int(wakeup.get("createdAt") or 0)
+            if cleared or raw_up_to is None or (up_to > 0 and (w_ts <= 0 or up_to >= w_ts)):
+                self._moment_feed_wakeup = None
+        log.debug(
+            "Moments feed marked read (origin=%s, upTo=%s, cleared=%s)",
+            origin, up_to or None, cleared,
+        )
+
     # --- commands -----------------------------------------------------------------
     async def cmd_moments(self, event, arg: str = "") -> None:
         """Private `/moments [好友名 | wxid | me | 动态ID]` command (alias `/pyq`, Mini App only)."""
