@@ -2651,6 +2651,7 @@ async function runDirectoryScenario(dirJs) {
   assert.strictEqual(navigatedHref, null, 'Cross-origin navigation request must be ignored');
 
   // 5a) Moments navigation (keepBack: true) must NOT hide/destroy contact overlay before navigation completes
+  //     and must save contactUrl + pre-overlay scrollY so returning restores the contact profile
   scrolledY = 0; // simulate browser altering scrollY while body.modal-open locks scroll
   storage.removeItem('wxMiniAppBackStack');
   storage.removeItem('wxDirReturnState:main');
@@ -2668,6 +2669,11 @@ async function runDirectoryScenario(dirJs) {
   assert.strictEqual(body.classList.contains('modal-open'), true, 'Expected body.modal-open to remain set during top-level navigation');
   const savedRet = JSON.parse(storage.getItem('wxDirReturnState:main') || 'null');
   assert(savedRet && savedRet.scrollY === 420, 'Expected saved return state to preserve pre-overlay scrollY=420, got: ' + JSON.stringify(savedRet));
+  assert(
+    savedRet && typeof savedRet.contactUrl === 'string' && savedRet.contactUrl.includes('tgWebAppStartParam=c_u_wxid_anna'),
+    'Expected saved return state to include contactUrl for Moments back navigation, got: ' + JSON.stringify(savedRet),
+  );
+  const savedRetRawForReload = storage.getItem('wxDirReturnState:main');
   const backStack1 = JSON.parse(storage.getItem('wxMiniAppBackStack') || '[]');
   assert.strictEqual(backStack1.length, 1, 'Expected one cross-page back entry pushed');
 
@@ -2681,17 +2687,40 @@ async function runDirectoryScenario(dirJs) {
   assert.strictEqual(navigatedHref, null, 'Duplicate contact_profile_navigate while navigating must be ignored');
   assert.strictEqual(JSON.parse(storage.getItem('wxMiniAppBackStack') || '[]').length, 1, 'Duplicate navigate must not push twice to back stack');
 
-  // 5b) Returning via bfcache (pageshow persisted=true) closes overlay, restores scroll, and clears stale return state
+  // 5b) Returning from Moments via bfcache (pageshow persisted=true) MUST keep the contact profile open
+  //     and re-enable TG back button, then pressing Back returns to directory at scrollY=420
   loc._href = 'https://example.com/wxcall/?tgWebAppStartParam=d_main#tgWebAppData=fake&tgWebAppVersion=7.0';
+  tgPosted.length = 0;
   (winListeners.pageshow || []).forEach(fn => fn({persisted: true}));
   await flushMicrotasks();
-  assert.strictEqual(layer.hidden, true, 'Expected bfcache pageshow to hide contact overlay');
-  assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected bfcache pageshow to remove contact iframe');
-  assert.strictEqual(body.classList.contains('modal-open'), false, 'Expected bfcache pageshow to unlock body scroll');
-  assert.strictEqual(scrolledY, 420, 'Expected bfcache pageshow to restore directory scroll position');
-  assert.strictEqual(storage.getItem('wxDirReturnState:main'), null, 'Expected bfcache pageshow to clear return state');
+  assert.strictEqual(layer.hidden, false, 'Expected bfcache return from Moments to keep contact profile overlay open');
+  assert.strictEqual(findOne(layer, 'iframe'), frame3, 'Expected bfcache return from Moments to keep contact iframe mounted');
+  assert.strictEqual(body.classList.contains('modal-open'), true, 'Expected bfcache return from Moments to keep body scroll locked');
+  assert.strictEqual(storage.getItem('wxDirReturnState:main'), null, 'Expected bfcache pageshow to clear consumed return state');
+  assert(
+    tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === true),
+    'Expected bfcache return from Moments to re-show TG back button: ' + JSON.stringify(tgPosted),
+  );
 
-  // 5c) Call navigation (keepBack: false) also keeps overlay mounted while navigating and hides TG back button
+  // Subsequent Back from contact profile closes overlay and returns to directory at scrollY=420
+  tgPosted.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame3.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_close'}),
+  }));
+  await flushMicrotasks();
+  assert.strictEqual(layer.hidden, true, 'Expected closing contact profile after Moments return to hide overlay');
+  assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected closing contact profile to remove iframe');
+  assert.strictEqual(body.classList.contains('modal-open'), false, 'Expected closing contact profile to unlock body scroll');
+  assert.strictEqual(scrolledY, 420, 'Expected closing contact profile to restore directory scroll position');
+
+  // 5c) Returning from Moments via full page reload (non-bfcache, e.g. Cache-Control: no-store)
+  //     MUST immediately restore the contact profile overlay on boot with .restoring (no directory flash)
+  await runDirectoryReloadRestoreScenario(dirJs, savedRetRawForReload);
+
+  // 5d) Call navigation (keepBack: false) keeps overlay mounted while navigating, hides TG back button,
+  //     does not save contactUrl in return state, and closes overlay if bfcache returns
   const rows4 = findAll(byId.main, '[data-open-uid]');
   rows4[0].dispatchEvent('click');
   await flushMicrotasks();
@@ -2699,6 +2728,7 @@ async function runDirectoryScenario(dirJs) {
   frame4.dispatchEvent('load');
   navigatedHref = null;
   tgPosted.length = 0;
+  storage.removeItem('wxDirReturnState:main');
   (winListeners.message || []).forEach(fn => fn({
     source: frame4.contentWindow,
     origin: 'https://example.com',
@@ -2710,9 +2740,189 @@ async function runDirectoryScenario(dirJs) {
   );
   assert.strictEqual(layer.hidden, false, 'Expected profile overlay to stay visible during call navigation');
   assert.strictEqual(findOne(layer, 'iframe'), frame4, 'Expected profile iframe to stay mounted during call navigation');
+  assert.strictEqual(storage.getItem('wxDirReturnState:main'), null, 'Call navigation (keepBack=false) must not save contact return state');
   assert(
     tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === false),
     'Expected TG back button hidden on keepBack=false navigation',
+  );
+  (winListeners.pageshow || []).forEach(fn => fn({persisted: true}));
+  await flushMicrotasks();
+  assert.strictEqual(layer.hidden, true, 'Expected bfcache return from keepBack=false navigation to close contact overlay');
+  assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected bfcache return from keepBack=false navigation to remove iframe');
+}
+
+async function runDirectoryReloadRestoreScenario(dirJs, savedRetRaw) {
+  const tgPosted = [];
+  const winListeners = {};
+  const docListeners = {};
+  const storage = makeStorage();
+  storage.setItem('wxDirReturnState:main', savedRetRaw);
+  const byId = {};
+  const body = makeEl('body');
+  ['viewStage', 'edgeBackPill', 'main', 'azRail', 'azHud', 'modalMask', 'modalSheet', 'toast'].forEach(id => {
+    const el = makeEl('div', id);
+    if (id === 'modalMask' || id === 'azRail' || id === 'azHud' || id === 'toast') el.hidden = true;
+    byId[id] = el;
+    body.appendChild(el);
+  });
+
+  let scrolledY = 0;
+  let navigatedHref = null;
+  const fakeParent = {
+    postMessage(raw) {
+      try { tgPosted.push(JSON.parse(raw)); } catch (e) {}
+    },
+  };
+  const doc = {
+    documentElement: makeEl('html'),
+    body,
+    hidden: false,
+    getElementById(id) { return byId[id] || findOne(body, '#' + id); },
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(t) { return {tagName: '#TEXT', textContent: String(t), children: []}; },
+    createDocumentFragment() { return {isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; }}; },
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    querySelector(sel) { return findOne(body, sel); },
+  };
+  const loc = {
+    origin: 'https://example.com',
+    _href: 'https://example.com/wxcall/?tgWebAppStartParam=d_main#tgWebAppData=fake&tgWebAppVersion=7.0',
+    get href() { return this._href; },
+    set href(v) { navigatedHref = String(v); this._href = String(v); },
+    hash: '#tgWebAppData=fake&tgWebAppVersion=7.0',
+    search: '?tgWebAppStartParam=d_main',
+    replace(v) { navigatedHref = String(v); this._href = String(v); },
+  };
+
+  const ctx = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    parseInt,
+    parseFloat,
+    decodeURIComponent,
+    encodeURIComponent,
+    setTimeout(fn) { return 1; },
+    clearTimeout() {},
+    document: doc,
+    location: loc,
+    sessionStorage: storage,
+    history: {length: 2, back() {}},
+    innerWidth: 390,
+    innerHeight: 844,
+    get scrollY() { return scrolledY; },
+    scrollTo(x, y) { scrolledY = y; },
+    matchMedia() { return {matches: false}; },
+    navigator: {clipboard: null},
+    parent: fakeParent,
+    open() {},
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    fetch: async (url, opts) => {
+      const bodyObj = JSON.parse((opts && opts.body) || '{}');
+      if (bodyObj.action === 'get') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ticket: 't2',
+            pending: false,
+            stale: false,
+            friends: [
+              {id: 'wxid_anna', name: '安娜', remark: '安娜', letter: 'A', labels: []},
+              {id: 'wxid_linmei', name: '林梅', remark: '林梅', letter: 'L', labels: []},
+            ],
+            groups: [],
+            labels: [],
+            officialAccounts: [],
+            wecom: [],
+            blocked: [],
+            counts: {friends: 2, starred: 0, blocked: 0, pendingRequests: 0, chatsOnly: 0, groups: 0, savedGroups: 0, foldedGroups: 0, labels: 0, oa: 0, wecom: 0},
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch action on reload restore: ' + bodyObj.action);
+    },
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(dirJs, ctx);
+  await flushMicrotasks();
+
+  // Back button must boot as visible=true without blinking visible=false first
+  const backEvents = tgPosted.filter(e => e.eventType === 'web_app_setup_back_button');
+  assert(
+    backEvents.length >= 1 && backEvents.every(e => e.eventData && e.eventData.is_visible === true),
+    'Expected TG back button to stay visible=true during contact profile restore boot, got: ' + JSON.stringify(backEvents),
+  );
+
+  // Contact profile overlay must be immediately restored with .restoring + .pending before iframe paints
+  const layer = findOne(body, '.contact-profile-layer');
+  assert(layer, 'Expected .contact-profile-layer restored on reload');
+  assert.strictEqual(layer.hidden, false, 'Expected restored contact profile layer to be visible');
+  assert.strictEqual(layer.classList.contains('restoring'), true, 'Expected .restoring class on reload restore to prevent directory flash');
+  assert.strictEqual(layer.classList.contains('pending'), true, 'Expected .pending class until restored iframe signals ready');
+  assert.strictEqual(body.classList.contains('modal-open'), true, 'Expected body.modal-open locked during restored contact profile');
+  assert.strictEqual(storage.getItem('wxDirReturnState:main'), null, 'Expected return state consumed on reload');
+
+  const frame = findOne(layer, 'iframe');
+  assert(frame, 'Expected restored contact iframe');
+  assert(frame.src.includes('tgWebAppStartParam=c_u_wxid_anna'), 'Expected restored iframe src to point to Anna, got: ' + frame.src);
+  assert(frame.src.includes('embedded=1'), 'Expected embedded=1 on restored iframe src: ' + frame.src);
+  assert(frame.src.includes('#tgWebAppData=fake'), 'Expected TG hash preserved on restored iframe src: ' + frame.src);
+
+  // Ready signal reveals iframe cleanly (removes both .pending and .restoring)
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_ready'}),
+  }));
+  assert.strictEqual(layer.classList.contains('pending'), false, 'Expected .pending removed on contact_profile_ready');
+  assert.strictEqual(layer.classList.contains('restoring'), false, 'Expected .restoring removed on contact_profile_ready');
+
+  // Entering Moments a second time from the restored contact profile must still preserve original scrollY=420 and contactUrl
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_navigate', eventData: {url: '/wxcall/?tgWebAppStartParam=m_a_wxid_anna&back=1', keepBack: true}}),
+  }));
+  const savedRet2 = JSON.parse(storage.getItem('wxDirReturnState:main') || 'null');
+  assert(savedRet2 && savedRet2.scrollY === 420, 'Expected second Moments round-trip to preserve original scrollY=420, got: ' + JSON.stringify(savedRet2));
+  assert(
+    savedRet2 && typeof savedRet2.contactUrl === 'string' && savedRet2.contactUrl.includes('tgWebAppStartParam=c_u_wxid_anna'),
+    'Expected second Moments round-trip to preserve contactUrl, got: ' + JSON.stringify(savedRet2),
+  );
+
+  // Simulating bfcache return from that second trip, then Back closes to directory at scrollY=420
+  (winListeners.pageshow || []).forEach(fn => fn({persisted: true}));
+  await flushMicrotasks();
+  assert.strictEqual(layer.hidden, false, 'Expected contact overlay still open after second Moments bfcache return');
+  tgPosted.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_close'}),
+  }));
+  await flushMicrotasks();
+  assert.strictEqual(layer.hidden, true, 'Expected Back on restored contact profile to return to directory');
+  assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected iframe removed on close');
+  assert.strictEqual(body.classList.contains('modal-open'), false, 'Expected body scroll unlocked on close');
+  assert.strictEqual(scrolledY, 420, 'Expected directory scrollY=420 restored when closing restored contact profile');
+  assert(
+    tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === false),
+    'Expected TG back button hidden after returning to main directory view',
   );
 }
 

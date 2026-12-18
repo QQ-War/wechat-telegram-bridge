@@ -1369,6 +1369,13 @@
     opacity: 0;
     pointer-events: none;
   }
+  .contact-profile-layer.restoring {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .contact-profile-layer.restoring.pending .contact-profile-frame {
+    opacity: 0;
+  }
   .contact-profile-frame {
     display: block;
     width: 100%;
@@ -1486,8 +1493,20 @@
     }
   }
 
+  var RETURN_KEY = 'wxDirReturnState:' + eid;
+  var initialBackVisible = false;
+  try {
+    var peekRaw = sessionStorage.getItem(RETURN_KEY);
+    if (peekRaw) {
+      var peekObj = JSON.parse(peekRaw);
+      if (peekObj && (Date.now() - (peekObj.ts || 0)) <= 600000 && (peekObj.contactUrl || (peekObj.view && peekObj.view !== 'main'))) {
+        initialBackVisible = true;
+      }
+    }
+  } catch (e) {}
+
   if (inTg) {
-    syncTgChrome(false, false, true);
+    syncTgChrome(false, initialBackVisible, true);
     postTg('web_app_setup_swipe_behavior', {allow_vertical_swipe: false});
     postTg('web_app_expand');
     postTg('web_app_ready');
@@ -1578,16 +1597,17 @@
   var toastEl = document.getElementById('toast');
   var contactProfileLayer = null;
   var contactProfileFrame = null;
+  var contactProfileUrl = '';
   var contactProfileOpen = false;
   var contactProfileReady = false;
   var contactProfileDirty = false;
   var contactProfileNavigating = false;
+  var contactProfileKeepBack = false;
   var contactProfileScrollY = 0;
   var pendingSilentRefresh = false;
 
   var AVATAR_COLORS = ['#4f8ef7', '#07c160', '#f59f00', '#fa5151', '#7950f2', '#15aabf'];
   var PICK_MAX = 40;
-  var RETURN_KEY = 'wxDirReturnState:' + eid;
 
   var ticket = '';
   try { ticket = sessionStorage.getItem(DIR_TICKET_KEY) || ''; } catch (e) {}
@@ -2212,17 +2232,21 @@
     }
   }
 
-  function saveReturnState(scrollYOverride) {
+  function saveReturnState(scrollYOverride, extra) {
     flushCachedDir();
     flushWarmAvatars();
     try {
-      sessionStorage.setItem(RETURN_KEY, JSON.stringify({
+      var payload = {
         view: state.view,
         groupTab: state.groupTab,
         activeLabelId: state.activeLabelId,
         scrollY: typeof scrollYOverride === 'number' ? scrollYOverride : (window.scrollY || 0),
         ts: Date.now()
-      }));
+      };
+      if (extra && typeof extra.contactUrl === 'string' && extra.contactUrl) {
+        payload.contactUrl = extra.contactUrl;
+      }
+      sessionStorage.setItem(RETURN_KEY, JSON.stringify(payload));
     } catch (e) {}
   }
 
@@ -2267,22 +2291,29 @@
   function revealContactProfileFrame(frame) {
     if (!frame || contactProfileFrame !== frame || !contactProfileOpen) return;
     contactProfileReady = true;
-    if (contactProfileLayer) contactProfileLayer.classList.remove('pending');
+    if (contactProfileLayer) {
+      contactProfileLayer.classList.remove('pending');
+      contactProfileLayer.classList.remove('restoring');
+    }
   }
 
-  function openContactProfileInPlace(url) {
+  function openContactProfileInPlace(url, opts) {
+    opts = opts || {};
     var target;
     try { target = new URL(url, location.href); } catch (e) { return false; }
     if (target.origin !== location.origin) return false;
     target.searchParams.set('embedded', '1');
+    var savedProfileUrl = target.pathname + target.search;
     target.hash = location.hash;
     ensureContactProfileLayer();
     destroyContactProfileFrame();
-    contactProfileScrollY = window.scrollY || 0;
+    contactProfileUrl = savedProfileUrl;
+    contactProfileScrollY = typeof opts.scrollY === 'number' ? opts.scrollY : (window.scrollY || 0);
     contactProfileOpen = true;
     contactProfileReady = false;
-    contactProfileDirty = false;
+    contactProfileDirty = !!opts.dirty;
     contactProfileNavigating = false;
+    contactProfileKeepBack = false;
     var frame = document.createElement('iframe');
     frame.className = 'contact-profile-frame';
     frame.title = '联系人资料';
@@ -2292,10 +2323,11 @@
     frame.src = target.href;
     contactProfileFrame = frame;
     contactProfileLayer.classList.add('pending');
+    contactProfileLayer.classList.toggle('restoring', !!opts.restoring);
     contactProfileLayer.hidden = false;
     contactProfileLayer.appendChild(frame);
     syncBodyScrollLock();
-    if (inTg) postTg('web_app_setup_back_button', {is_visible: true});
+    if (inTg) syncTgChrome(false, true);
     return true;
   }
 
@@ -2303,17 +2335,24 @@
     if (!contactProfileOpen) return;
     var needRefresh = contactProfileDirty;
     var savedY = contactProfileScrollY;
+    contactProfileUrl = '';
     contactProfileOpen = false;
     contactProfileReady = false;
     contactProfileDirty = false;
     contactProfileNavigating = false;
+    contactProfileKeepBack = false;
     if (contactProfileLayer) {
       contactProfileLayer.hidden = true;
       contactProfileLayer.classList.remove('pending');
+      contactProfileLayer.classList.remove('restoring');
     }
     destroyContactProfileFrame();
     syncBodyScrollLock();
-    if ((window.scrollY || 0) !== savedY) window.scrollTo(0, savedY);
+    if (state.loading) {
+      if (savedY > 0) pendingScrollY = savedY;
+    } else if ((window.scrollY || 0) !== savedY) {
+      window.scrollTo(0, savedY);
+    }
     if (inTg) syncTgChrome(false, !state.loading && !state.error && state.view !== 'main', true);
     if (needRefresh) {
       if (directoryLoading) pendingSilentRefresh = true;
@@ -2328,6 +2367,7 @@
     if (target.origin !== location.origin) return;
     if (inTg && !target.hash) target.hash = location.hash;
     contactProfileNavigating = true;
+    contactProfileKeepBack = !!keepBack;
     var wasDirty = contactProfileDirty;
     var savedY = contactProfileScrollY;
     // Keep the contact profile overlay mounted while top-level navigation loads
@@ -2338,9 +2378,10 @@
         pendingCacheSnap = null;
         try { sessionStorage.removeItem(DIR_CACHE_KEY); } catch (e) {}
       }
-      saveReturnState(savedY);
+      saveReturnState(savedY, {contactUrl: contactProfileUrl});
       pushCrossPageBack();
     } else if (inTg) {
+      lastBackVisible = false;
       postTg('web_app_setup_back_button', {is_visible: false});
     }
     window.location.href = target.href;
@@ -5073,21 +5114,40 @@
     renderedPartial = !!state.partial;
   }
 
-  // Initial state restoration (supports returning from Contact Profile or Group Info)
+  // Initial state restoration (supports returning from Contact Profile, Moments, or Group Info)
   var restored = popReturnState();
+  var restoredContactUrl = '';
+  var restoredContactScrollY = 0;
   if (restored && restored.view) {
     state.view = restored.view;
     if (restored.groupTab) state.groupTab = restored.groupTab;
     if (restored.activeLabelId !== undefined && restored.activeLabelId !== null) state.activeLabelId = restored.activeLabelId;
-    if (typeof restored.scrollY === 'number') pendingScrollY = restored.scrollY;
+    if (restored.contactUrl && typeof restored.contactUrl === 'string') {
+      restoredContactUrl = restored.contactUrl;
+      restoredContactScrollY = typeof restored.scrollY === 'number' ? restored.scrollY : 0;
+    } else if (typeof restored.scrollY === 'number') {
+      pendingScrollY = restored.scrollY;
+    }
   } else if (initialTab && initialTab !== 'main') {
     state.view = initialTab;
   }
 
+  if (restoredContactUrl) {
+    if (!openContactProfileInPlace(restoredContactUrl, {scrollY: restoredContactScrollY, restoring: true}) && restoredContactScrollY > 0) {
+      pendingScrollY = restoredContactScrollY;
+    }
+  }
+
   window.addEventListener('pageshow', function (ev) {
+    var keepContact = contactProfileOpen && contactProfileKeepBack;
     contactProfileNavigating = false;
+    contactProfileKeepBack = false;
     if (ev.persisted) {
       popReturnState();
+      if (keepContact) {
+        if (inTg) syncTgChrome(false, true, true);
+        return;
+      }
       if (contactProfileOpen) closeContactProfileInPlace();
       var showBack = !state.loading && !state.error && state.view !== 'main';
       syncTgChrome(false, showBack, true);
