@@ -113,6 +113,8 @@ class GroupDaemon(FakeDaemon):
             return httpx.Response(202, json={"id": "gmop", "state": "queued"})
         if rest[:1] == ["operations"] and len(rest) == 2 and m == "GET":
             oid = rest[1]
+            if oid == "avop" or oid.startswith("avop-"):
+                return super().handler(request)
             self.op_lookups.append(oid)
             if oid in self.ops_by_id:
                 op = self.ops_by_id[oid]

@@ -40,7 +40,12 @@ from .auth import (
 )
 from .calls import CallSession, CallsWebMixin
 from .contacts import _CONTACT_CACHE_TTL, ContactsWebMixin
-from .directory import _DIRECTORY_CACHE_TTL, _GROUP_META_CACHE_TTL, DirectoryWebMixin
+from .directory import (
+    _DIRECTORY_CACHE_TTL,
+    _GROUP_BG_ENRICH_CONCURRENCY,
+    _GROUP_META_CACHE_TTL,
+    DirectoryWebMixin,
+)
 from .favorites import _FAV_MEDIA_CACHE_TTL, FavoritesWebMixin
 from .groups import _GROUP_CACHE_TTL, GroupsWebMixin
 from .history import HistoryWebMixin
@@ -151,8 +156,12 @@ class WebApp(
         self._avatar_missing: OrderedDict[str, float] = OrderedDict()
         self._avatar_versions: dict[str, int] = {}
         self._avatar_global_version: int = 0
-        self._avatar_fetches: dict[tuple[str, str, bool], asyncio.Task] = {}
+        self._avatar_fetches: dict[tuple[str, str, bool, bool], asyncio.Task] = {}
         self._avatar_slots = asyncio.Semaphore(8)
+        self._avatar_refresh_slots = asyncio.Semaphore(2)
+        self._dir_avatar_refresh_gen: int = 0
+        self._dir_avatar_refresh_until: float = 0.0
+        self._dir_avatar_refreshed: set[str] = set()
         self._openim_discover_sem = asyncio.Semaphore(2)
         self._openim_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._openim_rooms_missing: OrderedDict[str, float] = OrderedDict()
@@ -211,7 +220,14 @@ class WebApp(
         self._group_inflight: dict[str, asyncio.Task] = {}
         # Lightweight per-group directory metadata cache (gid -> (meta_or_None, catalog_version, ts))
         self._group_meta_cache: OrderedDict[str, tuple[dict | None, str, float]] = OrderedDict()
+        self._group_meta_wall_ts: dict[str, float] = {}
+        self._group_meta_disk_owner: str = ""
+        self._group_meta_disk_dirty: bool = False
+        self._group_meta_invalidated: set[str] = set()
+        self._group_meta_clear_disk: bool = False
+        self._group_meta_enrich_task: asyncio.Task | None = None
         self._directory_group_sem = asyncio.Semaphore(4)
+        self._directory_group_bg_sem = asyncio.Semaphore(_GROUP_BG_ENRICH_CONCURRENCY)
 
     # ------------------------------------------------------------------ HTTP lifecycle & routing
     def make_app(self) -> web.Application:
@@ -315,6 +331,9 @@ class WebApp(
         if self._directory_inflight is not None:
             pending.append(self._directory_inflight)
             self._directory_inflight = None
+        if self._group_meta_enrich_task is not None:
+            pending.append(self._group_meta_enrich_task)
+            self._group_meta_enrich_task = None
         for task in pending:
             task.cancel()
         if pending:
@@ -404,9 +423,13 @@ class WebApp(
         for gid in [k for k, (_, ts) in self._group_cache.items() if (cur - ts) >= _GROUP_CACHE_TTL]:
             self._group_cache.pop(gid, None)
             evicted = True
-        for gid in [k for k, (_, _, ts) in self._group_meta_cache.items() if (cur - ts) >= _GROUP_META_CACHE_TTL]:
+        expired_gm = [k for k, (_, _, ts) in self._group_meta_cache.items() if (cur - ts) >= _GROUP_META_CACHE_TTL]
+        for gid in expired_gm:
             self._group_meta_cache.pop(gid, None)
+            self._group_meta_wall_ts.pop(gid, None)
             evicted = True
+        if expired_gm:
+            self._group_meta_disk_owner = ""
         if self._directory_cache is not None and (cur - self._directory_cache[1]) >= _DIRECTORY_CACHE_TTL:
             self._directory_cache = None
             evicted = True
@@ -432,6 +455,8 @@ class WebApp(
                 evicted = True
             if self._clear_avatar_cache():
                 evicted = True
+            if self._group_meta_disk_dirty or self._group_meta_clear_disk or self._group_meta_invalidated:
+                await self._save_group_meta_snapshot(self._directory_identity())
             for cache_obj in (
                 self._fav_note_html_cache,
                 self._fav_note_full_text,
@@ -443,6 +468,8 @@ class WebApp(
                 if cache_obj:
                     cache_obj.clear()
                     evicted = True
+            self._group_meta_wall_ts.clear()
+            self._group_meta_disk_owner = ""
             if self._own_avatar_cache is not None:
                 self._own_avatar_cache = None
                 evicted = True
@@ -520,13 +547,38 @@ class WebApp(
         if room:
             self._group_cache.pop(room, None)
             self._group_meta_cache.pop(room, None)
+            self._group_meta_wall_ts.pop(room, None)
+            self._group_meta_invalidated.add(room)
+            self._group_meta_disk_dirty = True
             self._pop_avatar_cache(room)
             self._avatar_missing.pop(room, None)
         else:
+            if self._group_meta_enrich_task is not None:
+                self._group_meta_enrich_task.cancel()
+                self._group_meta_enrich_task = None
             self._group_cache.clear()
             self._group_meta_cache.clear()
+            self._group_meta_wall_ts.clear()
+            self._group_meta_invalidated.clear()
+            self._group_meta_clear_disk = True
+            self._group_meta_disk_owner = ""
+            self._group_meta_disk_dirty = True
             self._clear_avatar_cache()
             self._avatar_missing.clear()
+        self._bump_avatar_version(room)
+        self._directory_cache = None
+        self._directory_dirty = True
+
+    def mark_group_left(self, room: str) -> None:
+        """Immediately record a left-group tombstone so directory filtering reflects leave without lag."""
+        if not room:
+            return
+        existing = self._group_meta_cache.get(room)
+        ver = existing[1] if existing is not None else ""
+        self._group_cache.pop(room, None)
+        self._put_group_meta_cache(room, None, ver, time.monotonic())
+        self._pop_avatar_cache(room)
+        self._avatar_missing.pop(room, None)
         self._bump_avatar_version(room)
         self._directory_cache = None
         self._directory_dirty = True
@@ -539,6 +591,8 @@ class WebApp(
         self._clear_avatar_cache()
         self._avatar_missing.clear()
         self._openim_rooms_missing.clear()
+        self._dir_avatar_refresh_until = 0.0
+        self._dir_avatar_refreshed.clear()
         self._bump_avatar_version(None)
         self._directory_preview = None
         if self._directory_job is not None:
@@ -547,6 +601,9 @@ class WebApp(
         if self._directory_inflight is not None:
             self._directory_inflight.cancel()
             self._directory_inflight = None
+        if self._group_meta_enrich_task is not None:
+            self._group_meta_enrich_task.cancel()
+            self._group_meta_enrich_task = None
         self._contact_cache.clear()
         self._labels_cache = None
         self._directory_cache = None
@@ -554,6 +611,11 @@ class WebApp(
         self._directory_snapshot_allowed = frozenset()
         self._group_cache.clear()
         self._group_meta_cache.clear()
+        self._group_meta_wall_ts.clear()
+        self._group_meta_invalidated.clear()
+        self._group_meta_clear_disk = True
+        self._group_meta_disk_owner = ""
+        self._group_meta_disk_dirty = True
         self._moments_media_cache.clear()
         self._moments_media_cache_bytes = 0
         self._moments_media_kinds.clear()

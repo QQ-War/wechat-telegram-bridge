@@ -45,6 +45,8 @@ _DIRECTORY_CACHE_TTL = 300.0
 _DIRECTORY_CACHE_SOFT_TTL = 60.0
 _DIRECTORY_TICKET_BUCKET_SECS = 600
 _DIRECTORY_TICKET_MIN_REMAIN = 600.0
+_DIR_AVATAR_REFRESH_WINDOW = 120.0
+_DIR_AVATAR_REFRESH_MAX = 80
 _DIRECTORY_DISK_KEY = "directory:v1"
 _DIRECTORY_DISK_FRESH_TTL = 120.0
 _DIRECTORY_DISK_STALE_TTL = 7 * 24 * 3600.0
@@ -56,7 +58,13 @@ _DIRECTORY_PREWARM_BACKOFF_BASE = 30.0
 _DIRECTORY_PREWARM_BACKOFF_MAX = 600.0
 _GROUP_META_CACHE_TTL = 3600.0
 _GROUP_META_CACHE_MAX = 4000
+_GROUP_META_DISK_KEY = "directory:group_meta:v1"
+_GROUP_META_DISK_TTL = 7 * 24 * 3600.0
+_GROUP_META_SEED_NO_VER_TTL = 180.0
 _GROUP_ENRICH_MAX_GROUPS = 200
+_GROUP_BG_ENRICH_CONCURRENCY = 2
+_GROUP_BG_ENRICH_BATCH = 25
+_GROUP_BG_ENRICH_YIELD = 0.05
 _DIRECTORY_CATALOG_CONCURRENCY = 3
 _DIRECTORY_OFFLOAD_THRESHOLD = 200
 _DIRECTORY_GZIP_MIN_BYTES = 1024
@@ -859,6 +867,9 @@ class DirectoryWebMixin:
             ]
             for gid in expired:
                 self._group_meta_cache.pop(gid, None)
+                self._group_meta_wall_ts.pop(gid, None)
+            if expired:
+                self._group_meta_disk_owner = ""
 
     def _directory_identity(self) -> str:
         """Account-scoped identity key isolating persisted snapshots & avatar caches across accounts."""
@@ -868,11 +879,25 @@ class DirectoryWebMixin:
         wxid = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         return f"{acc}:{wxid}"
 
-    def _put_group_meta_cache(self, gid: str, meta: dict | None, version: str, now: float) -> None:
+    def _put_group_meta_cache(
+        self,
+        gid: str,
+        meta: dict | None,
+        version: str,
+        now: float,
+        *,
+        wall_ts: float | None = None,
+        mark_dirty: bool = True,
+    ) -> None:
         self._group_meta_cache[gid] = (meta, version, now)
         self._group_meta_cache.move_to_end(gid)
+        self._group_meta_wall_ts[gid] = time.time() if wall_ts is None else float(wall_ts)
+        self._group_meta_invalidated.discard(gid)
+        if mark_dirty:
+            self._group_meta_disk_dirty = True
         while len(self._group_meta_cache) > _GROUP_META_CACHE_MAX:
-            self._group_meta_cache.popitem(last=False)
+            evicted_gid, _ = self._group_meta_cache.popitem(last=False)
+            self._group_meta_wall_ts.pop(evicted_gid, None)
 
     def _seed_group_meta_from_detail(self, gid: str, detail: dict, now: float | None = None) -> None:
         """Backfill lightweight directory group metadata when a group is opened in Group Mini App."""
@@ -880,14 +905,265 @@ class DirectoryWebMixin:
             return
         ts = now if now is not None else time.monotonic()
         ver = str(detail.get("version") or "")
+        if not ver:
+            existing = self._group_meta_cache.get(gid)
+            if existing is not None and existing[1]:
+                ver = existing[1]
         meta = None if detail.get("isInGroup") is False else _extract_group_meta(detail)
         self._put_group_meta_cache(gid, meta, ver, ts)
+
+    async def _read_group_meta_disk_entries(self, identity: str) -> dict[str, tuple[dict | None, str, float]]:
+        """Read non-expired persisted group metadata entries for `identity` from SQLite."""
+        if not identity:
+            return {}
+        try:
+            raw = self.bridge.store.get(_GROUP_META_DISK_KEY)
+            if not raw:
+                return {}
+            if len(raw) >= 65536:
+                parsed = await asyncio.to_thread(json.loads, raw)
+            else:
+                parsed = json.loads(raw)
+            if not isinstance(parsed, list) or len(parsed) != 3:
+                return {}
+            owner, _, entries = parsed
+            if owner != identity or not isinstance(entries, dict):
+                return {}
+            now_wall = time.time()
+            out: dict[str, tuple[dict | None, str, float]] = {}
+            for gid, rec in entries.items():
+                if not isinstance(gid, str) or not gid or not isinstance(rec, list) or len(rec) != 3:
+                    continue
+                meta_val, ver_val, saved_ts = rec
+                if meta_val is not None and not isinstance(meta_val, dict):
+                    continue
+                try:
+                    entry_wall = float(saved_ts)
+                except (TypeError, ValueError):
+                    continue
+                ver_s = str(ver_val or "")
+                age = max(0.0, now_wall - entry_wall)
+                max_ttl = _GROUP_META_DISK_TTL if ver_s else _GROUP_META_CACHE_TTL
+                if age >= max_ttl:
+                    continue
+                out[gid] = (meta_val, ver_s, entry_wall)
+            return out
+        except (ValueError, TypeError):
+            log.warning("Ignoring invalid group metadata snapshot")
+            return {}
+        except Exception:
+            log.debug("Could not read group metadata snapshot", exc_info=True)
+            return {}
+
+    async def _ensure_group_meta_loaded(self, identity: str) -> None:
+        """Lazily restore persisted lightweight group metadata from SQLite into RAM."""
+        if not identity or self._group_meta_disk_owner == identity:
+            return
+        if self._group_meta_clear_disk:
+            self._group_meta_disk_owner = identity
+            return
+        disk_entries = await self._read_group_meta_disk_entries(identity)
+        if not disk_entries:
+            self._group_meta_disk_owner = identity
+            return
+        now_m = time.monotonic()
+        now_wall = time.time()
+        for gid, (meta_val, ver_s, entry_wall) in disk_entries.items():
+            if gid in self._group_meta_invalidated or gid in self._group_meta_cache:
+                continue
+            age = max(0.0, now_wall - entry_wall)
+            ts_m = now_m if ver_s else max(0.0, now_m - age)
+            self._put_group_meta_cache(gid, meta_val, ver_s, ts_m, wall_ts=entry_wall, mark_dirty=False)
+        self._group_meta_disk_owner = identity
+
+    async def _save_group_meta_snapshot(self, identity: str) -> None:
+        """Persist lightweight group metadata (including left-group tombstones) to SQLite."""
+        if not identity:
+            return
+        if not (self._group_meta_disk_dirty or self._group_meta_clear_disk or self._group_meta_invalidated):
+            return
+        try:
+            now_m = time.monotonic()
+            now_wall = time.time()
+            merged: dict[str, list] = {}
+            if not self._group_meta_clear_disk:
+                disk_entries = await self._read_group_meta_disk_entries(identity)
+                for gid, (meta_val, ver_s, entry_wall) in disk_entries.items():
+                    if gid in self._group_meta_invalidated:
+                        continue
+                    merged[gid] = [meta_val, ver_s, entry_wall]
+            for gid, (meta_val, ver_s, ts_m) in list(self._group_meta_cache.items()):
+                if gid in self._group_meta_invalidated:
+                    continue
+                entry_wall = self._group_meta_wall_ts.get(gid)
+                if entry_wall is None:
+                    entry_wall = now_wall - max(0.0, now_m - ts_m)
+                age = max(0.0, now_wall - entry_wall)
+                max_ttl = _GROUP_META_DISK_TTL if ver_s else _GROUP_META_CACHE_TTL
+                if age >= max_ttl:
+                    continue
+                merged[gid] = [meta_val, ver_s, entry_wall]
+            if len(merged) > _GROUP_META_CACHE_MAX:
+                # Keep the most recently saved entries within cap
+                ordered = sorted(merged.items(), key=lambda kv: kv[1][2], reverse=True)[:_GROUP_META_CACHE_MAX]
+                merged = dict(ordered)
+            payload = [identity, now_wall, merged]
+            if len(merged) >= _DIRECTORY_ENCODE_OFFLOAD_ITEMS:
+                encoded = await asyncio.to_thread(
+                    json.dumps, payload, ensure_ascii=False, separators=(",", ":"),
+                )
+            else:
+                encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+            self.bridge.store.set(_GROUP_META_DISK_KEY, encoded)
+            self._group_meta_disk_dirty = False
+            self._group_meta_clear_disk = False
+            self._group_meta_invalidated.clear()
+            self._group_meta_disk_owner = identity
+        except Exception:
+            log.warning("Could not save group metadata snapshot", exc_info=True)
+
+    def _lookup_group_meta(self, gid: str, catalog_ver: str, now_m: float) -> tuple[bool, dict | None]:
+        """Look up cached per-group metadata with catalog version matching and TTL checks."""
+        meta_entry = self._group_meta_cache.get(gid)
+        if meta_entry is None:
+            return False, None
+        meta_c, ver_c, ts_m = meta_entry
+        if catalog_ver and ver_c:
+            if catalog_ver != ver_c:
+                return False, None
+            if (now_m - ts_m) >= _GROUP_META_CACHE_TTL:
+                return False, None
+        elif catalog_ver and not ver_c:
+            if (now_m - ts_m) >= _GROUP_META_SEED_NO_VER_TTL:
+                return False, None
+        else:
+            if (now_m - ts_m) >= _GROUP_META_CACHE_TTL:
+                return False, None
+        self._group_meta_cache.move_to_end(gid)
+        return True, meta_c
+
+    def _schedule_bg_group_meta_enrich(
+        self,
+        identity: str,
+        targets: list[tuple[str, str]],
+        *,
+        force_recheck: bool = False,
+    ) -> None:
+        """Schedule a singleflight low-concurrency batched background pass to enrich group metadata."""
+        if not targets or not identity:
+            return
+        if not self._bg_prewarm_enabled or not self._is_wx_online_for_bg():
+            return
+        existing = self._group_meta_enrich_task
+        if existing is not None and not existing.done():
+            return
+
+        task = asyncio.create_task(
+            self.enrich_group_meta_background(identity, list(targets), force_recheck=force_recheck),
+        )
+        self._group_meta_enrich_task = task
+
+        def _cleanup(t: asyncio.Task) -> None:
+            if self._group_meta_enrich_task is t:
+                self._group_meta_enrich_task = None
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_cleanup)
+
+    async def enrich_group_meta_background(
+        self,
+        identity: str,
+        targets: list[tuple[str, str]],
+        *,
+        force_recheck: bool = False,
+    ) -> int:
+        """Low-concurrency batched GET /groups/{id} enrichment with per-batch SQLite persistence."""
+        if not targets or not identity:
+            return 0
+        await self._ensure_group_meta_loaded(identity)
+        wx = self.bridge.wx
+        updated_total = 0
+        aborted = False
+
+        async def _fetch_one(gid: str, catalog_ver: str) -> bool:
+            nonlocal aborted
+            if aborted:
+                return False
+            async with self._directory_group_bg_sem:
+                if aborted or not self._is_wx_online_for_bg() or self._directory_identity() != identity:
+                    aborted = True
+                    return False
+                try:
+                    detail = await wx.group(gid)
+                except WeChatError as e:
+                    if e.code in ("not_found", "group_contact_unavailable"):
+                        self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
+                        return True
+                    if e.code in _GROUP_ENRICH_ABORT_CODES:
+                        aborted = True
+                        log.debug(
+                            "Background group enrichment aborted at %s (%s)",
+                            gid, e.code,
+                        )
+                    else:
+                        log.debug("Background group detail fetch failed for %s: %s", gid, e.code)
+                    return False
+            if not isinstance(detail, dict):
+                return False
+            now_m = time.monotonic()
+            if detail.get("isInGroup") is False:
+                self._put_group_meta_cache(gid, None, catalog_ver, now_m)
+            else:
+                self._put_group_meta_cache(gid, _extract_group_meta(detail), catalog_ver, now_m)
+            return True
+
+        batch_size = max(1, int(_GROUP_BG_ENRICH_BATCH))
+        for start in range(0, len(targets), batch_size):
+            if aborted or not self._is_wx_online_for_bg() or self._directory_identity() != identity:
+                aborted = True
+                break
+            now_m = time.monotonic()
+            batch: list[tuple[str, str]] = []
+            for gid, ver in targets[start : start + batch_size]:
+                if not force_recheck:
+                    hit, _ = self._lookup_group_meta(gid, ver, now_m)
+                    if hit:
+                        continue
+                batch.append((gid, ver))
+            if not batch:
+                continue
+            results = await asyncio.gather(*(_fetch_one(gid, ver) for gid, ver in batch))
+            batch_updated = sum(1 for ok in results if ok)
+            if batch_updated:
+                updated_total += batch_updated
+                await self._save_group_meta_snapshot(identity)
+            if aborted:
+                break
+            if _GROUP_BG_ENRICH_YIELD > 0 and (start + batch_size) < len(targets):
+                await asyncio.sleep(_GROUP_BG_ENRICH_YIELD)
+
+        if updated_total and not aborted and self._directory_identity() == identity:
+            cached = self._directory_cache
+            if cached is None or cached[0].get("summaryGroups"):
+                self._directory_cache = None
+                self._directory_dirty = True
+                if self._is_wx_online_for_bg():
+                    try:
+                        await self._fetch_directory_raw(force=True)
+                    except Exception:
+                        log.debug("Post-enrichment directory refresh failed", exc_info=True)
+        return updated_total
 
     async def _save_directory_snapshot(self, identity: str, snap: dict) -> None:
         """Persist a ticket-free directory snapshot to `bridge.db` for fast cold starts."""
         if not identity:
             return
         try:
+            if snap.get("summaryGroups"):
+                existing = await self._load_directory_snapshot(identity)
+                if existing is not None and not existing[0].get("summaryGroups"):
+                    return
             saved = dict(snap, allowedUids=list(snap.get("allowedUids") or ()))
             payload = [identity, time.time(), saved]
             total = len(saved.get("friends") or ()) + len(saved.get("groups") or ())
@@ -1161,29 +1437,35 @@ class DirectoryWebMixin:
                         continue
                     unique_raw_groups.append((gid, raw))
 
+                # Restore persisted lightweight per-group metadata (including left-group tombstones)
+                # from SQLite so restarts and idle RAM pruning never lose left-group filtering.
+                if identity:
+                    await self._ensure_group_meta_loaded(identity)
+
                 # First pass: resolve groups already complete or hitting local metadata caches without I/O.
                 resolved_groups: list[tuple[str, dict] | None] = []
                 uncached_groups: list[tuple[str, dict, str]] = []
+                bg_recheck_targets: list[tuple[str, str]] = []
+                large_refresh = bool(
+                    refresh_groups and not preview and len(unique_raw_groups) > _GROUP_ENRICH_MAX_GROUPS
+                )
                 now_m = time.monotonic()
                 for gid, raw in unique_raw_groups:
-                    if "isInGroup" in raw and "savedToContacts" in raw:
+                    if isinstance(raw.get("isInGroup"), bool) and "savedToContacts" in raw:
                         resolved_groups.append((gid, raw))
                         continue
                     catalog_ver = str(raw.get("version") or "")
-                    if not refresh_groups:
-                        meta_entry = self._group_meta_cache.get(gid)
-                        if meta_entry is not None:
-                            meta_c, ver_c, ts_m = meta_entry
-                            if (now_m - ts_m) < _GROUP_META_CACHE_TTL and (
-                                not catalog_ver or not ver_c or catalog_ver == ver_c
-                            ):
-                                self._group_meta_cache.move_to_end(gid)
-                                if meta_c is None:
-                                    continue
-                                merged = _merge_group_meta(raw, meta_c)
-                                if merged.get("isInGroup") is not False:
-                                    resolved_groups.append((gid, merged))
+                    if large_refresh:
+                        bg_recheck_targets.append((gid, catalog_ver))
+                    if not refresh_groups or large_refresh:
+                        hit, meta_c = self._lookup_group_meta(gid, catalog_ver, now_m)
+                        if hit:
+                            if meta_c is None:
                                 continue
+                            merged = _merge_group_meta(raw, meta_c)
+                            if merged.get("isInGroup") is not False:
+                                resolved_groups.append((gid, merged))
+                            continue
                         cached_g = self._group_cache.get(gid)
                         if cached_g is not None:
                             (g_c, _, _), ts_c = cached_g
@@ -1196,22 +1478,28 @@ class DirectoryWebMixin:
                     uncached_groups.append((gid, raw, catalog_ver))
 
                 # Adaptively skip blocking N+1 GET /groups/{id} storms on huge uncached group catalogs
-                # or preview loads; keep summaries and enrich individual groups on demand when opened.
+                # or preview loads; schedule low-concurrency batched background enrichment instead.
                 summary_groups = False
+                bg_enrich_targets: list[tuple[str, str]] = []
                 if uncached_groups and (preview or len(uncached_groups) > _GROUP_ENRICH_MAX_GROUPS):
                     summary_groups = True
-                    for gid, raw, _ in uncached_groups:
+                    for gid, raw, ver in uncached_groups:
                         resolved_groups.append((gid, raw))
+                        if not preview:
+                            bg_enrich_targets.append((gid, ver))
                     enriched_groups = resolved_groups
                 elif uncached_groups:
                     stop_enrich = False
+                    aborted_targets: list[tuple[str, str]] = []
 
                     async def _enrich_one(gid: str, raw: dict, catalog_ver: str) -> tuple[str, dict] | None:
                         nonlocal stop_enrich
                         if stop_enrich:
+                            aborted_targets.append((gid, catalog_ver))
                             return (gid, raw)
                         async with self._directory_group_sem:
                             if stop_enrich:
+                                aborted_targets.append((gid, catalog_ver))
                                 return (gid, raw)
                             try:
                                 detail = await wx.group(gid)
@@ -1221,6 +1509,7 @@ class DirectoryWebMixin:
                                     return None
                                 if e.code in _GROUP_ENRICH_ABORT_CODES:
                                     stop_enrich = True
+                                    aborted_targets.append((gid, catalog_ver))
                                     log.debug(
                                         "Directory group enrichment aborted at %s (%s); keeping catalog summaries",
                                         gid, e.code,
@@ -1244,6 +1533,7 @@ class DirectoryWebMixin:
                     )
                     if stop_enrich:
                         summary_groups = True
+                        bg_enrich_targets = aborted_targets
                     enriched_groups = resolved_groups + fetched_groups
                 else:
                     enriched_groups = resolved_groups
@@ -1293,7 +1583,12 @@ class DirectoryWebMixin:
                 self._directory_snapshot_allowed = snap_out["allowedUids"]
                 self._directory_cache = (snap_out, time.monotonic())
                 if identity and identity == self._directory_identity():
+                    await self._save_group_meta_snapshot(identity)
                     await self._save_directory_snapshot(identity, snap_out)
+                    if bg_recheck_targets:
+                        self._schedule_bg_group_meta_enrich(identity, bg_recheck_targets, force_recheck=True)
+                    elif bg_enrich_targets:
+                        self._schedule_bg_group_meta_enrich(identity, bg_enrich_targets)
                 return snap_out
 
             if preview:
@@ -1342,7 +1637,11 @@ class DirectoryWebMixin:
             disk_loaded = await self._load_directory_snapshot(identity) if identity else None
             if disk_loaded is not None:
                 disk_snap, disk_age = disk_loaded
-                if not self._directory_dirty and disk_age < _DIRECTORY_DISK_FRESH_TTL:
+                if (
+                    not self._directory_dirty
+                    and not disk_snap.get("summaryGroups")
+                    and disk_age < _DIRECTORY_DISK_FRESH_TTL
+                ):
                     self._directory_cache = (disk_snap, max(0.0, time.monotonic() - disk_age))
                     return self._materialize_directory_state(disk_snap, eid, ticket)
                 self._directory_preview = disk_snap
@@ -1404,7 +1703,14 @@ class DirectoryWebMixin:
                 }
         return {"pending": True}
 
-    def _materialize_directory_state(self, snap: dict, eid: str, ticket: str) -> dict:
+    def _materialize_directory_state(
+        self,
+        snap: dict,
+        eid: str,
+        ticket: str,
+        *,
+        avatar_refresh_gen: int = 0,
+    ) -> dict:
         """Stamp fresh per-request ticket avatar URLs and live `hasChat` flags onto a cached snapshot."""
         allowed = snap.get("allowedUids")
         if allowed:
@@ -1413,28 +1719,32 @@ class DirectoryWebMixin:
         t_q = quote(ticket, safe="")
         av_prefix = f"{self.prefix}/directory/{quote(eid)}/avatar/"
 
-        def _stamp(items: list[dict]) -> list[dict]:
+        def _stamp(items: list[dict], *, allow_refresh: bool = False) -> list[dict]:
             out: list[dict] = []
             for it in items:
                 cid = it["id"]
                 row = dict(it)
-                row["avatarUrl"] = self._append_avatar_ver(
+                av_url = self._append_avatar_ver(
                     f"{av_prefix}{quote(cid, safe='')}?ticket={t_q}",
                     cid,
                 )
+                if allow_refresh and avatar_refresh_gen > 0 and not is_group_id(cid):
+                    av_url = f"{av_url}&rg={avatar_refresh_gen}"
+                row["avatarUrl"] = av_url
                 row["hasChat"] = dest_for(cid) is not None
                 out.append(row)
             return out
 
+        want_refresh = avatar_refresh_gen > 0
         return {
-            "friends": _stamp(snap["friends"]),
-            "groups": _stamp(snap["groups"]),
+            "friends": _stamp(snap["friends"], allow_refresh=want_refresh),
+            "groups": _stamp(snap["groups"], allow_refresh=False),
             "summaryGroups": bool(snap.get("summaryGroups")),
             "labels": [dict(lb) for lb in snap["labels"]],
             "labelsRefreshPending": snap["labelsRefreshPending"],
-            "officialAccounts": _stamp(snap["officialAccounts"]),
-            "wecom": _stamp(snap["wecom"]),
-            "blocked": _stamp(snap.get("blocked") or []),
+            "officialAccounts": _stamp(snap["officialAccounts"], allow_refresh=want_refresh),
+            "wecom": _stamp(snap["wecom"], allow_refresh=want_refresh),
+            "blocked": _stamp(snap.get("blocked") or [], allow_refresh=want_refresh),
             "counts": dict(snap["counts"]),
         }
 
@@ -1445,9 +1755,10 @@ class DirectoryWebMixin:
         *,
         force: bool = False,
         refresh_groups: bool = False,
+        avatar_refresh_gen: int = 0,
     ) -> dict:
         snap = await self._fetch_directory_raw(force=force, refresh_groups=refresh_groups)
-        return self._materialize_directory_state(snap, eid, ticket)
+        return self._materialize_directory_state(snap, eid, ticket, avatar_refresh_gen=avatar_refresh_gen)
 
     # ------------------------------------------------------------------ HTTP endpoints
     async def _directory_avatar(self, request: web.Request) -> web.Response:
@@ -1460,7 +1771,21 @@ class DirectoryWebMixin:
             return web.Response(status=403, text="forbidden")
         if not self._is_directory_uid_allowed(eid, uid):
             return web.Response(status=403, text="forbidden")
-        got = await self._get_history_avatar(uid, cache_only=True)
+        rg = (request.query.get("rg") or "").strip()
+        want_refresh = (
+            rg.isdigit()
+            and self._dir_avatar_refresh_gen > 0
+            and int(rg) == self._dir_avatar_refresh_gen
+            and time.monotonic() < self._dir_avatar_refresh_until
+            and not is_group_id(uid)
+            and uid not in self._dir_avatar_refreshed
+            and len(self._dir_avatar_refreshed) < _DIR_AVATAR_REFRESH_MAX
+        )
+        if want_refresh:
+            self._dir_avatar_refreshed.add(uid)
+            got = await self._get_history_avatar(uid, force_refresh=True)
+        else:
+            got = await self._get_history_avatar(uid, cache_only=True)
         if got is None:
             return web.Response(status=204, headers={"Cache-Control": "no-store"})
         raw, content_type = got
@@ -1818,7 +2143,13 @@ class DirectoryWebMixin:
                 self.bridge._contact_name_cache.clear()
                 self.bridge.names.clear()
                 self.invalidate_all_caches()
-                state = await self._build_directory_state(eid, ticket, force=True, refresh_groups=True)
+                self._dir_avatar_refresh_gen += 1
+                self._dir_avatar_refresh_until = time.monotonic() + _DIR_AVATAR_REFRESH_WINDOW
+                self._dir_avatar_refreshed.clear()
+                state = await self._build_directory_state(
+                    eid, ticket, force=True, refresh_groups=True,
+                    avatar_refresh_gen=self._dir_avatar_refresh_gen,
+                )
                 complete = bool(result.get("complete") or not result.get("resumeAvailable"))
                 msg = "已从微信同步通讯录" if complete else "已同步一批联系人，可再次点击刷新继续同步"
                 return await self._directory_json_response(

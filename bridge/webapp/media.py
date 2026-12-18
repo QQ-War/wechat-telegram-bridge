@@ -409,17 +409,17 @@ class WebAvatarMixin:
         sep = "&" if "?" in url else "?"
         return f"{url}{sep}v={quote(ver, safe='')}"
 
-    async def _get_own_avatar(self, *, ver: str = "") -> tuple[bytes, str] | None:
+    async def _get_own_avatar(self, *, ver: str = "", force_refresh: bool = False) -> tuple[bytes, str] | None:
         """Fast-lane own avatar fetch via `GET /profile/avatar`, bypassing the friend `_avatar_slots` queue."""
         owner = self._directory_identity()
         ver_s = (ver or "").strip()
         now = time.monotonic()
         cached = self._own_avatar_cache
-        if cached is not None and cached[0] == owner and (not ver_s or cached[1] == ver_s) and now < cached[4]:
+        if not force_refresh and cached is not None and cached[0] == owner and (not ver_s or cached[1] == ver_s) and now < cached[4]:
             return cached[2], cached[3]
 
         key = (owner, ver_s)
-        task = self._own_avatar_inflight.get(key)
+        task = None if force_refresh else self._own_avatar_inflight.get(key)
         if task is None:
             async def _run() -> tuple[bytes, str] | None:
                 if owner != self._directory_identity():
@@ -459,13 +459,14 @@ class WebAvatarMixin:
         uid: str,
         *,
         cache_only: bool = False,
+        force_refresh: bool = False,
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
         """Return `(image_bytes, content_type)` for `uid`, bounded by concurrency & negative cache."""
         self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         if self_id and uid == self_id:
-            return await self._get_own_avatar()
+            return await self._get_own_avatar(force_refresh=force_refresh)
         owner = self._directory_identity()
         if owner != self._avatar_owner:
             self._clear_avatar_cache()
@@ -475,20 +476,22 @@ class WebAvatarMixin:
                 missing_openim.clear()
             self._avatar_owner = owner
         now = time.monotonic()
-        cached = self._avatar_cache.get(uid)
-        if cached is not None:
-            if now < cached[2]:
-                self._avatar_cache.move_to_end(uid)
-                return cached[0], cached[1]
-            self._pop_avatar_cache(uid)
+        if not force_refresh:
+            cached = self._avatar_cache.get(uid)
+            if cached is not None:
+                if now < cached[2]:
+                    self._avatar_cache.move_to_end(uid)
+                    return cached[0], cached[1]
+                self._pop_avatar_cache(uid)
 
-        if cache_only and now < self._avatar_missing.get(uid, 0.0):
-            return None
+            if cache_only and now < self._avatar_missing.get(uid, 0.0):
+                return None
 
-        key = (owner, uid, cache_only)
+        eff_cache_only = False if force_refresh else cache_only
+        key = (owner, uid, eff_cache_only, force_refresh)
         task = self._avatar_fetches.get(key)
         if task is None:
-            if cache_only and len(self._avatar_fetches) >= _AVATAR_MAX_CACHE_ONLY_INFLIGHT:
+            if eff_cache_only and len(self._avatar_fetches) >= _AVATAR_MAX_CACHE_ONLY_INFLIGHT:
                 return None
 
             async def _run() -> tuple[bytes, str] | None:
@@ -497,7 +500,8 @@ class WebAvatarMixin:
                 try:
                     res = await self._fetch_and_decode_avatar(
                         uid,
-                        cache_only=cache_only,
+                        cache_only=eff_cache_only,
+                        force_refresh=force_refresh,
                         room_ids=room_ids,
                         source_msg_ids=source_msg_ids,
                     )
@@ -513,7 +517,7 @@ class WebAvatarMixin:
             task = asyncio.create_task(_run())
             self._avatar_fetches[key] = task
 
-            def _cleanup(t: asyncio.Task, k: tuple[str, str, bool] = key) -> None:
+            def _cleanup(t: asyncio.Task, k: tuple[str, str, bool, bool] = key) -> None:
                 if self._avatar_fetches.get(k) is t:
                     self._avatar_fetches.pop(k, None)
                 if not t.cancelled():
@@ -527,6 +531,7 @@ class WebAvatarMixin:
         uid: str,
         *,
         cache_only: bool = False,
+        force_refresh: bool = False,
         room_ids: tuple[str, ...] = (),
         source_msg_ids: tuple[str, ...] = (),
     ) -> tuple[bytes, str] | None:
@@ -541,14 +546,15 @@ class WebAvatarMixin:
             wait_s = min(_AVATAR_OPENIM_ATTEMPT_WAIT, rem)
             if rid:
                 return await self.bridge.wx.fetch_avatar(
-                    uid, wait=wait_s, retry_delays=(0.3, 0.7), room_id=rid,
+                    uid, wait=wait_s, retry_delays=(0.3, 0.7), room_id=rid, force_refresh=force_refresh,
                 )
             return await self.bridge.wx.fetch_avatar(
-                uid, wait=wait_s, retry_delays=(0.3, 0.7),
+                uid, wait=wait_s, retry_delays=(0.3, 0.7), force_refresh=force_refresh,
             )
 
-        async with self._avatar_slots:
-            if cache_only:
+        slot_sem = getattr(self, "_avatar_refresh_slots", self._avatar_slots) if force_refresh else self._avatar_slots
+        async with slot_sem:
+            if cache_only and not force_refresh:
                 owner = self._directory_identity()
                 raw = await self.bridge.wx.cached_avatar(uid)
                 if raw is None and owner == self._directory_identity():
@@ -556,10 +562,12 @@ class WebAvatarMixin:
                     return None
                 if not raw:
                     return None
+            elif force_refresh:
+                raw = None
             else:
                 raw = await self.bridge.wx.avatar(uid)
 
-            if not cache_only and not raw and getattr(self.bridge, "wx_ready", True):
+            if (force_refresh or (not cache_only and not raw)) and getattr(self.bridge, "wx_ready", True):
                 if uid.endswith("@openim"):
                     candidates: list[str] = []
 
@@ -599,6 +607,7 @@ class WebAvatarMixin:
                 else:
                     raw, last_why = await self.bridge.wx.fetch_avatar(
                         uid, wait=_AVATAR_DEFAULT_WAIT, retry_delays=(0.4, 0.8, 1.5),
+                        force_refresh=force_refresh,
                     )
 
         # OpenIM room discovery runs OUTSIDE `_avatar_slots` so missing WeCom avatars never starve global avatars.

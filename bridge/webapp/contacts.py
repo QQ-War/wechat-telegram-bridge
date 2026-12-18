@@ -1546,6 +1546,10 @@ class ContactsWebMixin:
                 self.bridge._forget_names(wx_id)
                 self.invalidate_contact(wx_id)
                 self.invalidate_labels()
+                try:
+                    await self._get_history_avatar(wx_id, force_refresh=True)
+                except Exception:
+                    log.debug("Contact refresh avatar fetch failed for %s", wx_id, exc_info=True)
             if want_reconcile and not want_refresh:
                 contact_obj = await self._get_contact_cached(wx_id, force=True)
                 if contact_obj.get("remarkPending"):

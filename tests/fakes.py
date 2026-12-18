@@ -100,6 +100,8 @@ class FakeDaemon:
         self.missing_contacts: set[str] = set()
         self.avatar_op = {"id": "avop", "state": "succeeded"}
         self.avatar_lag = 0  # reads after a successful refresh that still miss (profile reader lag)
+        self.avatar_bytes: dict[str, bytes] = {}  # optional per-user cached avatar bytes override
+        self.avatar_latest_bytes: dict[str, bytes] = {}  # promoted into avatar_bytes on POST /avatars/{id}/refresh
         self.media: dict[str, list[dict]] = {}  # message id -> media assets (default: one available PNG)
         self.item_media: dict[tuple[str, str], list[dict]] = {}  # (message id, item id) -> media assets
         self.item_media_errors: dict[tuple[str, str], tuple[int, str]] = {}
@@ -641,6 +643,8 @@ class FakeDaemon:
                 }
             else:
                 self.avatar_refreshed.append(rest[1])
+                if self.avatar_op["state"] == "succeeded" and rest[1] in self.avatar_latest_bytes:
+                    self.avatar_bytes[rest[1]] = self.avatar_latest_bytes[rest[1]]
                 self._avatar_ops[op_id] = dict(self.avatar_op, id=op_id)
             return httpx.Response(202, json={"id": op_id, "state": "running"})
         if rest[0] == "operations" and len(rest) == 2 and (rest[1] == "avop" or rest[1].startswith("avop-")):
@@ -650,7 +654,8 @@ class FakeDaemon:
                 if self.avatar_lag:
                     self.avatar_lag -= 1
                     return httpx.Response(404, json={"error": {"code": "avatar_unavailable"}})
-                return httpx.Response(200, content=AVATAR, headers={"content-type": "image/png"})
+                body_bytes = self.avatar_bytes.get(rest[1], AVATAR)
+                return httpx.Response(200, content=body_bytes, headers={"content-type": "image/png"})
             return httpx.Response(404, json={"error": {"code": "avatar_unavailable"}})
         if rest[0] == "groups" and len(rest) == 1:
             q = (request.url.params.get("search") or "").lower()

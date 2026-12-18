@@ -115,6 +115,7 @@ class BridgeConfig:
     voice_stt_proxy: str = ""  # optional independent proxy for Cloudflare Workers AI; empty = direct
     friend_requests: bool = True  # push incoming WeChat friend requests to the bot chat
     moment_notifications: bool = True  # push real-time Moments likes/comments/replies/mentions (agent-wechat >= 4.4.0)
+    group_system_notices: bool = True  # send silent Telegram notices on group member join/leave/rename (group.updated)
     typing_indicator: bool = True  # mirror Telegram typing/voice-recording to 1:1 WeChat chats (MTProto, >= 4.8.0)
     auto_rename: bool = True  # follow WeChat remark/group-name changes in Telegram titles
     gif_as_sticker: bool = True
@@ -157,6 +158,7 @@ class BridgeConfig:
             "links_in_app",
             "friend_requests",
             "moment_notifications",
+            "group_system_notices",
             "typing_indicator",
             "auto_rename",
             "gif_as_sticker",
@@ -326,6 +328,7 @@ ENV = {
     "VOICE_STT_PROXY": ("bridge", "voice_stt_proxy"),
     "EMOJI_TO_WECHAT": ("bridge", "emoji_to_wechat"),
     "MOMENT_NOTIFICATIONS": ("bridge", "moment_notifications"),
+    "GROUP_SYSTEM_NOTICES": ("bridge", "group_system_notices"),
     "TYPING_INDICATOR": ("bridge", "typing_indicator"),
     "AUTO_RELOGIN": ("bridge", "auto_relogin"),
     "TG_TRANSFER_WORKERS": ("bridge", "tg_transfer_workers"),
@@ -335,6 +338,7 @@ BOOL_KEYS = {
     "auto_relogin",
     "bridge_official_accounts",
     "emoji_to_wechat",
+    "group_system_notices",
     "moment_notifications",
     "typing_indicator",
     "xhs_direct_media",

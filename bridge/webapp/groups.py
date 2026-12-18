@@ -235,6 +235,8 @@ class GroupsWebMixin:
                 # Backfill lightweight directory group metadata so large-directory summary entries stay up to date
                 if hasattr(self, "_seed_group_meta_from_detail"):
                     self._seed_group_meta_from_detail(room, g_copy, now_g)
+                if not unavail and m_raw and hasattr(self.bridge, "_record_group_snapshot_if_missing"):
+                    self.bridge._record_group_snapshot_if_missing(room, g_copy, m_raw)
                 return entry
 
             task = asyncio.create_task(_fetch())
@@ -806,8 +808,11 @@ class GroupsWebMixin:
                         headers={"Cache-Control": "no-store"},
                     )
                 self.bridge._forget_names(room)
-                self.invalidate_group(room)
+                self.mark_group_left(room)
                 state = await self._build_group_state(room, eid, ticket, force=True)
+                # Keep the left-group tombstone even if the daemon lags in flipping isInGroup
+                self.mark_group_left(room)
+                await self._save_group_meta_snapshot(self._directory_identity())
                 return web.json_response(
                     {"ticket": ticket, "ok": True, "message": "已退出群聊", **state},
                     headers={"Cache-Control": "no-store"},
