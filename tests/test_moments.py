@@ -2124,9 +2124,9 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("backdrop-filter", html_src)
         self.assertNotIn(".src !== ", html_src)
 
-        m_js = re.search(r"<script[^>]*>(.*)</script>", html_src, re.S)
-        self.assertIsNotNone(m_js)
-        full_js = m_js.group(1).replace("__CFG__", "{}")
+        scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_src)
+        self.assertGreaterEqual(len(scripts), 1)
+        full_js = scripts[-1].replace("__CFG__", "{}")
 
         node = shutil.which("node")
         if not node:
@@ -2343,9 +2343,9 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("composerInput.focus({preventScroll: true})", html_src)
         self.assertNotIn("setTimeout(function () { try { composerInput.focus(); } catch (e) {} }", html_src)
 
-        m_js = re.search(r"<script[^>]*>(.*)</script>", html_src, re.S)
-        self.assertIsNotNone(m_js)
-        full_js = m_js.group(1).replace("__CFG__", "{}")
+        scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_src)
+        self.assertGreaterEqual(len(scripts), 1)
+        full_js = scripts[-1].replace("__CFG__", "{}")
 
         node = shutil.which("node")
         if not node:
@@ -3074,15 +3074,16 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
             self.assertIn(needle, html_src)
         node = shutil.which("node")
         if node:
-            m_js = re.search(r"<script[^>]*>(.*)</script>", html_src, re.S)
-            self.assertIsNotNone(m_js)
-            proc = subprocess.run(
-                [node, "--check"],
-                input=m_js.group(1).replace("__CFG__", "{}"),
-                text=True,
-                capture_output=True,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            scripts = re.findall(r"<script[^>]*>([\s\S]*?)</script>", html_src)
+            self.assertGreaterEqual(len(scripts), 1)
+            for sc in scripts:
+                proc = subprocess.run(
+                    [node, "--check"],
+                    input=sc.replace("__CFG__", "{}"),
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

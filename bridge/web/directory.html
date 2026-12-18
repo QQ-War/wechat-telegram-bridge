@@ -5,6 +5,38 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <title>通讯录</title>
+<script nonce="__NONCE__">
+(function () {
+  try {
+    var raw = '';
+    var h = location.hash;
+    if (h && h.length > 1) {
+      var ps = h.slice(1).split('&');
+      for (var i = 0; i < ps.length; i++) {
+        var eq = ps[i].indexOf('=');
+        if (eq > 0 && decodeURIComponent(ps[i].slice(0, eq)) === 'tgWebAppThemeParams') {
+          raw = decodeURIComponent(ps[i].slice(eq + 1));
+          break;
+        }
+      }
+    }
+    if (raw) { try { sessionStorage.setItem('tgWebAppThemeParams', raw); } catch (e) {} }
+    else { try { raw = sessionStorage.getItem('tgWebAppThemeParams') || ''; } catch (e) {} }
+    var c = '';
+    if (raw) {
+      var tp = JSON.parse(raw);
+      if (tp && typeof tp.bg_color === 'string' && /^#[0-9a-fA-F]{6}$/.test(tp.bg_color)) c = tp.bg_color;
+    }
+    var dark = c
+      ? (parseInt(c.slice(1, 3), 16) * 0.299 + parseInt(c.slice(3, 5), 16) * 0.587 + parseInt(c.slice(5, 7), 16) * 0.114) < 138
+      : !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+    var r = document.documentElement;
+    r.setAttribute('data-theme', dark ? 'dark' : 'light');
+    r.style.colorScheme = dark ? 'dark' : 'light';
+    r.style.backgroundColor = dark ? '#0e0e11' : '#f5f6f8';
+  } catch (e) {}
+})();
+</script>
 <style>
   :root {
     color-scheme: light dark;
@@ -89,7 +121,9 @@
       --skel-b: #25252f;
     }
   }
+  :root[data-theme="light"] { color-scheme: light; }
   :root[data-theme="dark"] {
+    color-scheme: dark;
     --bg: #0e0e11;
     --card: #17171b;
     --card-raised: #1f1f25;
@@ -1331,12 +1365,17 @@
     overscroll-behavior: contain;
   }
   .contact-profile-layer[hidden] { display: none; }
+  .contact-profile-layer.pending {
+    opacity: 0;
+    pointer-events: none;
+  }
   .contact-profile-frame {
     display: block;
     width: 100%;
     height: 100%;
     height: 100dvh;
     border: 0;
+    color-scheme: inherit;
     background: var(--bg);
   }
 </style>
@@ -2225,6 +2264,12 @@
     }
   }
 
+  function revealContactProfileFrame(frame) {
+    if (!frame || contactProfileFrame !== frame || !contactProfileOpen) return;
+    contactProfileReady = true;
+    if (contactProfileLayer) contactProfileLayer.classList.remove('pending');
+  }
+
   function openContactProfileInPlace(url) {
     var target;
     try { target = new URL(url, location.href); } catch (e) { return false; }
@@ -2242,12 +2287,11 @@
     frame.className = 'contact-profile-frame';
     frame.title = '联系人资料';
     frame.addEventListener('load', function () {
-      if (contactProfileFrame === frame && contactProfileOpen) {
-        contactProfileReady = true;
-      }
+      revealContactProfileFrame(frame);
     });
     frame.src = target.href;
     contactProfileFrame = frame;
+    contactProfileLayer.classList.add('pending');
     contactProfileLayer.hidden = false;
     contactProfileLayer.appendChild(frame);
     syncBodyScrollLock();
@@ -2263,7 +2307,10 @@
     contactProfileReady = false;
     contactProfileDirty = false;
     contactProfileNavigating = false;
-    if (contactProfileLayer) contactProfileLayer.hidden = true;
+    if (contactProfileLayer) {
+      contactProfileLayer.hidden = true;
+      contactProfileLayer.classList.remove('pending');
+    }
     destroyContactProfileFrame();
     syncBodyScrollLock();
     if ((window.scrollY || 0) !== savedY) window.scrollTo(0, savedY);
@@ -2578,6 +2625,10 @@
         var d = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
         if (fromContact) {
           if (ev.origin !== location.origin || !d || !contactProfileOpen) return;
+          if (d.eventType === 'contact_profile_ready') {
+            revealContactProfileFrame(contactProfileFrame);
+            return;
+          }
           if (d.eventType === 'contact_profile_close') {
             closeContactProfileInPlace();
             return;

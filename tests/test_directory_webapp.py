@@ -2197,16 +2197,16 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         dir_html = load_text("directory.html")
         contact_html = load_text("contact.html")
-        dir_script = re.search(r"<script\b[^>]*>([\s\S]*?)</script>", dir_html)
-        contact_script = re.search(r"<script\b[^>]*>([\s\S]*?)</script>", contact_html)
-        self.assertIsNotNone(dir_script)
-        self.assertIsNotNone(contact_script)
+        dir_scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", dir_html)
+        contact_scripts = re.findall(r"<script\b[^>]*>([\s\S]*?)</script>", contact_html)
+        self.assertGreaterEqual(len(dir_scripts), 1)
+        self.assertGreaterEqual(len(contact_scripts), 1)
 
-        dir_js = dir_script.group(1).replace(
+        dir_js = dir_scripts[-1].replace(
             "__CFG__",
             json.dumps({"base": "/wxcall", "eid": "main", "sig": "", "initialTab": "main"}),
         )
-        contact_js = contact_script.group(1).replace(
+        contact_js = contact_scripts[-1].replace(
             "__CFG__",
             json.dumps({"base": "/wxcall", "eid": "u_wxid_anna", "sig": "", "initialTab": "", "embedded": True}),
         )
@@ -2524,11 +2524,18 @@ async function runDirectoryScenario(dirJs) {
 
   const layer = findOne(body, '.contact-profile-layer');
   assert(layer, 'Expected .contact-profile-layer');
-  assert.strictEqual(layer.hidden, false, 'Expected contact profile layer to be visible');
+  assert.strictEqual(layer.hidden, false, 'Expected contact profile layer to be mounted');
+  assert.strictEqual(layer.classList.contains('pending'), true, 'Expected contact profile layer to stay pending until iframe is ready (no white about:blank flash)');
   const frame = findOne(layer, 'iframe');
   assert(frame, 'Expected iframe inside .contact-profile-layer');
   assert(frame.src.includes('embedded=1'), 'Expected embedded=1 in iframe src: ' + frame.src);
   assert(body.classList.contains('modal-open'), 'Expected body.modal-open lock while profile overlay is open');
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_ready'}),
+  }));
+  assert.strictEqual(layer.classList.contains('pending'), false, 'Expected contact_profile_ready to reveal contact overlay');
   frame.dispatchEvent('load');
 
   // 0) Background directory poll finishing while overlay is open must NOT hide Telegram Back button
@@ -2833,10 +2840,15 @@ async function runContactEmbeddedScenario(contactJs) {
   vm.runInContext(contactJs, ctx);
   await flushMicrotasks();
 
-  // 1) Embedded contact should NOT emit redundant web_app_ready / web_app_expand
+  // 1) Embedded contact should NOT emit redundant web_app_ready / web_app_expand,
+  //    and MUST notify parent via contact_profile_ready after initial render
   assert(
     !parentMsgs.some(m => m.msg.eventType === 'web_app_ready' || m.msg.eventType === 'web_app_expand'),
     'Embedded contact should not re-send web_app_ready/web_app_expand',
+  );
+  assert(
+    parentMsgs.some(m => m.msg.eventType === 'contact_profile_ready' && m.origin === 'https://example.com'),
+    'Expected contact_profile_ready after initial embedded render, got: ' + JSON.stringify(parentMsgs),
   );
 
   // 2) Clicking Moments delegates top-level navigation to parent instead of navigating iframe
@@ -2906,6 +2918,103 @@ async function runContactEmbeddedScenario(contactJs) {
             [node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=20,
         )
         self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("OK", res.stdout)
+
+    def test_head_theme_bootstrap_prevents_light_flash_in_node(self):
+        import re
+        import shutil
+        import subprocess
+        from bridge.web import load_text
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        pages = [
+            ("directory.html", "#f5f6f8"),
+            ("contact.html", "#f5f6f8"),
+            ("moments.html", "#ffffff"),
+            ("group.html", "#f5f6f8"),
+        ]
+        extracted = []
+        for fname, light_bg in pages:
+            html = load_text(fname)
+            style_pos = html.find("<style>")
+            self.assertGreater(style_pos, 0, f"{fname} missing <style>")
+            head_prefix = html[:style_pos]
+            m = re.search(r'<script nonce="__NONCE__">([\s\S]*?)</script>', head_prefix)
+            self.assertIsNotNone(m, f"{fname} must have an early theme bootstrap <script> before <style>")
+            self.assertIn("color-scheme: dark", html, f"{fname} must declare color-scheme: dark for dark theme")
+            extracted.append({"name": fname, "lightBg": light_bg, "js": m.group(1)})
+
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+const pages = __PAGES__;
+
+function runBoot(js, {hash = '', storedTheme = '', sysDark = false}) {
+  const attrs = {};
+  const style = {};
+  const store = {};
+  if (storedTheme) store.tgWebAppThemeParams = storedTheme;
+  const ctx = {
+    location: {hash},
+    sessionStorage: {
+      getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+      setItem(k, v) { store[k] = String(v); },
+    },
+    matchMedia() { return {matches: sysDark}; },
+    document: {
+      documentElement: {
+        style,
+        setAttribute(k, v) { attrs[k] = String(v); },
+      },
+    },
+    JSON,
+    parseInt,
+    decodeURIComponent,
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(js, ctx);
+  return {attrs, style, store};
+}
+
+for (const p of pages) {
+  // 1) Windows Light OS + Telegram Dark Theme in location.hash -> must immediately paint dark
+  const r1 = runBoot(p.js, {
+    hash: '#tgWebAppData=fake&tgWebAppThemeParams=' + encodeURIComponent(JSON.stringify({bg_color: '#17212b'})),
+    sysDark: false,
+  });
+  assert.strictEqual(r1.attrs['data-theme'], 'dark', p.name + ': expected dark data-theme from hash');
+  assert.strictEqual(r1.style.colorScheme, 'dark', p.name + ': expected dark colorScheme');
+  assert.strictEqual(r1.style.backgroundColor, '#0e0e11', p.name + ': expected dark initial background');
+
+  // 2) sessionStorage fallback (when navigated without hash theme params)
+  const r2 = runBoot(p.js, {
+    hash: '',
+    storedTheme: JSON.stringify({bg_color: '#18222d'}),
+    sysDark: false,
+  });
+  assert.strictEqual(r2.attrs['data-theme'], 'dark', p.name + ': expected dark data-theme from sessionStorage');
+  assert.strictEqual(r2.style.backgroundColor, '#0e0e11', p.name + ': expected dark background from sessionStorage');
+
+  // 3) Telegram Light Theme overrides dark OS
+  const r3 = runBoot(p.js, {
+    hash: '#tgWebAppThemeParams=' + encodeURIComponent(JSON.stringify({bg_color: '#ffffff'})),
+    sysDark: true,
+  });
+  assert.strictEqual(r3.attrs['data-theme'], 'light', p.name + ': expected light data-theme');
+  assert.strictEqual(r3.style.colorScheme, 'light', p.name + ': expected light colorScheme');
+  assert.strictEqual(r3.style.backgroundColor, p.lightBg, p.name + ': expected light background ' + p.lightBg);
+}
+console.log('OK');
+""".replace("__PAGES__", json.dumps(extracted))
+
+        res = subprocess.run(
+            [node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"Theme bootstrap harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         self.assertIn("OK", res.stdout)
 
     async def test_group_meta_persists_in_sqlite_survives_idle_prune_restart_and_revalidates_on_version_change(self):
