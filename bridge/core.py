@@ -145,7 +145,9 @@ from .wechat import (
     QUOTE_ERROR_CODES,
     QUOTED_MEDIA_SEND_KINDS,
     SEND_OK,
+    SYSMSG,
     SYSTEM,
+    SYSTEM_TYPES,
     VIDEO,
     VOICE,
     CursorExpired,
@@ -823,6 +825,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.error("Could not start the Web App server on %s: %s", self.cfg.bridge.web_app_listen, e)
             else:
                 self.web_app.start_background_cache()
+        if self.cfg.bridge.group_system_notices:
+            self._spawn_bg(self.seed_group_snapshots())
         self._trim_idle_memory(min_interval=0.0)
         await asyncio.gather(*tasks)
 
@@ -1165,10 +1169,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     self.web_app.invalidate_contact(None)
                 await self.on_wx_profile_changed(cid)
             elif kind == "group.updated":
-                gid = data.get("groupId")
-                if not gid and self.web_app is not None:
-                    self.web_app.invalidate_group(None)
-                await self.on_wx_profile_changed(gid)
+                await self.on_wx_group_updated(data, event_created_at=event.get("createdAt"))
             elif kind == "thread.updated":
                 if self.web_app is not None:
                     tid = data.get("threadId")
@@ -1243,8 +1244,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
     @staticmethod
     def _is_user_outgoing(msg: dict) -> bool:
-        """True for messages sent by our own account (never WeChat type-10000 system notices)."""
-        return msg.get("direction") == "outgoing" and msg.get("type") != SYSTEM
+        """True for messages sent by our own account (never WeChat type-10000/10002 system notices)."""
+        return msg.get("direction") == "outgoing" and msg.get("type") not in SYSTEM_TYPES
 
     async def on_wx_message(
         self, message_id: str, origin: str | None, *, event_created_at: str | None = None,
@@ -2321,7 +2322,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         return f"<blockquote>{_esc(who + '：' if who else '')}{_esc(_clip_text(_normalize_wx_text(text), 200))}</blockquote>"
 
     async def _msg_header(self, thread: dict, msg: dict) -> str:
-        if msg.get("type") == SYSTEM or is_pat_message(msg):
+        if msg.get("type") in SYSTEM_TYPES or is_pat_message(msg):
             return ""
         if msg.get("direction") == "outgoing":
             return "<b>我</b>（手机端）：\n"
@@ -2769,7 +2770,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         elif is_transfer_message(msg) and self.cfg.bridge.link_card_images:
             media = await self._render_transfer_card_media(msg)
 
-        if is_pat_message(msg):
+        if t == SYSMSG:
+            silent = True
+        elif is_pat_message(msg):
             # Pats never count as unread in WeChat; stay silent unless another user explicitly patted us.
             silent = outgoing or summary.get("targetsSelf") is not True
         elif is_call_record_message(msg):

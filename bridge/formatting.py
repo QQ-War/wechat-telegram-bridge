@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import wave
+import xml.etree.ElementTree as ET
 
 from telethon import Button, errors, types, utils
 
@@ -37,7 +38,7 @@ from .wechat import (
     LOCATION,
     SHORT_VIDEO,
     STICKER,
-    SYSTEM,
+    SYSTEM_TYPES,
     TEXT,
     VIDEO,
     VOICE,
@@ -2893,6 +2894,74 @@ def format_summary_quote(summary: object, *, direction: str | None = None) -> st
     return ""
 
 
+_SYSMSG_ENVELOPE_RE = re.compile(r"^[^\n:<]{1,128}:\n(?=<sysmsg\b)")
+_SYSMSG_TMPL_VAR_RE = re.compile(r"\$([^$\s]{1,64})\$")
+_WX_SYS_INLINE_TAG_RE = re.compile(r"<(a|_wc_custom_link_)\b[^>]*>(.*?)</\1>", re.IGNORECASE | re.DOTALL)
+
+
+def parse_wx_system_text(raw: str | None, *, resolve_name=None) -> str:
+    """Extract human-readable text from WeChat type 10000 / 10002 system notices.
+
+    Handles `<sysmsg type="sysmsgtemplate">` XML (group invites/joins/renames/etc.),
+    silently drops non-displayable internal `<sysmsg>` control envelopes, and strips
+    WeChat inline `<a>` / `<_wc_custom_link_>` markup from plain system notices.
+    """
+    text = str(raw or "").strip()
+    if not text or len(text) > 256 * 1024:
+        return ""
+    text = _SYSMSG_ENVELOPE_RE.sub("", text, count=1).lstrip()
+    low_head = text[:256].lower()
+    if "<!doctype" in low_head or "<!entity" in low_head:
+        return ""
+    if text.startswith("<sysmsg"):
+        try:
+            root = ET.fromstring(text)
+        except ET.ParseError:
+            return ""
+        if root.tag != "sysmsg" or root.attrib.get("type") != "sysmsgtemplate":
+            return ""
+        content_tmpl = root.find(".//content_template")
+        if content_tmpl is None:
+            return ""
+        tmpl = (content_tmpl.findtext("template") or "").strip()
+        plain = (content_tmpl.findtext("plain") or "").strip()
+        if tmpl:
+            links: dict[str, str] = {}
+            link_list = content_tmpl.find("link_list")
+            if link_list is not None:
+                for link in link_list.findall("link"):
+                    lname = (link.attrib.get("name") or "").strip()
+                    if not lname:
+                        continue
+                    mlist = link.find("memberlist")
+                    if mlist is not None:
+                        names: list[str] = []
+                        for member in mlist.findall("member"):
+                            uid = (member.findtext("username") or "").strip()
+                            nick = (member.findtext("nickname") or "").strip()
+                            resolved = ""
+                            if uid and callable(resolve_name):
+                                cand = str(resolve_name(uid) or "").strip()
+                                if cand and cand != uid:
+                                    resolved = cand
+                            label = resolved or nick or uid
+                            if label:
+                                names.append(label)
+                        sep = link.findtext("separator")
+                        links[lname] = (sep if sep is not None and sep != "" else "、").join(names)
+                    else:
+                        title = (link.findtext("title") or "").strip()
+                        links[lname] = title
+            rendered = _SYSMSG_TMPL_VAR_RE.sub(lambda m: links.get(m.group(1), ""), tmpl)
+            rendered = re.sub(r"[ \t]{2,}", " ", rendered).strip()
+            if rendered:
+                return rendered
+        return plain
+    if "<" in text and ("<a" in text.lower() or "<_wc_custom_link_" in text.lower()):
+        text = _WX_SYS_INLINE_TAG_RE.sub(r"\2", text).strip()
+    return text
+
+
 def format_wx_body(msg: dict, *, resolve_name=None, has_video: bool = False) -> str:
     t, body = msg.get("type"), msg.get("body") or ""
     if t == TEXT:
@@ -2902,9 +2971,9 @@ def format_wx_body(msg: dict, *, resolve_name=None, has_video: bool = False) -> 
         if body.strip():
             return _fmt_wx_text(body)
         return "<i>[空白消息]</i>" if body else ""
-    if t == SYSTEM:
-        if body.strip():
-            return f"<i>{_esc(replace_wx_emojis(body))}</i>"
+    if t in SYSTEM_TYPES:
+        if rendered := parse_wx_system_text(body, resolve_name=resolve_name):
+            return f"<i>{_esc(replace_wx_emojis(rendered))}</i>"
         if summary_html := format_wx_summary(
             msg.get("summary"), direction=msg.get("direction"), resolve_name=resolve_name,
         ):

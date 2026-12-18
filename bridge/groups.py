@@ -7,9 +7,11 @@ second change; repeatable settings changes (mute, my name, clear announcement) i
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import io
+import json
 import logging
 import secrets
 
@@ -70,6 +72,18 @@ _SYSTEM_IDS = {
     "newsapp", "qqmail", "qmessage", "@placeholder_foldgroup",
 }
 _GROUP_OPEN_PROMPT = "点击下方按钮在 Mini App 中打开"
+_GROUP_SNAP_PREFIX = "group_snap:"
+_GROUP_NOTICE_MAX_MEMBERS = 500
+_GROUP_NOTICE_MAX_NAMES = 6
+_GROUP_NOTICE_SILENT_SOURCES = frozenset({"native_mutation", "metadata_refresh"})
+_GROUP_NOTICE_SILENT_ORIGINS = frozenset({"contact_sync", "profile_import"})
+
+
+def _format_member_names(ids: list[str], names: dict[str, str], *, max_show: int = _GROUP_NOTICE_MAX_NAMES) -> str:
+    labels = [str(names.get(uid) or uid).strip() or uid for uid in ids]
+    if len(labels) <= max_show:
+        return "、".join(labels)
+    return f"{'、'.join(labels[:max_show])} 等 {len(labels)} 人"
 
 
 def _esc(s) -> str:
@@ -1096,3 +1110,244 @@ class GroupsMixin:
             return
         buttons = None if status == "failed" else [[Button.inline("🔄 再次查看", self._make_ui_token(dict(p)))]]
         await self._edit_ui_msg(event, f"{'⚠️ ' if status == 'failed' else ''}{_esc(what)}：{_esc(detail)}", buttons)
+
+    # --- group system notices from `group.updated` snapshots -------------------------
+    def _group_snap_owner(self) -> str:
+        acc = str(getattr(self.wx, "account", "") or "").strip()
+        wxid = str(getattr(self, "_self_wxid", "") or "").strip()
+        return f"{acc}:{wxid}" if acc else wxid
+
+    def _load_group_snapshot(self, room: str) -> dict | None:
+        raw = self.store.get(f"{_GROUP_SNAP_PREFIX}{room}")
+        if not raw:
+            return None
+        try:
+            snap = json.loads(raw)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(snap, dict):
+            return None
+        owner = self._group_snap_owner()
+        if owner and snap.get("owner") not in ("", owner):
+            return None
+        return snap
+
+    def _save_group_snapshot(
+        self,
+        room: str,
+        *,
+        name: str,
+        members: dict[str, str],
+        in_group: bool = True,
+    ) -> None:
+        payload = {
+            "owner": self._group_snap_owner(),
+            "name": name,
+            "members": members,
+            "inGroup": bool(in_group),
+        }
+        try:
+            self.store.set(f"{_GROUP_SNAP_PREFIX}{room}", json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        except Exception:
+            log.debug("Could not persist group snapshot for %s", room, exc_info=True)
+
+    @staticmethod
+    def _members_dict(raw_members: list[dict] | None) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for m in raw_members or ():
+            if not isinstance(m, dict):
+                continue
+            uid = _member_id(m).strip()
+            if uid:
+                out[uid] = _label(m)
+        return out
+
+    def _record_group_snapshot_if_missing(
+        self,
+        room: str,
+        group: dict | None,
+        members: list[dict] | None,
+    ) -> bool:
+        """Seed a baseline snapshot without extra I/O when a group's roster is already loaded."""
+        if not room or not is_group_id(room) or not self.cfg.bridge.group_system_notices:
+            return False
+        if self._dest_for_thread(room) is None or self._load_group_snapshot(room) is not None:
+            return False
+        mem_map = self._members_dict(members)
+        if not mem_map or len(mem_map) > _GROUP_NOTICE_MAX_MEMBERS:
+            return False
+        g = group if isinstance(group, dict) else {}
+        gname = str(g.get("name") or g.get("displayName") or "").strip()
+        if gname == room:
+            gname = ""
+        self._save_group_snapshot(room, name=gname, members=mem_map, in_group=(g.get("isInGroup") is not False))
+        return True
+
+    async def on_wx_group_updated(self, data: dict, *, event_created_at: str | None = None) -> None:
+        """Sync Telegram title/cache and emit silent group system notices on member/name changes."""
+        gid = str(data.get("groupId") or "").strip()
+        if not gid:
+            if self.web_app is not None:
+                self.web_app.invalidate_group(None)
+            return
+        await self.on_wx_profile_changed(gid)
+        if not self.cfg.bridge.group_system_notices or not self.wx_ready or not is_group_id(gid):
+            return
+        dest = self._dest_for_thread(gid)
+        if dest is None:
+            return
+
+        source = str(data.get("source") or "").strip()
+        origin = str(data.get("origin") or "").strip()
+        silent_only = (
+            source in _GROUP_NOTICE_SILENT_SOURCES
+            or origin in _GROUP_NOTICE_SILENT_ORIGINS
+        )
+        if not silent_only and origin == "catchup":
+            if not self._is_new({}, origin, event_created_at=event_created_at):
+                silent_only = True
+
+        try:
+            g = await self.wx.group(gid)
+        except WeChatError as e:
+            if e.code in ("not_found", "group_contact_unavailable"):
+                g = {"id": gid, "isInGroup": False}
+            else:
+                log.debug("Skipping group.updated diff for %s: %s", gid, e.code)
+                return
+        if not isinstance(g, dict):
+            return
+
+        prev = self._load_group_snapshot(gid)
+        prev_name = str(prev.get("name") or "").strip() if isinstance(prev, dict) else ""
+        prev_members = dict(prev.get("members") or {}) if isinstance(prev, dict) else {}
+        in_group = g.get("isInGroup") is not False
+
+        if not in_group:
+            if isinstance(prev, dict) and prev.get("inGroup", True) and not silent_only:
+                chat_id, topic_id = dest
+                try:
+                    await self.bot.send_message(
+                        chat_id, "<i>🚪 已退出该群聊</i>", parse_mode="html",
+                        silent=True, reply_to=topic_id, link_preview=False,
+                    )
+                except Exception as e:
+                    log.debug("Could not send left-group notice for %s: %s", gid, e)
+            self._save_group_snapshot(gid, name=prev_name, members=prev_members, in_group=False)
+            if self.web_app is not None and hasattr(self.web_app, "mark_group_left"):
+                self.web_app.mark_group_left(gid)
+                if hasattr(self.web_app, "_save_group_meta_snapshot") and hasattr(self.web_app, "_directory_identity"):
+                    await self.web_app._save_group_meta_snapshot(self.web_app._directory_identity())
+            return
+
+        new_name = str(g.get("name") or g.get("displayName") or "").strip()
+        if new_name == gid:
+            new_name = ""
+
+        lines: list[str] = []
+        if prev is not None and not silent_only and prev_name and new_name and new_name != prev_name:
+            lines.append(f"<i>📝 群名称已修改为「{_esc(replace_wx_emojis(new_name))}」</i>")
+
+        members_refreshed = data.get("membersRefreshed")
+        want_members = (
+            prev is None
+            or not prev_members
+            or members_refreshed is True
+            or (members_refreshed is None and source in ("remote_sync", "remote_sync_refresh", "native_mutation"))
+        )
+        mcount = g.get("memberCount")
+        if isinstance(mcount, int) and mcount > _GROUP_NOTICE_MAX_MEMBERS:
+            want_members = False
+
+        next_members = prev_members
+        if want_members:
+            try:
+                raw_members = await self.wx.group_members(gid)
+            except WeChatError as e:
+                log.debug("Could not fetch members for group.updated diff of %s: %s", gid, e.code)
+                raw_members = []
+            cur_members = self._members_dict(raw_members)
+            if cur_members and len(cur_members) <= _GROUP_NOTICE_MAX_MEMBERS:
+                next_members = cur_members
+                if prev is not None and prev_members and not silent_only:
+                    self_id = str(getattr(self, "_self_wxid", "") or "").strip()
+                    joined = [uid for uid in cur_members if uid not in prev_members and uid != self_id]
+                    left = [uid for uid in prev_members if uid not in cur_members and uid != self_id]
+                    if joined:
+                        names_s = _format_member_names(joined, cur_members)
+                        lines.append(f"<i>👥 {_esc(replace_wx_emojis(names_s))} 加入了群聊</i>")
+                    if left:
+                        names_s = _format_member_names(left, prev_members)
+                        lines.append(f"<i>👥 {_esc(replace_wx_emojis(names_s))} 离开了群聊</i>")
+
+        self._save_group_snapshot(gid, name=new_name or prev_name, members=next_members, in_group=True)
+
+        if lines:
+            chat_id, topic_id = dest
+            try:
+                await self.bot.send_message(
+                    chat_id, "\n".join(lines), parse_mode="html",
+                    silent=True, reply_to=topic_id, link_preview=False,
+                )
+            except Exception as e:
+                log.debug("Could not send group system notice for %s: %s", gid, e)
+
+    async def seed_group_snapshots(self) -> int:
+        """Silently build baseline snapshots for bridged groups that do not have one yet."""
+        if not self.cfg.bridge.group_system_notices or not self.wx_ready:
+            return 0
+        rooms: list[str] = []
+        seen: set[str] = set()
+        for wx_id, _, _ in self.store.list_threads():
+            if is_group_id(wx_id) and wx_id not in seen:
+                seen.add(wx_id)
+                rooms.append(wx_id)
+        for wx_id, _, _, _ in self.store.list_topic_groups():
+            if is_group_id(wx_id) and wx_id not in seen:
+                seen.add(wx_id)
+                rooms.append(wx_id)
+        for fc in self._active_forums():
+            for wx_id, _, _, _ in self.store.list_topics(fc):
+                if is_group_id(wx_id) and wx_id not in seen:
+                    seen.add(wx_id)
+                    rooms.append(wx_id)
+        targets = [r for r in rooms if self._load_group_snapshot(r) is None]
+        if not targets:
+            return 0
+
+        sem = asyncio.Semaphore(2)
+        seeded = 0
+
+        async def _seed_one(room: str) -> bool:
+            async with sem:
+                if not self.wx_ready:
+                    return False
+                try:
+                    g = await self.wx.group(room)
+                except WeChatError:
+                    return False
+                if not isinstance(g, dict) or g.get("isInGroup") is False:
+                    return False
+                mcount = g.get("memberCount")
+                if isinstance(mcount, int) and mcount > _GROUP_NOTICE_MAX_MEMBERS:
+                    return False
+                try:
+                    raw_members = await self.wx.group_members(room)
+                except WeChatError:
+                    return False
+                mem_map = self._members_dict(raw_members)
+                if not mem_map or len(mem_map) > _GROUP_NOTICE_MAX_MEMBERS:
+                    return False
+                gname = str(g.get("name") or g.get("displayName") or "").strip()
+                if gname == room:
+                    gname = ""
+                self._save_group_snapshot(room, name=gname, members=mem_map, in_group=True)
+                return True
+
+        for i in range(0, len(targets), 10):
+            batch = targets[i : i + 10]
+            results = await asyncio.gather(*(_seed_one(r) for r in batch))
+            seeded += sum(1 for ok in results if ok)
+            if i + 10 < len(targets):
+                await asyncio.sleep(0.05)
+        return seeded

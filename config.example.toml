@@ -105,6 +105,8 @@ links_in_app = true
 friend_requests = true
 # 把朋友圈实时互动通知（点赞、评论、回复、@提醒）推送到与机器人的私聊（环境变量 MOMENT_NOTIFICATIONS，需 agent-wechat >= 4.4.0）
 moment_notifications = true
+# 在已桥接的 Telegram 群聊/话题中静音提示微信群成员加入、离开、群名变更等群系统通知（环境变量 GROUP_SYSTEM_NOTICES）
+group_system_notices = true
 # 将 Telegram 中的「正在输入 / 正在录制语音」状态同步到微信 1:1 私聊（环境变量 TYPING_INDICATOR，需 MTProto 模式且 agent-wechat >= 4.8.0）
 typing_indicator = true
 # 微信备注 / 群名变化后自动更新 Telegram 群或话题标题（关闭后可在群里发 /rename 手动同步）

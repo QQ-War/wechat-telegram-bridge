@@ -235,6 +235,8 @@ class GroupsWebMixin:
                 # Backfill lightweight directory group metadata so large-directory summary entries stay up to date
                 if hasattr(self, "_seed_group_meta_from_detail"):
                     self._seed_group_meta_from_detail(room, g_copy, now_g)
+                if not unavail and m_raw and hasattr(self.bridge, "_record_group_snapshot_if_missing"):
+                    self.bridge._record_group_snapshot_if_missing(room, g_copy, m_raw)
                 return entry
 
             task = asyncio.create_task(_fetch())
