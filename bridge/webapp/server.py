@@ -156,8 +156,12 @@ class WebApp(
         self._avatar_missing: OrderedDict[str, float] = OrderedDict()
         self._avatar_versions: dict[str, int] = {}
         self._avatar_global_version: int = 0
-        self._avatar_fetches: dict[tuple[str, str, bool], asyncio.Task] = {}
+        self._avatar_fetches: dict[tuple[str, str, bool, bool], asyncio.Task] = {}
         self._avatar_slots = asyncio.Semaphore(8)
+        self._avatar_refresh_slots = asyncio.Semaphore(2)
+        self._dir_avatar_refresh_gen: int = 0
+        self._dir_avatar_refresh_until: float = 0.0
+        self._dir_avatar_refreshed: set[str] = set()
         self._openim_discover_sem = asyncio.Semaphore(2)
         self._openim_rooms: OrderedDict[str, list[str]] = OrderedDict()
         self._openim_rooms_missing: OrderedDict[str, float] = OrderedDict()
@@ -587,6 +591,8 @@ class WebApp(
         self._clear_avatar_cache()
         self._avatar_missing.clear()
         self._openim_rooms_missing.clear()
+        self._dir_avatar_refresh_until = 0.0
+        self._dir_avatar_refreshed.clear()
         self._bump_avatar_version(None)
         self._directory_preview = None
         if self._directory_job is not None:

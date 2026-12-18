@@ -2422,6 +2422,84 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             after_tg_leave = await r.json()
         self.assertNotIn(ROOM_SAVED, {g["id"] for g in after_tg_leave["groups"]})
 
+    async def test_directory_sync_and_contact_refresh_fetch_latest_friend_avatars(self):
+        from tests.fakes import _png
+
+        old_av = _png(color=(10, 20, 30))
+        new_av = _png(color=(220, 40, 40))
+        new_av_missing = _png(color=(40, 180, 90))
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # FRIEND_A already has a stale cached avatar in daemon; FRIEND_C has none cached yet
+        self.daemon.avatar_bytes[FRIEND_A] = old_av
+        self.daemon.avatar_latest_bytes[FRIEND_A] = new_av
+        self.daemon.avatar_latest_bytes[FRIEND_C] = new_av_missing
+
+        # 1) Normal directory load stays cache-only (no POST /avatars/.../refresh; returns old avatar / 204)
+        self.daemon.avatar_refresh_requests.clear()
+        async with self.http.post(f"{self.base}/directory/main/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            initial = await r.json()
+        by_id = {f["id"]: f for f in initial["friends"]}
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{by_id[FRIEND_A]['avatarUrl']}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), old_av)
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{by_id[FRIEND_C]['avatarUrl']}") as r:
+            self.assertEqual(r.status, 204)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
+
+        # 2) Explicit directory sync_contacts enables one-shot on-demand avatar refresh for visible requested contacts
+        async with self.http.post(
+            f"{self.base}/directory/main/data",
+            json={"initData": owner_init, "action": "sync_contacts"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            synced = await r.json()
+        synced_by_id = {f["id"]: f for f in synced["friends"]}
+        self.assertIn("rg=", synced_by_id[FRIEND_A]["avatarUrl"])
+
+        # Visible requested contacts get refreshed to latest bytes (both stale-cached FRIEND_A and previously-missing FRIEND_C)
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{synced_by_id[FRIEND_A]['avatarUrl']}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), new_av)
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{synced_by_id[FRIEND_C]['avatarUrl']}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), new_av_missing)
+        # Unrequested friends (e.g. FRIEND_L) were NOT proactively spammed with refresh calls
+        refreshed_uids = [u for u, _ in self.daemon.avatar_refresh_requests]
+        self.assertEqual(refreshed_uids, [FRIEND_A, FRIEND_C])
+
+        # Re-requesting the same refresh URL does NOT re-trigger POST /avatars/{id}/refresh (deduped per sync)
+        self.daemon.avatar_refresh_requests.clear()
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{synced_by_id[FRIEND_A]['avatarUrl']}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), new_av)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
+
+        # Group avatar URLs stay cache-only even after sync_contacts
+        synced_groups = {g["id"]: g for g in synced["groups"]}
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{synced_groups[ROOM_SAVED]['avatarUrl']}") as r:
+            self.assertEqual(r.status, 200)
+        self.assertEqual(self.daemon.avatar_refresh_requests, [])
+
+        # 3) Contact Profile Mini App refresh forces avatar refresh too
+        newer_av = _png(color=(90, 90, 230))
+        self.daemon.avatar_latest_bytes[FRIEND_L] = newer_av
+        self.daemon.avatar_bytes[FRIEND_L] = old_av
+        self.daemon.avatar_refresh_requests.clear()
+        contact_link = self.b.web_app.contact_link(FRIEND_L, signed=True)
+        contact_eid = contact_link.split("/contact/", 1)[1].split("?", 1)[0]
+        async with self.http.post(
+            f"{self.base}/contact/{contact_eid}/data",
+            json={"initData": owner_init, "refresh": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            ct_data = await r.json()
+        self.assertIn(FRIEND_L, [u for u, _ in self.daemon.avatar_refresh_requests])
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{ct_data['contact']['avatarUrl']}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), newer_av)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,8 @@ _DIRECTORY_CACHE_TTL = 300.0
 _DIRECTORY_CACHE_SOFT_TTL = 60.0
 _DIRECTORY_TICKET_BUCKET_SECS = 600
 _DIRECTORY_TICKET_MIN_REMAIN = 600.0
+_DIR_AVATAR_REFRESH_WINDOW = 120.0
+_DIR_AVATAR_REFRESH_MAX = 80
 _DIRECTORY_DISK_KEY = "directory:v1"
 _DIRECTORY_DISK_FRESH_TTL = 120.0
 _DIRECTORY_DISK_STALE_TTL = 7 * 24 * 3600.0
@@ -1700,7 +1702,14 @@ class DirectoryWebMixin:
                 }
         return {"pending": True}
 
-    def _materialize_directory_state(self, snap: dict, eid: str, ticket: str) -> dict:
+    def _materialize_directory_state(
+        self,
+        snap: dict,
+        eid: str,
+        ticket: str,
+        *,
+        avatar_refresh_gen: int = 0,
+    ) -> dict:
         """Stamp fresh per-request ticket avatar URLs and live `hasChat` flags onto a cached snapshot."""
         allowed = snap.get("allowedUids")
         if allowed:
@@ -1709,28 +1718,32 @@ class DirectoryWebMixin:
         t_q = quote(ticket, safe="")
         av_prefix = f"{self.prefix}/directory/{quote(eid)}/avatar/"
 
-        def _stamp(items: list[dict]) -> list[dict]:
+        def _stamp(items: list[dict], *, allow_refresh: bool = False) -> list[dict]:
             out: list[dict] = []
             for it in items:
                 cid = it["id"]
                 row = dict(it)
-                row["avatarUrl"] = self._append_avatar_ver(
+                av_url = self._append_avatar_ver(
                     f"{av_prefix}{quote(cid, safe='')}?ticket={t_q}",
                     cid,
                 )
+                if allow_refresh and avatar_refresh_gen > 0 and not is_group_id(cid):
+                    av_url = f"{av_url}&rg={avatar_refresh_gen}"
+                row["avatarUrl"] = av_url
                 row["hasChat"] = dest_for(cid) is not None
                 out.append(row)
             return out
 
+        want_refresh = avatar_refresh_gen > 0
         return {
-            "friends": _stamp(snap["friends"]),
-            "groups": _stamp(snap["groups"]),
+            "friends": _stamp(snap["friends"], allow_refresh=want_refresh),
+            "groups": _stamp(snap["groups"], allow_refresh=False),
             "summaryGroups": bool(snap.get("summaryGroups")),
             "labels": [dict(lb) for lb in snap["labels"]],
             "labelsRefreshPending": snap["labelsRefreshPending"],
-            "officialAccounts": _stamp(snap["officialAccounts"]),
-            "wecom": _stamp(snap["wecom"]),
-            "blocked": _stamp(snap.get("blocked") or []),
+            "officialAccounts": _stamp(snap["officialAccounts"], allow_refresh=want_refresh),
+            "wecom": _stamp(snap["wecom"], allow_refresh=want_refresh),
+            "blocked": _stamp(snap.get("blocked") or [], allow_refresh=want_refresh),
             "counts": dict(snap["counts"]),
         }
 
@@ -1741,9 +1754,10 @@ class DirectoryWebMixin:
         *,
         force: bool = False,
         refresh_groups: bool = False,
+        avatar_refresh_gen: int = 0,
     ) -> dict:
         snap = await self._fetch_directory_raw(force=force, refresh_groups=refresh_groups)
-        return self._materialize_directory_state(snap, eid, ticket)
+        return self._materialize_directory_state(snap, eid, ticket, avatar_refresh_gen=avatar_refresh_gen)
 
     # ------------------------------------------------------------------ HTTP endpoints
     async def _directory_avatar(self, request: web.Request) -> web.Response:
@@ -1756,7 +1770,21 @@ class DirectoryWebMixin:
             return web.Response(status=403, text="forbidden")
         if not self._is_directory_uid_allowed(eid, uid):
             return web.Response(status=403, text="forbidden")
-        got = await self._get_history_avatar(uid, cache_only=True)
+        rg = (request.query.get("rg") or "").strip()
+        want_refresh = (
+            rg.isdigit()
+            and self._dir_avatar_refresh_gen > 0
+            and int(rg) == self._dir_avatar_refresh_gen
+            and time.monotonic() < self._dir_avatar_refresh_until
+            and not is_group_id(uid)
+            and uid not in self._dir_avatar_refreshed
+            and len(self._dir_avatar_refreshed) < _DIR_AVATAR_REFRESH_MAX
+        )
+        if want_refresh:
+            self._dir_avatar_refreshed.add(uid)
+            got = await self._get_history_avatar(uid, force_refresh=True)
+        else:
+            got = await self._get_history_avatar(uid, cache_only=True)
         if got is None:
             return web.Response(status=204, headers={"Cache-Control": "no-store"})
         raw, content_type = got
@@ -2114,7 +2142,13 @@ class DirectoryWebMixin:
                 self.bridge._contact_name_cache.clear()
                 self.bridge.names.clear()
                 self.invalidate_all_caches()
-                state = await self._build_directory_state(eid, ticket, force=True, refresh_groups=True)
+                self._dir_avatar_refresh_gen += 1
+                self._dir_avatar_refresh_until = time.monotonic() + _DIR_AVATAR_REFRESH_WINDOW
+                self._dir_avatar_refreshed.clear()
+                state = await self._build_directory_state(
+                    eid, ticket, force=True, refresh_groups=True,
+                    avatar_refresh_gen=self._dir_avatar_refresh_gen,
+                )
                 complete = bool(result.get("complete") or not result.get("resumeAvailable"))
                 msg = "已从微信同步通讯录" if complete else "已同步一批联系人，可再次点击刷新继续同步"
                 return await self._directory_json_response(

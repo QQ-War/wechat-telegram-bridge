@@ -1850,13 +1850,17 @@ class WeChatClient:
 
     async def fetch_avatar(self, username: str, wait: float = 60.0,
                            retry_delays: tuple[float, ...] = (1, 2, 4),
-                           *, room_id: str | None = None) -> tuple[bytes | None, str]:
+                           *, room_id: str | None = None,
+                           force_refresh: bool = False) -> tuple[bytes | None, str]:
         """(avatar, "") — or (None, why not). The daemon only caches avatars it has seen, so ask WeChat first.
+
+        When `force_refresh=True`, bypass the daemon's cached avatar and call `POST /avatars/{id}/refresh`
+        to download the latest avatar from WeChat (falling back to any existing cached avatar if refresh fails).
 
         For Enterprise WeChat (`@openim`) group members, supplying `room_id` (`@chatroom` or `@im.chatroom`)
         passes `{"roomId": room_id}` so WeChat's `getopenimcontact` CGI can resolve non-friend group members.
         """
-        if data := await self.avatar(username):
+        if not force_refresh and (data := await self.avatar(username)):
             return data, ""
         payload: dict[str, Any] = {}
         if room_id and is_group_id(room_id) and username.endswith("@openim"):
@@ -1868,8 +1872,12 @@ class WeChatClient:
                 try:
                     op = await self._req("POST", self._a(f"avatars/{_id(username)}/refresh"), json={})
                 except WeChatError as e2:
+                    if force_refresh and (fallback := await self.avatar(username)):
+                        return fallback, ""
                     return None, f"refresh refused: {e2.code}"
             else:
+                if force_refresh and (fallback := await self.avatar(username)):
+                    return fallback, ""
                 return None, f"refresh refused: {e.code}"
         loop = asyncio.get_running_loop()
         deadline = loop.time() + wait
@@ -1879,9 +1887,16 @@ class WeChatClient:
                 await asyncio.sleep(self._avatar_poll_interval)
             else:
                 await asyncio.sleep(0)
-            op = await self.operation(op["id"])
+            try:
+                op = await self.operation(op["id"])
+            except WeChatError as e:
+                if force_refresh and (fallback := await self.avatar(username)):
+                    return fallback, ""
+                return None, f"refresh poll failed: {e.code}"
         state = op.get("state")
         if state != "succeeded":
+            if force_refresh and (fallback := await self.avatar(username)):
+                return fallback, ""
             result = op.get("result") or {}
             code = result.get("code") if isinstance(result, dict) else None
             return None, f"refresh {state or 'unknown'}: {code or result or 'no details'}"
