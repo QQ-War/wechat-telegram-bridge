@@ -118,7 +118,7 @@ class ContactsWebMixin:
             return None if (not uid or is_group_id(uid)) else (uid, tab)
         return None
 
-    def _contact_shell(self, eid: str, *, sig: str = "") -> web.Response:
+    def _contact_shell(self, eid: str, *, sig: str = "", embedded: bool = False) -> web.Response:
         resolved = self._resolve_contact_entry(eid)
         safe_eid = eid if resolved is not None else ""
         init_tab = resolved[1] if resolved is not None else ""
@@ -129,11 +129,15 @@ class ContactsWebMixin:
                 "eid": safe_eid,
                 "sig": sig,
                 "initialTab": init_tab,
+                "embedded": embedded,
             },
         )
 
     async def _contact_page(self, request: web.Request) -> web.Response:
-        return self._contact_shell(request.match_info["eid"], sig=request.query.get("sig", ""))
+        return self._contact_shell(
+            request.match_info["eid"], sig=request.query.get("sig", ""),
+            embedded=request.query.get("embedded") == "1",
+        )
 
     def _authorize_contact(
         self, eid: str, *, init_data: str = "", ticket: str = "", sig: str = "",
