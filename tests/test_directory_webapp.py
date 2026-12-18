@@ -2627,7 +2627,9 @@ async function runDirectoryScenario(dirJs) {
     'Dirty close must silently refresh directory',
   );
 
-  // 5) contact_profile_navigate performs top-level navigation only for same-origin URLs
+  // 5) contact_profile_navigate performs top-level navigation only for same-origin URLs,
+  //    keeps the profile overlay mounted while navigating (no directory flash), and cleans up on bfcache pageshow
+  scrolledY = 420;
   const rows3 = findAll(byId.main, '[data-open-uid]');
   rows3[0].dispatchEvent('click');
   await flushMicrotasks();
@@ -2641,14 +2643,69 @@ async function runDirectoryScenario(dirJs) {
   }));
   assert.strictEqual(navigatedHref, null, 'Cross-origin navigation request must be ignored');
 
+  // 5a) Moments navigation (keepBack: true) must NOT hide/destroy contact overlay before navigation completes
+  scrolledY = 0; // simulate browser altering scrollY while body.modal-open locks scroll
+  storage.removeItem('wxMiniAppBackStack');
+  storage.removeItem('wxDirReturnState:main');
   (winListeners.message || []).forEach(fn => fn({
     source: frame3.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_navigate', eventData: {url: '/wxcall/?tgWebAppStartParam=m_a_wxid_anna&back=1', keepBack: true}}),
+  }));
+  assert(
+    navigatedHref && navigatedHref.startsWith('https://example.com/wxcall/?tgWebAppStartParam=m_a_wxid_anna&back=1#tgWebAppData=fake'),
+    'Expected top-level navigation for Moments page, got: ' + navigatedHref,
+  );
+  assert.strictEqual(layer.hidden, false, 'Expected profile overlay to stay visible during top-level navigation (no directory flash)');
+  assert.strictEqual(findOne(layer, 'iframe'), frame3, 'Expected profile iframe to stay mounted during top-level navigation');
+  assert.strictEqual(body.classList.contains('modal-open'), true, 'Expected body.modal-open to remain set during top-level navigation');
+  const savedRet = JSON.parse(storage.getItem('wxDirReturnState:main') || 'null');
+  assert(savedRet && savedRet.scrollY === 420, 'Expected saved return state to preserve pre-overlay scrollY=420, got: ' + JSON.stringify(savedRet));
+  const backStack1 = JSON.parse(storage.getItem('wxMiniAppBackStack') || '[]');
+  assert.strictEqual(backStack1.length, 1, 'Expected one cross-page back entry pushed');
+
+  // Duplicate navigate message while navigation is already in flight must be ignored
+  navigatedHref = null;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame3.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_navigate', eventData: {url: '/wxcall/?tgWebAppStartParam=m_a_wxid_anna&back=1', keepBack: true}}),
+  }));
+  assert.strictEqual(navigatedHref, null, 'Duplicate contact_profile_navigate while navigating must be ignored');
+  assert.strictEqual(JSON.parse(storage.getItem('wxMiniAppBackStack') || '[]').length, 1, 'Duplicate navigate must not push twice to back stack');
+
+  // 5b) Returning via bfcache (pageshow persisted=true) closes overlay, restores scroll, and clears stale return state
+  loc._href = 'https://example.com/wxcall/?tgWebAppStartParam=d_main#tgWebAppData=fake&tgWebAppVersion=7.0';
+  (winListeners.pageshow || []).forEach(fn => fn({persisted: true}));
+  await flushMicrotasks();
+  assert.strictEqual(layer.hidden, true, 'Expected bfcache pageshow to hide contact overlay');
+  assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected bfcache pageshow to remove contact iframe');
+  assert.strictEqual(body.classList.contains('modal-open'), false, 'Expected bfcache pageshow to unlock body scroll');
+  assert.strictEqual(scrolledY, 420, 'Expected bfcache pageshow to restore directory scroll position');
+  assert.strictEqual(storage.getItem('wxDirReturnState:main'), null, 'Expected bfcache pageshow to clear return state');
+
+  // 5c) Call navigation (keepBack: false) also keeps overlay mounted while navigating and hides TG back button
+  const rows4 = findAll(byId.main, '[data-open-uid]');
+  rows4[0].dispatchEvent('click');
+  await flushMicrotasks();
+  const frame4 = findOne(layer, 'iframe');
+  frame4.dispatchEvent('load');
+  navigatedHref = null;
+  tgPosted.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame4.contentWindow,
     origin: 'https://example.com',
     data: JSON.stringify({eventType: 'contact_profile_navigate', eventData: {url: '/wxcall/call/tok123?h=abc', keepBack: false}}),
   }));
   assert(
     navigatedHref && navigatedHref.startsWith('https://example.com/wxcall/call/tok123?h=abc'),
     'Expected top-level navigation for call page, got: ' + navigatedHref,
+  );
+  assert.strictEqual(layer.hidden, false, 'Expected profile overlay to stay visible during call navigation');
+  assert.strictEqual(findOne(layer, 'iframe'), frame4, 'Expected profile iframe to stay mounted during call navigation');
+  assert(
+    tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === false),
+    'Expected TG back button hidden on keepBack=false navigation',
   );
 }
 

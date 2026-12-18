@@ -1542,6 +1542,7 @@
   var contactProfileOpen = false;
   var contactProfileReady = false;
   var contactProfileDirty = false;
+  var contactProfileNavigating = false;
   var contactProfileScrollY = 0;
   var pendingSilentRefresh = false;
 
@@ -2172,7 +2173,7 @@
     }
   }
 
-  function saveReturnState() {
+  function saveReturnState(scrollYOverride) {
     flushCachedDir();
     flushWarmAvatars();
     try {
@@ -2180,7 +2181,7 @@
         view: state.view,
         groupTab: state.groupTab,
         activeLabelId: state.activeLabelId,
-        scrollY: window.scrollY || 0,
+        scrollY: typeof scrollYOverride === 'number' ? scrollYOverride : (window.scrollY || 0),
         ts: Date.now()
       }));
     } catch (e) {}
@@ -2236,6 +2237,7 @@
     contactProfileOpen = true;
     contactProfileReady = false;
     contactProfileDirty = false;
+    contactProfileNavigating = false;
     var frame = document.createElement('iframe');
     frame.className = 'contact-profile-frame';
     frame.title = '联系人资料';
@@ -2260,6 +2262,7 @@
     contactProfileOpen = false;
     contactProfileReady = false;
     contactProfileDirty = false;
+    contactProfileNavigating = false;
     if (contactProfileLayer) contactProfileLayer.hidden = true;
     destroyContactProfileFrame();
     syncBodyScrollLock();
@@ -2272,26 +2275,23 @@
   }
 
   function navigateTopFromContactProfile(url, keepBack) {
+    if (contactProfileNavigating) return;
     var target;
     try { target = new URL(url, location.href); } catch (e) { return; }
     if (target.origin !== location.origin) return;
     if (inTg && !target.hash) target.hash = location.hash;
+    contactProfileNavigating = true;
     var wasDirty = contactProfileDirty;
     var savedY = contactProfileScrollY;
-    contactProfileOpen = false;
-    contactProfileReady = false;
-    contactProfileDirty = false;
-    if (contactProfileLayer) contactProfileLayer.hidden = true;
-    destroyContactProfileFrame();
-    syncBodyScrollLock();
-    if ((window.scrollY || 0) !== savedY) window.scrollTo(0, savedY);
+    // Keep the contact profile overlay mounted while top-level navigation loads
+    // so the underlying directory page never flashes before the destination paints.
     if (keepBack) {
       if (wasDirty) {
         if (cacheWriteTimer) { clearTimeout(cacheWriteTimer); cacheWriteTimer = null; }
         pendingCacheSnap = null;
         try { sessionStorage.removeItem(DIR_CACHE_KEY); } catch (e) {}
       }
-      saveReturnState();
+      saveReturnState(savedY);
       pushCrossPageBack();
     } else if (inTg) {
       postTg('web_app_setup_back_button', {is_visible: false});
@@ -5034,7 +5034,9 @@
   }
 
   window.addEventListener('pageshow', function (ev) {
+    contactProfileNavigating = false;
     if (ev.persisted) {
+      popReturnState();
       if (contactProfileOpen) closeContactProfileInPlace();
       var showBack = !state.loading && !state.error && state.view !== 'main';
       syncTgChrome(false, showBack, true);
