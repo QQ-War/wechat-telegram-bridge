@@ -2152,6 +2152,703 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("u_huge", app._avatar_cache)
             self.assertEqual(app._avatar_cache_bytes, 1000)
 
+    async def test_directory_frame_csp_and_contact_embedded_shell_flag(self):
+        from bridge.webapp.auth import make_contact_sig, make_directory_sig
+
+        # 1) Directory shells permit same-origin frames
+        dir_sig = make_directory_sig("main", self.bot_token)
+        for path in (
+            f"{self.base}/?tgWebAppStartParam=d_main",
+            f"{self.base}/directory/main?sig={dir_sig}",
+        ):
+            async with self.http.get(path) as r:
+                self.assertEqual(r.status, 200)
+                self.assertIn("frame-src 'self';", r.headers.get("Content-Security-Policy", ""))
+
+        # 2) Contact shells never permit framing other pages and only set embedded=true when ?embedded=1
+        eid = f"u_{FRIEND_A}"
+        csig = make_contact_sig(eid, self.bot_token)
+        for path, want_embedded in (
+            (f"{self.base}/?tgWebAppStartParam=c_{eid}", False),
+            (f"{self.base}/?tgWebAppStartParam=c_{eid}&embedded=1", True),
+            (f"{self.base}/contact/{eid}?sig={csig}", False),
+            (f"{self.base}/contact/{eid}?sig={csig}&embedded=1", True),
+            (f"{self.base}/contact/{eid}?sig={csig}&embedded=0", False),
+        ):
+            async with self.http.get(path) as r:
+                self.assertEqual(r.status, 200)
+                csp = r.headers.get("Content-Security-Policy", "")
+                self.assertNotIn("frame-src", csp)
+                body = await r.text()
+                expected = '"embedded": true' if want_embedded else '"embedded": false'
+                self.assertIn(expected, body)
+
+    def test_embedded_contact_profile_relay_lifecycle_in_node(self):
+        import re
+        import shutil
+        import subprocess
+        from bridge.web import load_text
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        dir_html = load_text("directory.html")
+        contact_html = load_text("contact.html")
+        dir_script = re.search(r"<script\b[^>]*>([\s\S]*?)</script>", dir_html)
+        contact_script = re.search(r"<script\b[^>]*>([\s\S]*?)</script>", contact_html)
+        self.assertIsNotNone(dir_script)
+        self.assertIsNotNone(contact_script)
+
+        dir_js = dir_script.group(1).replace(
+            "__CFG__",
+            json.dumps({"base": "/wxcall", "eid": "main", "sig": "", "initialTab": "main"}),
+        )
+        contact_js = contact_script.group(1).replace(
+            "__CFG__",
+            json.dumps({"base": "/wxcall", "eid": "u_wxid_anna", "sig": "", "initialTab": "", "embedded": True}),
+        )
+
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add(...xs) { xs.forEach(x => s.add(x)); },
+    remove(...xs) { xs.forEach(x => s.delete(x)); },
+    toggle(x, f) { if (f === undefined) { if (s.has(x)) s.delete(x); else s.add(x); } else if (f) s.add(x); else s.delete(x); },
+    contains(x) { return s.has(x); },
+  };
+}
+
+function makeEl(tag, id) {
+  const listeners = {};
+  const el = {
+    tagName: String(tag || 'DIV').toUpperCase(),
+    id: id || '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    value: '',
+    type: '',
+    title: '',
+    style: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    classList: makeClassList(),
+    _text: '',
+    _src: '',
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v == null ? '' : v); if (this._text === '') this.children = []; },
+    set innerHTML(v) { this._innerHTML = String(v == null ? '' : v); },
+    get innerHTML() { return this._innerHTML || ''; },
+    get firstChild() { return this.children[0] || null; },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const i = this.parentNode.children.indexOf(this);
+      return i >= 0 ? (this.parentNode.children[i + 1] || null) : null;
+    },
+    get src() { return this._src; },
+    set src(v) {
+      this._src = String(v);
+      if (this.tagName === 'IFRAME' && this.parentNode) {
+        this._srcMutationsWhileAttached = (this._srcMutationsWhileAttached || 0) + 1;
+      }
+    },
+    appendChild(ch) {
+      if (!ch) return ch;
+      if (ch.isFragment) {
+        ch.children.forEach(c => this.appendChild(c));
+        ch.children = [];
+        return ch;
+      }
+      ch.parentNode = this;
+      this.children.push(ch);
+      if (ch.tagName === 'IFRAME' && !ch.contentWindow) {
+        const frameMsgs = [];
+        ch._received = frameMsgs;
+        ch.contentWindow = {
+          postMessage(data, origin) { frameMsgs.push({data, origin}); },
+        };
+      }
+      return ch;
+    },
+    insertBefore(ch, ref) {
+      if (!ref) return this.appendChild(ch);
+      const idx = this.children.indexOf(ref);
+      ch.parentNode = this;
+      if (idx >= 0) this.children.splice(idx, 0, ch);
+      else this.children.push(ch);
+      return ch;
+    },
+    removeChild(ch) {
+      const idx = this.children.indexOf(ch);
+      if (idx >= 0) this.children.splice(idx, 1);
+      ch.parentNode = null;
+      return ch;
+    },
+    remove() { if (this.parentNode) this.parentNode.removeChild(this); },
+    setAttribute(k, v) { this['attr_' + k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this, 'attr_' + k) ? this['attr_' + k] : null; },
+    removeAttribute(k) { delete this['attr_' + k]; },
+    contains(node) {
+      let cur = node;
+      while (cur) { if (cur === this) return true; cur = cur.parentNode; }
+      return false;
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchesSel(cur, sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    removeEventListener(type, fn) {
+      listeners[type] = (listeners[type] || []).filter(f => f !== fn);
+    },
+    dispatchEvent(type, ev) {
+      const eventObj = Object.assign({target: this, preventDefault() {}, stopPropagation() {}}, ev || {});
+      let cur = this;
+      while (cur) {
+        (cur._listeners[type] || []).slice().forEach(fn => fn(eventObj));
+        cur = cur.parentNode;
+      }
+    },
+    _listeners: listeners,
+    querySelector(sel) { return findOne(this, sel); },
+    querySelectorAll(sel) { return findAll(this, sel); },
+    getBoundingClientRect() { return {top: 0, left: 0, width: 390, height: 844, bottom: 844, right: 390}; },
+    focus() {},
+    select() {},
+    scrollIntoView() {},
+  };
+  return el;
+}
+
+function matchesSel(el, sel) {
+  if (!el || !sel) return false;
+  if (sel.startsWith('[') && sel.endsWith(']')) return el.getAttribute && el.getAttribute(sel.slice(1, -1)) !== null;
+  if (sel.startsWith('.')) return (' ' + (el.className || '') + ' ').includes(' ' + sel.slice(1) + ' ');
+  if (sel.startsWith('#')) return el.id === sel.slice(1);
+  return el.tagName === sel.toUpperCase();
+}
+function findAll(root, sel, out = []) {
+  for (const ch of (root.children || [])) {
+    if (matchesSel(ch, sel)) out.push(ch);
+    findAll(ch, sel, out);
+  }
+  return out;
+}
+function findOne(root, sel) {
+  const all = findAll(root, sel);
+  return all[0] || null;
+}
+
+function makeStorage() {
+  const m = new Map();
+  return {
+    get length() { return m.size; },
+    key(i) { return Array.from(m.keys())[i] || null; },
+    getItem(k) { return m.has(k) ? m.get(k) : null; },
+    setItem(k, v) { m.set(String(k), String(v)); },
+    removeItem(k) { m.delete(String(k)); },
+    _dump() { return Object.fromEntries(m.entries()); },
+  };
+}
+
+async function flushMicrotasks(rounds = 8) {
+  for (let i = 0; i < rounds; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+async function runDirectoryScenario(dirJs) {
+  const tgPosted = [];
+  const winListeners = {};
+  const docListeners = {};
+  const storage = makeStorage();
+  const byId = {};
+  const body = makeEl('body');
+  ['viewStage', 'edgeBackPill', 'main', 'azRail', 'azHud', 'modalMask', 'modalSheet', 'toast'].forEach(id => {
+    const el = makeEl('div', id);
+    if (id === 'modalMask' || id === 'toast' || id === 'azRail' || id === 'azHud') el.hidden = true;
+    byId[id] = el;
+    body.appendChild(el);
+  });
+
+  const apiCalls = [];
+  let scrolledY = 420;
+  let navigatedHref = null;
+  let pollResolve = null;
+  let getCount = 0;
+  const fakeParent = {
+    postMessage(raw) { tgPosted.push(typeof raw === 'string' ? JSON.parse(raw) : raw); },
+  };
+
+  const doc = {
+    documentElement: makeEl('html'),
+    body,
+    getElementById(id) { return byId[id] || findOne(body, '#' + id); },
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(t) { return {tagName: '#TEXT', textContent: String(t), children: []}; },
+    createDocumentFragment() { return {isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; }}; },
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    querySelector(sel) { return findOne(body, sel); },
+  };
+
+  const loc = {
+    origin: 'https://example.com',
+    _href: 'https://example.com/wxcall/?tgWebAppStartParam=d_main#tgWebAppData=fake&tgWebAppVersion=7.0',
+    get href() { return this._href; },
+    set href(v) { navigatedHref = String(v); this._href = String(v); },
+    hash: '#tgWebAppData=fake&tgWebAppVersion=7.0',
+    search: '?tgWebAppStartParam=d_main',
+    replace(v) { navigatedHref = String(v); this._href = String(v); },
+  };
+
+  const ctx = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    parseInt,
+    parseFloat,
+    decodeURIComponent,
+    encodeURIComponent,
+    setTimeout(fn, ms) {
+      if (ms === 500) { pollResolve = fn; return 2; }
+      return 1;
+    },
+    clearTimeout() {},
+    requestAnimationFrame(fn) { fn(); return 1; },
+    cancelAnimationFrame() {},
+    IntersectionObserver: undefined,
+    document: doc,
+    location: loc,
+    sessionStorage: storage,
+    history: {length: 1, back() {}},
+    innerWidth: 390,
+    innerHeight: 844,
+    get scrollY() { return scrolledY; },
+    scrollTo(x, y) { scrolledY = y; },
+    matchMedia() { return {matches: false}; },
+    navigator: {clipboard: null},
+    parent: fakeParent,
+    open() {},
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    fetch: async (url, opts) => {
+      const bodyObj = JSON.parse((opts && opts.body) || '{}');
+      apiCalls.push(bodyObj);
+      if (bodyObj.action === 'get') {
+        getCount += 1;
+        if (getCount === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ticket: 't1',
+              pending: true,
+              stale: false,
+              friends: [{id: 'wxid_anna', name: '安娜', remark: '安娜', letter: 'A', labels: []}],
+              groups: [],
+              labels: [],
+              officialAccounts: [],
+              wecom: [],
+              blocked: [],
+              counts: {friends: 1, starred: 0, blocked: 0, pendingRequests: 0, chatsOnly: 0, groups: 0, savedGroups: 0, foldedGroups: 0, labels: 0, oa: 0, wecom: 0},
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ticket: 't1',
+            pending: false,
+            stale: false,
+            friends: [
+              {id: 'wxid_anna', name: '安娜', remark: '安娜', letter: 'A', labels: []},
+              {id: 'wxid_linmei', name: '林梅', remark: '林梅', letter: 'L', labels: []},
+            ],
+            groups: [],
+            labels: [],
+            officialAccounts: [],
+            wecom: [],
+            blocked: [],
+            counts: {friends: 2, starred: 0, blocked: 0, pendingRequests: 0, chatsOnly: 0, groups: 0, savedGroups: 0, foldedGroups: 0, labels: 0, oa: 0, wecom: 0},
+          }),
+        };
+      }
+      if (bodyObj.action === 'open_contact') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ticket: 't1',
+            pageUrl: '/wxcall/?tgWebAppStartParam=c_u_wxid_anna&back=1',
+          }),
+        };
+      }
+      throw new Error('Unexpected fetch action: ' + bodyObj.action);
+    },
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(dirJs, ctx);
+  await flushMicrotasks();
+
+  // Click the friend row for 安娜 to open contact profile in place while background sync is still polling
+  const rows = findAll(byId.main, '[data-open-uid]');
+  assert(rows.length >= 1, 'Expected at least 1 rendered contact row');
+  rows[0].dispatchEvent('click');
+  await flushMicrotasks();
+
+  const layer = findOne(body, '.contact-profile-layer');
+  assert(layer, 'Expected .contact-profile-layer');
+  assert.strictEqual(layer.hidden, false, 'Expected contact profile layer to be visible');
+  const frame = findOne(layer, 'iframe');
+  assert(frame, 'Expected iframe inside .contact-profile-layer');
+  assert(frame.src.includes('embedded=1'), 'Expected embedded=1 in iframe src: ' + frame.src);
+  assert(body.classList.contains('modal-open'), 'Expected body.modal-open lock while profile overlay is open');
+  frame.dispatchEvent('load');
+
+  // 0) Background directory poll finishing while overlay is open must NOT hide Telegram Back button
+  assert(typeof pollResolve === 'function', 'Expected background directory poll timer');
+  tgPosted.length = 0;
+  const runPoll = pollResolve;
+  pollResolve = null;
+  runPoll();
+  await flushMicrotasks();
+  assert(
+    !tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === false),
+    'Background directory render while overlay is open must not hide TG back button: ' + JSON.stringify(tgPosted),
+  );
+  const getCallsBeforeOpen = apiCalls.filter(c => c.action === 'get').length;
+
+  // 1) Relay web_app_open_tg_link from embedded contact iframe to TG parent
+  tgPosted.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'web_app_open_tg_link', eventData: {path_full: '/c/123'}}),
+  }));
+  assert(
+    tgPosted.some(e => e.eventType === 'web_app_open_tg_link' && e.eventData && e.eventData.path_full === '/c/123'),
+    'Expected directory to relay web_app_open_tg_link from iframe, got: ' + JSON.stringify(tgPosted),
+  );
+
+  // 2) Cross-origin iframe message must be ignored
+  tgPosted.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://evil.example',
+    data: JSON.stringify({eventType: 'web_app_open_tg_link', eventData: {path_full: '/evil'}}),
+  }));
+  assert.strictEqual(tgPosted.length, 0, 'Cross-origin message must not be relayed');
+
+  // 3) TG back button forwards back_button_pressed into iframe, then contact_profile_close closes cleanly
+  (winListeners.message || []).forEach(fn => fn({
+    source: fakeParent,
+    origin: 'https://web.telegram.org',
+    data: JSON.stringify({eventType: 'back_button_pressed'}),
+  }));
+  assert(
+    frame._received.some(m => JSON.parse(m.data).eventType === 'back_button_pressed'),
+    'Expected back_button_pressed forwarded to contact iframe',
+  );
+
+  tgPosted.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_close'}),
+  }));
+  await flushMicrotasks();
+
+  assert.strictEqual(layer.hidden, true, 'Expected contact_profile_close to hide overlay');
+  assert.strictEqual(body.classList.contains('modal-open'), false, 'Expected modal-open cleared on close');
+  assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected iframe removed on close instead of about:blank history push');
+  assert.strictEqual(frame._srcMutationsWhileAttached || 0, 0, 'Expected no src mutation on attached iframe');
+  assert.strictEqual(scrolledY, 420, 'Expected scroll position preserved');
+  assert(
+    tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === false),
+    'Expected TG back button hidden after returning to main view',
+  );
+  assert.strictEqual(
+    apiCalls.filter(c => c.action === 'get').length,
+    getCallsBeforeOpen,
+    'Clean close without mutations should not reload directory',
+  );
+
+  // 4) Dirty close triggers silent refresh and clears cached directory
+  const rows2 = findAll(byId.main, '[data-open-uid]');
+  rows2[0].dispatchEvent('click');
+  await flushMicrotasks();
+  const frame2 = findOne(layer, 'iframe');
+  assert(frame2, 'Expected fresh iframe on second open');
+  frame2.dispatchEvent('load');
+
+  storage.setItem('wxDirCache:main', JSON.stringify({ts: Date.now(), data: {friends: []}}));
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame2.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_dirty'}),
+  }));
+  assert.strictEqual(storage.getItem('wxDirCache:main'), null, 'Expected dirty event to drop cached dir');
+
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame2.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_close'}),
+  }));
+  await flushMicrotasks();
+  assert.strictEqual(
+    apiCalls.filter(c => c.action === 'get').length,
+    getCallsBeforeOpen + 1,
+    'Dirty close must silently refresh directory',
+  );
+
+  // 5) contact_profile_navigate performs top-level navigation only for same-origin URLs
+  const rows3 = findAll(byId.main, '[data-open-uid]');
+  rows3[0].dispatchEvent('click');
+  await flushMicrotasks();
+  const frame3 = findOne(layer, 'iframe');
+  frame3.dispatchEvent('load');
+  navigatedHref = null;
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame3.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_navigate', eventData: {url: 'https://evil.example/x', keepBack: true}}),
+  }));
+  assert.strictEqual(navigatedHref, null, 'Cross-origin navigation request must be ignored');
+
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame3.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_navigate', eventData: {url: '/wxcall/call/tok123?h=abc', keepBack: false}}),
+  }));
+  assert(
+    navigatedHref && navigatedHref.startsWith('https://example.com/wxcall/call/tok123?h=abc'),
+    'Expected top-level navigation for call page, got: ' + navigatedHref,
+  );
+}
+
+async function runContactEmbeddedScenario(contactJs) {
+  const parentMsgs = [];
+  const winListeners = {};
+  const docListeners = {};
+  const storage = makeStorage();
+  const byId = {};
+  const body = makeEl('body');
+  ['viewStage', 'edgeBackPill', 'main', 'modalMask', 'modalSheet', 'lightbox', 'lbImg', 'lbClose', 'toast'].forEach(id => {
+    const el = makeEl('div', id);
+    if (id === 'modalMask' || id === 'lightbox' || id === 'toast') el.hidden = true;
+    byId[id] = el;
+    body.appendChild(el);
+  });
+
+  let iframeNavigated = null;
+  const fakeParent = {
+    postMessage(raw, origin) { parentMsgs.push({msg: JSON.parse(raw), origin}); },
+  };
+  const doc = {
+    documentElement: makeEl('html'),
+    body,
+    getElementById(id) { return byId[id] || findOne(body, '#' + id); },
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(t) { return {tagName: '#TEXT', textContent: String(t), children: []}; },
+    createDocumentFragment() { return {isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; }}; },
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    querySelector(sel) { return findOne(body, sel); },
+  };
+  const loc = {
+    origin: 'https://example.com',
+    _href: 'https://example.com/wxcall/?tgWebAppStartParam=c_u_wxid_anna&back=1&embedded=1#tgWebAppData=fake&tgWebAppVersion=7.0',
+    get href() { return this._href; },
+    set href(v) { iframeNavigated = String(v); this._href = String(v); },
+    hash: '#tgWebAppData=fake&tgWebAppVersion=7.0',
+    search: '?tgWebAppStartParam=c_u_wxid_anna&back=1&embedded=1',
+    replace(v) { iframeNavigated = String(v); this._href = String(v); },
+  };
+
+  const contactPayload = {
+    id: 'wxid_anna',
+    displayName: '安娜',
+    displayNameRendered: '安娜',
+    nickname: 'Anna',
+    nicknameRendered: 'Anna',
+    remark: '安娜',
+    relation: 'friend',
+    relationLabel: '好友',
+    canMessage: true,
+    canCall: true,
+    canVideoCall: true,
+    canEditRemark: true,
+    canEditLabels: true,
+    canEditPrivacy: true,
+    canEditChatSettings: true,
+    canStar: true,
+    canBlock: true,
+    canRemove: true,
+    starred: false,
+    blocked: false,
+    muted: false,
+    pinned: false,
+    privacy: {chatsOnly: false, hideMyPosts: false, hideTheirPosts: false},
+    labels: [],
+    momentsPageUrl: '/wxcall/?tgWebAppStartParam=m_a_wxid_anna&back=1',
+  };
+
+  const ctx = {
+    console,
+    URL,
+    URLSearchParams,
+    Date,
+    Math,
+    JSON,
+    Promise,
+    Set,
+    Map,
+    Array,
+    Object,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    parseInt,
+    parseFloat,
+    decodeURIComponent,
+    encodeURIComponent,
+    setTimeout(fn, ms) {
+      if (ms === 500) { pollResolve = fn; return 2; }
+      return 1;
+    },
+    clearTimeout() {},
+    document: doc,
+    location: loc,
+    sessionStorage: storage,
+    history: {length: 1, back() {}},
+    innerWidth: 390,
+    innerHeight: 844,
+    scrollTo() {},
+    matchMedia() { return {matches: false}; },
+    navigator: {clipboard: null},
+    parent: fakeParent,
+    open() {},
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    fetch: async (url, opts) => {
+      const bodyObj = JSON.parse((opts && opts.body) || '{}');
+      if (bodyObj.action === 'get') {
+        return {ok: true, status: 200, json: async () => ({ticket: 'ct1', contact: contactPayload, allLabels: []})};
+      }
+      if (bodyObj.action === 'set_starred') {
+        contactPayload.starred = !!bodyObj.starred;
+        return {ok: true, status: 200, json: async () => ({ticket: 'ct1', contact: contactPayload, allLabels: []})};
+      }
+      if (bodyObj.action === 'start_call') {
+        return {ok: true, status: 200, json: async () => ({ticket: 'ct1', ok: true, pageUrl: '/wxcall/call/tok1?h=h1'})};
+      }
+      throw new Error('Unexpected contact fetch action: ' + bodyObj.action);
+    },
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(contactJs, ctx);
+  await flushMicrotasks();
+
+  // 1) Embedded contact should NOT emit redundant web_app_ready / web_app_expand
+  assert(
+    !parentMsgs.some(m => m.msg.eventType === 'web_app_ready' || m.msg.eventType === 'web_app_expand'),
+    'Embedded contact should not re-send web_app_ready/web_app_expand',
+  );
+
+  // 2) Clicking Moments delegates top-level navigation to parent instead of navigating iframe
+  parentMsgs.length = 0;
+  const cells = findAll(byId.main, '.cell');
+  const momBtn = cells.find(c => findAll(c, '.cell-title').some(t => t.textContent === '朋友圈'));
+  assert(momBtn, 'Expected Moments button on contact profile');
+  momBtn.dispatchEvent('click');
+  assert.strictEqual(iframeNavigated, null, 'Embedded Moments click must not navigate iframe itself');
+  assert(
+    parentMsgs.some(m => m.msg.eventType === 'contact_profile_navigate' && m.msg.eventData && m.msg.eventData.keepBack === true && m.msg.eventData.url.includes('m_a_wxid_anna')),
+    'Expected contact_profile_navigate for Moments, got: ' + JSON.stringify(parentMsgs),
+  );
+
+  // 3) Starting a call delegates top-level navigation to parent with keepBack: false
+  parentMsgs.length = 0;
+  const callBtn = findAll(byId.main, '.hero-act-btn').find(b => b.children.some(ch => ch.textContent === '音视频通话'));
+  assert(callBtn, 'Expected call button');
+  callBtn.dispatchEvent('click');
+  const voiceItem = findAll(byId.modalSheet, '.action-item').find(b => b.children.some(ch => ch.textContent && ch.textContent.includes('语音')));
+  assert(voiceItem, 'Expected voice call action item');
+  voiceItem.dispatchEvent('click');
+  await flushMicrotasks();
+  assert.strictEqual(iframeNavigated, null, 'Embedded call start must not navigate iframe itself');
+  assert(
+    parentMsgs.some(m => m.msg.eventType === 'contact_profile_navigate' && m.msg.eventData && m.msg.eventData.keepBack === false && m.msg.eventData.url.includes('/wxcall/call/tok1')),
+    'Expected contact_profile_navigate for call, got: ' + JSON.stringify(parentMsgs),
+  );
+
+  // 4) Mutating contact (star toggle) notifies parent with contact_profile_dirty
+  parentMsgs.length = 0;
+  const switches = findAll(byId.main, '.wx-switch');
+  assert(switches.length >= 1, 'Expected switches on contact profile');
+  const starSwitch = switches.find(sw => sw.getAttribute('aria-label') === '设为星标朋友');
+  assert(starSwitch, 'Expected star switch');
+  starSwitch.dispatchEvent('click');
+  await flushMicrotasks();
+  assert(
+    parentMsgs.some(m => m.msg.eventType === 'contact_profile_dirty'),
+    'Expected contact_profile_dirty after star mutation, got: ' + JSON.stringify(parentMsgs),
+  );
+
+  // 5) Back button on root profile sends contact_profile_close
+  parentMsgs.length = 0;
+  (winListeners.message || []).forEach(fn => fn({
+    source: fakeParent,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'back_button_pressed'}),
+  }));
+  assert(
+    parentMsgs.some(m => m.msg.eventType === 'contact_profile_close' && m.origin === 'https://example.com'),
+    'Expected contact_profile_close on back press, got: ' + JSON.stringify(parentMsgs),
+  );
+}
+
+(async () => {
+  await runDirectoryScenario(__DIR_JS__);
+  await runContactEmbeddedScenario(__CONTACT_JS__);
+  console.log('OK');
+})().catch(err => {
+  console.error(err && err.stack || err);
+  process.exit(1);
+});
+""".replace("__DIR_JS__", json.dumps(dir_js)).replace("__CONTACT_JS__", json.dumps(contact_js))
+
+        res = subprocess.run(
+            [node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

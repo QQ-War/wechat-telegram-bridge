@@ -1284,9 +1284,9 @@
     if (inTg) postTg('web_app_trigger_haptic_feedback', {type: 'impact', impact_style: style || 'light'});
   }
 
-  var backToPrev = false;
+  var backToPrev = embedded;
   try {
-    backToPrev = new URLSearchParams(location.search).get('back') === '1';
+    if (new URLSearchParams(location.search).get('back') === '1') backToPrev = true;
   } catch (e) {}
 
   var lastChromeColor = '';
@@ -1308,9 +1308,11 @@
 
   if (inTg) {
     syncTgChrome(false, backToPrev, true);
-    postTg('web_app_setup_swipe_behavior', {allow_vertical_swipe: false});
-    postTg('web_app_expand');
-    postTg('web_app_ready');
+    if (!embedded) {
+      postTg('web_app_setup_swipe_behavior', {allow_vertical_swipe: false});
+      postTg('web_app_expand');
+      postTg('web_app_ready');
+    }
   }
 
   var BACK_STACK_KEY = 'wxMiniAppBackStack';
@@ -1382,6 +1384,7 @@
         if (k && k.indexOf('wxDirCache:') === 0) sessionStorage.removeItem(k);
       }
     } catch (e) {}
+    if (embedded) postTg('contact_profile_dirty');
   }
 
   var viewStage = document.getElementById('viewStage');
@@ -1985,6 +1988,7 @@
         var res = await apiCall({action: 'set_remark', remark: val});
         state.savedRemarkTarget = val;
         applyServerState(res);
+        clearDirCaches();
         closeModal();
         render();
         showToast(res.message || '已保存备注');
@@ -2014,6 +2018,7 @@
     }
     var res = await apiCall({action: 'create_label', name: v.name});
     applyServerState(res, {pruneDraft: true});
+    clearDirCaches();
     if (autoSelect && res.createdLabel && res.createdLabel.id != null) {
       state.draftSelected[res.createdLabel.id] = true;
     }
@@ -2164,6 +2169,7 @@
       try {
         var res = await apiCall({action: 'rename_label', labelId: lb.id, name: v.name});
         applyServerState(res, {pruneDraft: true});
+        clearDirCaches();
         closeModal();
         render();
         showToast(res.message || '已重命名标签');
@@ -2252,6 +2258,7 @@
         var res = await apiCall({action: 'delete_label', labelId: lb.id});
         delete state.draftSelected[lb.id];
         applyServerState(res, {pruneDraft: true});
+        clearDirCaches();
         showToast(res.message || '已删除标签');
       }
     );
@@ -2267,6 +2274,7 @@
       async function () {
         var res = await apiCall({action: 'remove_contact'});
         applyServerState(res, {syncDraft: true});
+        clearDirCaches();
         showToast(res.message || '已删除微信好友');
       }
     );
@@ -2280,6 +2288,7 @@
     try {
       var res = await apiCall({action: 'set_privacy', field: field, value: !!value});
       applyServerState(res);
+      clearDirCaches();
       showToast(res.message || '已更新朋友权限');
     } catch (e) {
       showToast(e.message || '修改权限失败');
@@ -2436,8 +2445,10 @@
       var res = await apiCall({action: 'start_call', callType: callType, name: c.displayName || c.id});
       closeModal();
       if (res.pageUrl) {
+        var callDest = res.pageUrl + (inTg ? location.hash : '');
+        if (embedded && postTg('contact_profile_navigate', {url: callDest, keepBack: false})) return;
         if (inTg) postTg('web_app_setup_back_button', {is_visible: false});
-        location.href = res.pageUrl + (inTg ? location.hash : '');
+        location.href = callDest;
       } else if (res.callUrl) {
         openExternalTgLink(res.callUrl);
       }
@@ -2458,6 +2469,7 @@
       var res = await apiCall({action: 'discover_add'});
       if (res.alreadyFriend) {
         if (res.contact) applyServerState(res, {syncDraft: true});
+        clearDirCaches();
         render();
         showToast(res.message || '对方已经是你的好友了');
         return;
@@ -2544,6 +2556,7 @@
             chatsOnly: !!chatsOnly
           });
           applyServerState(res, {syncDraft: true});
+          clearDirCaches();
           closeModal();
           render();
           showToast(res.message || '已通过好友请求');
@@ -2869,6 +2882,7 @@
       var ids = selectedDraftIds();
       var res = await apiCall({action: 'save_labels', labelIds: ids});
       applyServerState(res, {syncDraft: true});
+      clearDirCaches();
       showToast(res.message || '已更新好友标签');
       if (state.enteredLabelsFromProfile) {
         state.view = 'profile';
@@ -3222,8 +3236,9 @@
       momCell.appendChild(mLeft);
       momCell.appendChild(makeChevron());
       momCell.addEventListener('click', function () {
-        pushCrossPageBack();
         var dest = c.momentsPageUrl + (inTg ? location.hash : '');
+        if (embedded && postTg('contact_profile_navigate', {url: dest, keepBack: true})) return;
+        pushCrossPageBack();
         location.href = dest;
       });
       grpMom.appendChild(momCell);
