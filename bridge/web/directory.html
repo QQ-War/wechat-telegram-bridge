@@ -299,7 +299,7 @@
   .ghost-icon-btn.muted { color: var(--sub); }
   .ghost-icon-btn:active { background: var(--card-active); }
   .ghost-icon-btn.spinning { color: var(--accent); border-color: var(--accent-border); }
-  .ghost-icon-btn.spinning svg { animation: spin 0.8s linear infinite; }
+  .ghost-icon-btn.spinning svg { display: block; transform-origin: 50% 50%; animation: spin 0.8s linear infinite; }
 
   /* Search bar (native WeChat borderless compact style) */
   .main-search-wrap {
@@ -1825,7 +1825,7 @@
     return makeFillSvg(
       size || 18,
       size || 18,
-      '<path fill-rule="evenodd" d="M11.577 5.211a7.8 7.8 0 1 0 5.938 2.274l.849-.849a9 9 0 1 1-7.195-2.598l-1.19-1.19l.85-.848l2.474 2.475a.5.5 0 0 1 0 .707l-.495.495l-1.98 1.98l-.848-.849z"/>'
+      '<path fill-rule="evenodd" d="M11.577 4.211a7.8 7.8 0 1 0 5.938 2.274l.849-.849a9 9 0 1 1-7.195-2.598l-1.19-1.19l.85-.848l2.474 2.475a.5.5 0 0 1 0 .707l-.495.495l-1.98 1.98l-.848-.849z"/>'
     );
   }
   function makeUserPlusSvg() {
@@ -3680,7 +3680,7 @@
     refBtn.className = 'ghost-icon-btn' + (state.busySync ? ' spinning' : '');
     refBtn.type = 'button';
     refBtn.setAttribute('aria-label', '从微信同步通讯录');
-    refBtn.appendChild(makeRefreshSvg(17));
+    refBtn.appendChild(makeRefreshSvg(18));
     refBtn.addEventListener('click', syncFromWeChat);
 
     var addBtn = document.createElement('button');
