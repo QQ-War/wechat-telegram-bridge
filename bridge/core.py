@@ -1182,7 +1182,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 if self.web_app is not None:
                     tid = data.get("threadId")
                     if tid and is_group_id(tid):
-                        self.web_app.invalidate_group(tid)
+                        self.web_app.invalidate_group(tid, keep_meta=True)
                     elif tid:
                         self.web_app.invalidate_contact(tid)
                     else:

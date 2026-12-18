@@ -81,7 +81,6 @@ _DIRECTORY_STALE_FALLBACK_CODES = frozenset({
     "service_stopping",
 })
 _GROUP_ENRICH_ABORT_CODES = frozenset({
-    "profile_unavailable",
     "auth_required",
     "service_stopping",
 })
@@ -355,6 +354,7 @@ def _build_directory_snapshot_sync(
     pending_reqs: int,
     thread_prefs: dict[str, tuple[bool | None, bool | None, bool | None]],
     group_folded: dict[str, bool],
+    group_muted: dict[str, bool] | None = None,
 ) -> tuple[dict, list[tuple[str, dict]]]:
     """Build sorted directory buckets & contact seed candidates (safe to run off the event loop)."""
 
@@ -567,7 +567,11 @@ def _build_directory_snapshot_sync(
             "memberCount": member_count,
             "savedToContacts": bool(raw.get("savedToContacts")),
             "isWecom": is_wecom_group_id(gid),
-            "muted": bool(raw.get("muted")) if raw.get("muted") is not None else False,
+            "muted": (
+                bool(group_muted[gid])
+                if (group_muted is not None and gid in group_muted)
+                else (bool(raw.get("muted")) if raw.get("muted") is not None else False)
+            ),
             "folded": bool(group_folded.get(gid, False)),
             "letter": pinyin_initial(name, py_hint=py_hint),
             "py": pinyin_initials(name, py_hint=py_hint),
@@ -909,8 +913,51 @@ class DirectoryWebMixin:
             existing = self._group_meta_cache.get(gid)
             if existing is not None and existing[1]:
                 ver = existing[1]
-        meta = None if detail.get("isInGroup") is False else _extract_group_meta(detail)
+        is_left = detail.get("isInGroup") is False or detail.get("deleted") is True
+        meta = None if is_left else _extract_group_meta(detail)
         self._put_group_meta_cache(gid, meta, ver, ts)
+        if is_left:
+            self._directory_cache = None
+            self._directory_dirty = True
+            identity = self._directory_identity()
+            if identity:
+                self._spawn(self._save_group_meta_snapshot(identity))
+
+    def _is_explicit_left(self, gid: str, now_m: float | None = None) -> bool:
+        exp = self._group_explicit_left.get(gid, 0.0)
+        if exp <= 0.0:
+            return False
+        cur = time.monotonic() if now_m is None else now_m
+        if cur >= exp:
+            self._group_explicit_left.pop(gid, None)
+            return False
+        return True
+
+    def _filter_known_left_groups(self, snap: dict) -> dict:
+        """Strip any groups currently tombstoned as left from a cached or disk directory snapshot."""
+        groups = snap.get("groups")
+        if not isinstance(groups, list) or not groups:
+            return snap
+        now_m = time.monotonic()
+        left_ids = {
+            gid for gid, (meta_c, _, _) in self._group_meta_cache.items() if meta_c is None
+        }
+        for gid in list(self._group_explicit_left):
+            if self._is_explicit_left(gid, now_m):
+                left_ids.add(gid)
+        if not left_ids:
+            return snap
+        filtered = [g for g in groups if g.get("id") not in left_ids]
+        if len(filtered) == len(groups):
+            return snap
+        out = dict(snap)
+        out["groups"] = filtered
+        counts = dict(snap.get("counts") or {})
+        counts["groups"] = len(filtered)
+        counts["savedGroups"] = sum(1 for g in filtered if g.get("savedToContacts"))
+        counts["foldedGroups"] = sum(1 for g in filtered if g.get("folded"))
+        out["counts"] = counts
+        return out
 
     async def _read_group_meta_disk_entries(self, identity: str) -> dict[str, tuple[dict | None, str, float]]:
         """Read non-expired persisted group metadata entries for `identity` from SQLite."""
@@ -943,8 +990,7 @@ class DirectoryWebMixin:
                     continue
                 ver_s = str(ver_val or "")
                 age = max(0.0, now_wall - entry_wall)
-                max_ttl = _GROUP_META_DISK_TTL if ver_s else _GROUP_META_CACHE_TTL
-                if age >= max_ttl:
+                if age >= _GROUP_META_DISK_TTL:
                     continue
                 out[gid] = (meta_val, ver_s, entry_wall)
             return out
@@ -972,7 +1018,7 @@ class DirectoryWebMixin:
             if gid in self._group_meta_invalidated or gid in self._group_meta_cache:
                 continue
             age = max(0.0, now_wall - entry_wall)
-            ts_m = now_m if ver_s else max(0.0, now_m - age)
+            ts_m = now_m if (ver_s or meta_val is None) else max(0.0, now_m - age)
             self._put_group_meta_cache(gid, meta_val, ver_s, ts_m, wall_ts=entry_wall, mark_dirty=False)
         self._group_meta_disk_owner = identity
 
@@ -999,8 +1045,7 @@ class DirectoryWebMixin:
                 if entry_wall is None:
                     entry_wall = now_wall - max(0.0, now_m - ts_m)
                 age = max(0.0, now_wall - entry_wall)
-                max_ttl = _GROUP_META_DISK_TTL if ver_s else _GROUP_META_CACHE_TTL
-                if age >= max_ttl:
+                if age >= _GROUP_META_DISK_TTL:
                     continue
                 merged[gid] = [meta_val, ver_s, entry_wall]
             if len(merged) > _GROUP_META_CACHE_MAX:
@@ -1022,25 +1067,33 @@ class DirectoryWebMixin:
         except Exception:
             log.warning("Could not save group metadata snapshot", exc_info=True)
 
-    def _lookup_group_meta(self, gid: str, catalog_ver: str, now_m: float) -> tuple[bool, dict | None]:
-        """Look up cached per-group metadata with catalog version matching and TTL checks."""
+    def _lookup_group_meta(self, gid: str, catalog_ver: str, now_m: float) -> tuple[bool, dict | None, bool]:
+        """Look up cached per-group metadata -> `(hit, meta_or_None, needs_bg_recheck)`.
+
+        Version-matched entries stay valid across RAM TTLs until `catalog_ver` changes or the 7-day
+        disk TTL expires. Versionless entries (or entries seeded without a catalog version) serve
+        stale-while-revalidate hits past their soft TTL so large catalogs never drop back to
+        `summaryGroups=True` and resurrect left groups.
+        """
         meta_entry = self._group_meta_cache.get(gid)
         if meta_entry is None:
-            return False, None
+            return False, None, False
         meta_c, ver_c, ts_m = meta_entry
         if catalog_ver and ver_c:
             if catalog_ver != ver_c:
-                return False, None
-            if (now_m - ts_m) >= _GROUP_META_CACHE_TTL:
-                return False, None
-        elif catalog_ver and not ver_c:
-            if (now_m - ts_m) >= _GROUP_META_SEED_NO_VER_TTL:
-                return False, None
-        else:
-            if (now_m - ts_m) >= _GROUP_META_CACHE_TTL:
-                return False, None
+                if meta_c is None and self._is_explicit_left(gid, now_m):
+                    self._group_meta_cache.move_to_end(gid)
+                    return True, None, False
+                return False, None, False
+            self._group_meta_cache.move_to_end(gid)
+            return True, meta_c, False
+        if catalog_ver and not ver_c:
+            self._group_meta_cache.move_to_end(gid)
+            needs_recheck = (now_m - ts_m) >= _GROUP_META_SEED_NO_VER_TTL and not self._is_explicit_left(gid, now_m)
+            return True, meta_c, needs_recheck
         self._group_meta_cache.move_to_end(gid)
-        return True, meta_c
+        needs_recheck = (now_m - ts_m) >= _GROUP_META_CACHE_TTL and not self._is_explicit_left(gid, now_m)
+        return True, meta_c, needs_recheck
 
     def _schedule_bg_group_meta_enrich(
         self,
@@ -1071,6 +1124,32 @@ class DirectoryWebMixin:
 
         task.add_done_callback(_cleanup)
 
+    async def _is_self_absent_from_group(self, gid: str, self_id: str) -> bool:
+        """Return True when a group's populated member roster proves `self_id` is no longer in the group."""
+        if not gid or not self_id:
+            return False
+        wx = self.bridge.wx
+        try:
+            state, member = await wx.group_member_status(gid, self_id)
+        except WeChatError as e:
+            if e.status == 404 or e.code in ("not_found", "group_contact_unavailable"):
+                return True
+            return False
+        if member is not None or state == "present":
+            return False
+        if state in ("absent", "not_member", "left"):
+            return True
+        try:
+            sample = await wx.group_members_sample(gid, limit=5)
+        except WeChatError:
+            return False
+        if not sample:
+            return False
+        return not any(
+            str(m.get("id") or m.get("username") or "").strip() == self_id
+            for m in sample
+        )
+
     async def enrich_group_meta_background(
         self,
         identity: str,
@@ -1083,11 +1162,16 @@ class DirectoryWebMixin:
             return 0
         await self._ensure_group_meta_loaded(identity)
         wx = self.bridge.wx
+        self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
         updated_total = 0
         aborted = False
+        ok_count = 0
+        consec_profile_unavail = 0
+        consec_ordinary_profile_unavail = 0
+        profile_unavail_targets: list[tuple[str, str]] = []
 
         async def _fetch_one(gid: str, catalog_ver: str) -> bool:
-            nonlocal aborted
+            nonlocal aborted, ok_count, consec_profile_unavail, consec_ordinary_profile_unavail
             if aborted:
                 return False
             async with self._directory_group_bg_sem:
@@ -1097,22 +1181,40 @@ class DirectoryWebMixin:
                 try:
                     detail = await wx.group(gid)
                 except WeChatError as e:
-                    if e.code in ("not_found", "group_contact_unavailable"):
+                    if e.status == 404 or e.code in ("not_found", "group_contact_unavailable"):
+                        ok_count += 1
+                        consec_profile_unavail = 0
+                        consec_ordinary_profile_unavail = 0
                         self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
                         return True
                     if e.code in _GROUP_ENRICH_ABORT_CODES:
                         aborted = True
-                        log.debug(
-                            "Background group enrichment aborted at %s (%s)",
-                            gid, e.code,
-                        )
+                        log.debug("Background group enrichment aborted at %s (%s)", gid, e.code)
+                    elif e.code == "profile_unavailable":
+                        consec_profile_unavail += 1
+                        if not is_wecom_group_id(gid):
+                            consec_ordinary_profile_unavail += 1
+                        profile_unavail_targets.append((gid, catalog_ver))
+                        if (
+                            (consec_profile_unavail >= 2 and consec_ordinary_profile_unavail >= 1)
+                            or (ok_count == 0 and consec_profile_unavail >= min(4, len(targets)))
+                        ):
+                            aborted = True
+                            log.debug("Background group enrichment aborted at %s (%s)", gid, e.code)
+                        else:
+                            log.debug("Background group profile_unavailable for %s (deferred)", gid)
                     else:
                         log.debug("Background group detail fetch failed for %s: %s", gid, e.code)
                     return False
             if not isinstance(detail, dict):
                 return False
+            ok_count += 1
+            consec_profile_unavail = 0
+            consec_ordinary_profile_unavail = 0
             now_m = time.monotonic()
-            if detail.get("isInGroup") is False:
+            if detail.get("isInGroup") is False or detail.get("deleted") is True:
+                self._put_group_meta_cache(gid, None, catalog_ver, now_m)
+            elif self_id and await self._is_self_absent_from_group(gid, self_id):
                 self._put_group_meta_cache(gid, None, catalog_ver, now_m)
             else:
                 self._put_group_meta_cache(gid, _extract_group_meta(detail), catalog_ver, now_m)
@@ -1127,8 +1229,8 @@ class DirectoryWebMixin:
             batch: list[tuple[str, str]] = []
             for gid, ver in targets[start : start + batch_size]:
                 if not force_recheck:
-                    hit, _ = self._lookup_group_meta(gid, ver, now_m)
-                    if hit:
+                    hit, _, needs_bg = self._lookup_group_meta(gid, ver, now_m)
+                    if hit and not needs_bg:
                         continue
                 batch.append((gid, ver))
             if not batch:
@@ -1143,16 +1245,49 @@ class DirectoryWebMixin:
             if _GROUP_BG_ENRICH_YIELD > 0 and (start + batch_size) < len(targets):
                 await asyncio.sleep(_GROUP_BG_ENRICH_YIELD)
 
-        if updated_total and not aborted and self._directory_identity() == identity:
+        # Confirm per-group profile_unavailable entries once when other groups succeeded
+        if not aborted and ok_count > 0 and profile_unavail_targets and self._directory_identity() == identity:
+            confirmed_updates = 0
+            for gid, ver in profile_unavail_targets:
+                if not self._is_wx_online_for_bg() or self._directory_identity() != identity:
+                    break
+                try:
+                    detail = await wx.group(gid)
+                except WeChatError as e:
+                    if e.status == 404 or e.code in ("not_found", "group_contact_unavailable", "profile_unavailable"):
+                        self._put_group_meta_cache(gid, None, ver, time.monotonic())
+                        confirmed_updates += 1
+                    continue
+                if isinstance(detail, dict):
+                    now_m = time.monotonic()
+                    if (
+                        detail.get("isInGroup") is False
+                        or detail.get("deleted") is True
+                        or (self_id and await self._is_self_absent_from_group(gid, self_id))
+                    ):
+                        self._put_group_meta_cache(gid, None, ver, now_m)
+                    else:
+                        self._put_group_meta_cache(gid, _extract_group_meta(detail), ver, now_m)
+                    confirmed_updates += 1
+            if confirmed_updates:
+                updated_total += confirmed_updates
+                await self._save_group_meta_snapshot(identity)
+
+        if self._directory_identity() == identity:
             cached = self._directory_cache
-            if cached is None or cached[0].get("summaryGroups"):
-                self._directory_cache = None
-                self._directory_dirty = True
-                if self._is_wx_online_for_bg():
-                    try:
-                        await self._fetch_directory_raw(force=True)
-                    except Exception:
-                        log.debug("Post-enrichment directory refresh failed", exc_info=True)
+            if updated_total and aborted:
+                if cached is not None:
+                    self._directory_cache = None
+                    self._directory_dirty = True
+            elif not aborted and (updated_total or (cached is not None and cached[0].get("summaryGroups"))):
+                if cached is None or cached[0].get("summaryGroups"):
+                    self._directory_cache = None
+                    self._directory_dirty = True
+                    if self._is_wx_online_for_bg():
+                        try:
+                            await self._fetch_directory_raw(force=True)
+                        except Exception:
+                            log.debug("Post-enrichment directory refresh failed", exc_info=True)
         return updated_total
 
     async def _save_directory_snapshot(self, identity: str, snap: dict) -> None:
@@ -1393,6 +1528,7 @@ class DirectoryWebMixin:
 
                 thread_prefs: dict[str, tuple[bool | None, bool | None, bool | None]] = {}
                 group_folded: dict[str, bool] = {}
+                group_muted: dict[str, bool] = {}
 
                 def _ingest_threads(rows: list[dict]) -> None:
                     for t in rows:
@@ -1405,6 +1541,8 @@ class DirectoryWebMixin:
                         if t.get("kind") == "group" or is_group_id(tid):
                             if has_fold:
                                 group_folded[tid] = bool(t.get("folded"))
+                            if isinstance(t.get("muted"), bool):
+                                group_muted[tid] = t["muted"]
                             continue
                         t_muted = t.get("muted") if isinstance(t.get("muted"), bool) else None
                         t_pinned = t.get("pinned") if isinstance(t.get("pinned"), bool) else None
@@ -1451,6 +1589,8 @@ class DirectoryWebMixin:
                 )
                 now_m = time.monotonic()
                 for gid, raw in unique_raw_groups:
+                    if self._is_explicit_left(gid, now_m):
+                        continue
                     if isinstance(raw.get("isInGroup"), bool) and "savedToContacts" in raw:
                         resolved_groups.append((gid, raw))
                         continue
@@ -1458,8 +1598,10 @@ class DirectoryWebMixin:
                     if large_refresh:
                         bg_recheck_targets.append((gid, catalog_ver))
                     if not refresh_groups or large_refresh:
-                        hit, meta_c = self._lookup_group_meta(gid, catalog_ver, now_m)
+                        hit, meta_c, needs_bg = self._lookup_group_meta(gid, catalog_ver, now_m)
                         if hit:
+                            if needs_bg and not preview and not large_refresh:
+                                bg_recheck_targets.append((gid, catalog_ver))
                             if meta_c is None:
                                 continue
                             merged = _merge_group_meta(raw, meta_c)
@@ -1470,7 +1612,11 @@ class DirectoryWebMixin:
                         if cached_g is not None:
                             (g_c, _, _), ts_c = cached_g
                             if (now_m - ts_c) < 180.0 and "isInGroup" in g_c:
-                                meta_from_g = None if g_c.get("isInGroup") is False else _extract_group_meta(g_c)
+                                meta_from_g = (
+                                    None
+                                    if (g_c.get("isInGroup") is False or g_c.get("deleted") is True)
+                                    else _extract_group_meta(g_c)
+                                )
                                 self._put_group_meta_cache(gid, meta_from_g, catalog_ver, now_m)
                                 if meta_from_g is not None:
                                     resolved_groups.append((gid, _merge_group_meta(raw, meta_from_g)))
@@ -1491,9 +1637,14 @@ class DirectoryWebMixin:
                 elif uncached_groups:
                     stop_enrich = False
                     aborted_targets: list[tuple[str, str]] = []
+                    retry_targets: list[tuple[str, str]] = []
+                    profile_unavail_items: list[tuple[str, dict, str]] = []
+                    ok_count = 0
+                    consec_profile_unavail = 0
+                    consec_ordinary_profile_unavail = 0
 
                     async def _enrich_one(gid: str, raw: dict, catalog_ver: str) -> tuple[str, dict] | None:
-                        nonlocal stop_enrich
+                        nonlocal stop_enrich, ok_count, consec_profile_unavail, consec_ordinary_profile_unavail
                         if stop_enrich:
                             aborted_targets.append((gid, catalog_ver))
                             return (gid, raw)
@@ -1504,7 +1655,10 @@ class DirectoryWebMixin:
                             try:
                                 detail = await wx.group(gid)
                             except WeChatError as e:
-                                if e.code in ("not_found", "group_contact_unavailable"):
+                                if e.status == 404 or e.code in ("not_found", "group_contact_unavailable"):
+                                    ok_count += 1
+                                    consec_profile_unavail = 0
+                                    consec_ordinary_profile_unavail = 0
                                     self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
                                     return None
                                 if e.code in _GROUP_ENRICH_ABORT_CODES:
@@ -1514,13 +1668,40 @@ class DirectoryWebMixin:
                                         "Directory group enrichment aborted at %s (%s); keeping catalog summaries",
                                         gid, e.code,
                                     )
+                                elif e.code == "profile_unavailable":
+                                    consec_profile_unavail += 1
+                                    if not is_wecom_group_id(gid):
+                                        consec_ordinary_profile_unavail += 1
+                                    profile_unavail_items.append((gid, raw, catalog_ver))
+                                    if (
+                                        (consec_profile_unavail >= 2 and consec_ordinary_profile_unavail >= 1)
+                                        or (ok_count == 0 and consec_profile_unavail >= min(4, len(uncached_groups)))
+                                    ):
+                                        stop_enrich = True
+                                        aborted_targets.extend((g, v) for g, _, v in profile_unavail_items)
+                                        log.debug(
+                                            "Directory group enrichment aborted at %s (%s); keeping catalog summaries",
+                                            gid, e.code,
+                                        )
+                                    else:
+                                        log.debug(
+                                            "Directory group profile_unavailable for %s (will confirm)",
+                                            gid,
+                                        )
                                 else:
+                                    retry_targets.append((gid, catalog_ver))
                                     log.debug("Directory group detail fetch failed for %s: %s", gid, e.code)
                                 return (gid, raw)
                         if not isinstance(detail, dict):
                             return (gid, raw)
+                        ok_count += 1
+                        consec_profile_unavail = 0
+                        consec_ordinary_profile_unavail = 0
                         merged = _merge_group_meta(raw, detail)
-                        if merged.get("isInGroup") is False:
+                        if merged.get("isInGroup") is False or merged.get("deleted") is True:
+                            self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
+                            return None
+                        if self_id and await self._is_self_absent_from_group(gid, self_id):
                             self._put_group_meta_cache(gid, None, catalog_ver, time.monotonic())
                             return None
                         self._put_group_meta_cache(gid, _extract_group_meta(detail), catalog_ver, time.monotonic())
@@ -1531,9 +1712,45 @@ class DirectoryWebMixin:
                             *(_enrich_one(gid, raw, ver) for gid, raw, ver in uncached_groups),
                         )
                     )
+                    # When other groups succeeded (daemon profile is healthy), re-check any isolated
+                    # profile_unavailable groups once; a repeatable 409 profile_unavailable marks an
+                    # exited/removed group (e.g. left WeCom group) rather than a systemic outage.
+                    if not stop_enrich and ok_count > 0 and profile_unavail_items:
+                        rechecked: dict[str, tuple[str, dict] | None] = {}
+                        for gid, raw, ver in profile_unavail_items:
+                            try:
+                                detail = await wx.group(gid)
+                            except WeChatError as e:
+                                if e.status == 404 or e.code in (
+                                    "not_found", "group_contact_unavailable", "profile_unavailable",
+                                ):
+                                    self._put_group_meta_cache(gid, None, ver, time.monotonic())
+                                    rechecked[gid] = None
+                                else:
+                                    retry_targets.append((gid, ver))
+                                continue
+                            if isinstance(detail, dict):
+                                merged = _merge_group_meta(raw, detail)
+                                if (
+                                    merged.get("isInGroup") is False
+                                    or merged.get("deleted") is True
+                                    or (self_id and await self._is_self_absent_from_group(gid, self_id))
+                                ):
+                                    self._put_group_meta_cache(gid, None, ver, time.monotonic())
+                                    rechecked[gid] = None
+                                else:
+                                    self._put_group_meta_cache(gid, _extract_group_meta(detail), ver, time.monotonic())
+                                    rechecked[gid] = (gid, merged)
+                        if rechecked:
+                            fetched_groups = [
+                                (rechecked[entry[0]] if (entry is not None and entry[0] in rechecked) else entry)
+                                for entry in fetched_groups
+                            ]
                     if stop_enrich:
                         summary_groups = True
-                        bg_enrich_targets = aborted_targets
+                        bg_enrich_targets = aborted_targets + retry_targets
+                    elif retry_targets:
+                        bg_enrich_targets = retry_targets
                     enriched_groups = resolved_groups + fetched_groups
                 else:
                     enriched_groups = resolved_groups
@@ -1550,6 +1767,7 @@ class DirectoryWebMixin:
                     pending_reqs,
                     thread_prefs,
                     group_folded,
+                    group_muted,
                 )
                 raw_total = len(raw_friends) + len(raw_oa) + len(extra_wecom) + len(enriched_groups)
                 if raw_total >= _DIRECTORY_OFFLOAD_THRESHOLD:
@@ -1585,10 +1803,16 @@ class DirectoryWebMixin:
                 if identity and identity == self._directory_identity():
                     await self._save_group_meta_snapshot(identity)
                     await self._save_directory_snapshot(identity, snap_out)
-                    if bg_recheck_targets:
-                        self._schedule_bg_group_meta_enrich(identity, bg_recheck_targets, force_recheck=True)
-                    elif bg_enrich_targets:
-                        self._schedule_bg_group_meta_enrich(identity, bg_enrich_targets)
+                    if bg_enrich_targets or bg_recheck_targets:
+                        seen_bg: set[str] = set()
+                        combined_bg: list[tuple[str, str]] = []
+                        for gid, ver in (*bg_enrich_targets, *bg_recheck_targets):
+                            if gid not in seen_bg:
+                                seen_bg.add(gid)
+                                combined_bg.append((gid, ver))
+                        self._schedule_bg_group_meta_enrich(
+                            identity, combined_bg, force_recheck=bool(bg_recheck_targets),
+                        )
                 return snap_out
 
             if preview:
@@ -1611,8 +1835,12 @@ class DirectoryWebMixin:
         if not self._directory_dirty and self._directory_cache is not None:
             snap_c, ts_c = self._directory_cache
             if (now - ts_c) < _DIRECTORY_CACHE_TTL:
+                enriching = (
+                    self._group_meta_enrich_task is not None
+                    and not self._group_meta_enrich_task.done()
+                )
                 if (
-                    (now - ts_c) >= _DIRECTORY_CACHE_SOFT_TTL
+                    ((now - ts_c) >= _DIRECTORY_CACHE_SOFT_TTL or (snap_c.get("summaryGroups") and not enriching))
                     and self._directory_inflight is None
                     and now >= self._directory_prewarm_backoff_until
                 ):
@@ -1634,6 +1862,8 @@ class DirectoryWebMixin:
         if job is None:
             self._directory_preview = None
             identity = self._directory_identity()
+            if identity:
+                await self._ensure_group_meta_loaded(identity)
             disk_loaded = await self._load_directory_snapshot(identity) if identity else None
             if disk_loaded is not None:
                 disk_snap, disk_age = disk_loaded
@@ -1712,6 +1942,7 @@ class DirectoryWebMixin:
         avatar_refresh_gen: int = 0,
     ) -> dict:
         """Stamp fresh per-request ticket avatar URLs and live `hasChat` flags onto a cached snapshot."""
+        snap = self._filter_known_left_groups(snap)
         allowed = snap.get("allowedUids")
         if allowed:
             self._directory_snapshot_allowed = allowed
@@ -1736,10 +1967,17 @@ class DirectoryWebMixin:
             return out
 
         want_refresh = avatar_refresh_gen > 0
+        summary_groups = bool(snap.get("summaryGroups"))
+        groups_enriching = bool(
+            summary_groups
+            and self._group_meta_enrich_task is not None
+            and not self._group_meta_enrich_task.done()
+        )
         return {
             "friends": _stamp(snap["friends"], allow_refresh=want_refresh),
             "groups": _stamp(snap["groups"], allow_refresh=False),
-            "summaryGroups": bool(snap.get("summaryGroups")),
+            "summaryGroups": summary_groups,
+            "groupsEnriching": groups_enriching,
             "labels": [dict(lb) for lb in snap["labels"]],
             "labelsRefreshPending": snap["labelsRefreshPending"],
             "officialAccounts": _stamp(snap["officialAccounts"], allow_refresh=want_refresh),
@@ -2142,7 +2380,7 @@ class DirectoryWebMixin:
                 result = op.get("result") if isinstance(op.get("result"), dict) else {}
                 self.bridge._contact_name_cache.clear()
                 self.bridge.names.clear()
-                self.invalidate_all_caches()
+                self.invalidate_all_caches(keep_group_meta=True)
                 self._dir_avatar_refresh_gen += 1
                 self._dir_avatar_refresh_until = time.monotonic() + _DIR_AVATAR_REFRESH_WINDOW
                 self._dir_avatar_refreshed.clear()

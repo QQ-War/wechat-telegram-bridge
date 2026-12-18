@@ -221,6 +221,7 @@ class WebApp(
         # Lightweight per-group directory metadata cache (gid -> (meta_or_None, catalog_version, ts))
         self._group_meta_cache: OrderedDict[str, tuple[dict | None, str, float]] = OrderedDict()
         self._group_meta_wall_ts: dict[str, float] = {}
+        self._group_explicit_left: dict[str, float] = {}
         self._group_meta_disk_owner: str = ""
         self._group_meta_disk_dirty: bool = False
         self._group_meta_invalidated: set[str] = set()
@@ -543,29 +544,35 @@ class WebApp(
         self._directory_cache = None
         self._directory_dirty = True
 
-    def invalidate_group(self, room: str | None = None) -> None:
+    def invalidate_group(self, room: str | None = None, *, keep_meta: bool = False) -> None:
         if room:
             self._group_cache.pop(room, None)
-            self._group_meta_cache.pop(room, None)
-            self._group_meta_wall_ts.pop(room, None)
-            self._group_meta_invalidated.add(room)
-            self._group_meta_disk_dirty = True
-            self._pop_avatar_cache(room)
-            self._avatar_missing.pop(room, None)
+            if not keep_meta:
+                in_leave_grace = self._group_explicit_left.get(room, 0.0) > time.monotonic()
+                if not in_leave_grace:
+                    self._group_meta_cache.pop(room, None)
+                    self._group_meta_wall_ts.pop(room, None)
+                    self._group_meta_invalidated.add(room)
+                    self._group_meta_disk_dirty = True
+                self._pop_avatar_cache(room)
+                self._avatar_missing.pop(room, None)
+                self._bump_avatar_version(room)
         else:
-            if self._group_meta_enrich_task is not None:
-                self._group_meta_enrich_task.cancel()
-                self._group_meta_enrich_task = None
             self._group_cache.clear()
-            self._group_meta_cache.clear()
-            self._group_meta_wall_ts.clear()
-            self._group_meta_invalidated.clear()
-            self._group_meta_clear_disk = True
-            self._group_meta_disk_owner = ""
-            self._group_meta_disk_dirty = True
-            self._clear_avatar_cache()
-            self._avatar_missing.clear()
-        self._bump_avatar_version(room)
+            if not keep_meta:
+                if self._group_meta_enrich_task is not None:
+                    self._group_meta_enrich_task.cancel()
+                    self._group_meta_enrich_task = None
+                self._group_meta_cache.clear()
+                self._group_meta_wall_ts.clear()
+                self._group_explicit_left.clear()
+                self._group_meta_invalidated.clear()
+                self._group_meta_clear_disk = True
+                self._group_meta_disk_owner = ""
+                self._group_meta_disk_dirty = True
+                self._clear_avatar_cache()
+                self._avatar_missing.clear()
+                self._bump_avatar_version(None)
         self._directory_cache = None
         self._directory_dirty = True
 
@@ -573,10 +580,14 @@ class WebApp(
         """Immediately record a left-group tombstone so directory filtering reflects leave without lag."""
         if not room:
             return
+        now_m = time.monotonic()
         existing = self._group_meta_cache.get(room)
         ver = existing[1] if existing is not None else ""
         self._group_cache.pop(room, None)
-        self._put_group_meta_cache(room, None, ver, time.monotonic())
+        self._group_explicit_left[room] = now_m + 60.0
+        if len(self._group_explicit_left) > 200:
+            self._group_explicit_left = {k: v for k, v in self._group_explicit_left.items() if v > now_m}
+        self._put_group_meta_cache(room, None, ver, now_m)
         self._pop_avatar_cache(room)
         self._avatar_missing.pop(room, None)
         self._bump_avatar_version(room)
@@ -587,7 +598,7 @@ class WebApp(
         self._directory_cache = None
         self._directory_dirty = True
 
-    def invalidate_all_caches(self) -> None:
+    def invalidate_all_caches(self, *, keep_group_meta: bool = False) -> None:
         self._clear_avatar_cache()
         self._avatar_missing.clear()
         self._openim_rooms_missing.clear()
@@ -601,21 +612,23 @@ class WebApp(
         if self._directory_inflight is not None:
             self._directory_inflight.cancel()
             self._directory_inflight = None
-        if self._group_meta_enrich_task is not None:
-            self._group_meta_enrich_task.cancel()
-            self._group_meta_enrich_task = None
         self._contact_cache.clear()
         self._labels_cache = None
         self._directory_cache = None
         self._directory_dirty = True
         self._directory_snapshot_allowed = frozenset()
         self._group_cache.clear()
-        self._group_meta_cache.clear()
-        self._group_meta_wall_ts.clear()
-        self._group_meta_invalidated.clear()
-        self._group_meta_clear_disk = True
-        self._group_meta_disk_owner = ""
-        self._group_meta_disk_dirty = True
+        if not keep_group_meta:
+            if self._group_meta_enrich_task is not None:
+                self._group_meta_enrich_task.cancel()
+                self._group_meta_enrich_task = None
+            self._group_meta_cache.clear()
+            self._group_meta_wall_ts.clear()
+            self._group_explicit_left.clear()
+            self._group_meta_invalidated.clear()
+            self._group_meta_clear_disk = True
+            self._group_meta_disk_owner = ""
+            self._group_meta_disk_dirty = True
         self._moments_media_cache.clear()
         self._moments_media_cache_bytes = 0
         self._moments_media_kinds.clear()

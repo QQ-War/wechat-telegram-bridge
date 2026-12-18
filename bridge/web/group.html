@@ -1388,7 +1388,10 @@
   function applyServerState(data) {
     if (data.group) state.group = data.group;
     if (Array.isArray(data.members)) state.members = data.members;
-    if (data.group) writeCachedGroup(data);
+    if (data.group) {
+      writeCachedGroup(data);
+      if (data.group.isInGroup === false) clearDirCaches();
+    }
   }
 
   function setModalVisible(open) {

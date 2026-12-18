@@ -219,6 +219,16 @@ class GroupsWebMixin:
                     _safe_thread(),
                 )
                 g_copy = dict(g_obj)
+                self_id_g = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+                if not unavail and m_raw and self_id_g and g_copy.get("isInGroup") is not False:
+                    member_ids = {
+                        str(m.get("id") or m.get("username") or "").strip()
+                        for m in m_raw
+                        if isinstance(m, dict)
+                    }
+                    member_ids.discard("")
+                    if member_ids and self_id_g not in member_ids:
+                        g_copy["isInGroup"] = False
                 if isinstance(th, dict):
                     if isinstance(th.get("pinned"), bool):
                         g_copy["pinned"] = th["pinned"]

@@ -353,6 +353,8 @@ class GroupsMixin:
             short = announcement if len(announcement) <= 300 else announcement[:300] + "…"
             lines += ["", "📌 <b>群公告</b>", _esc(short)]
         in_group = g.get("isInGroup")
+        if in_group is not False and members_by_id and self._self_wxid and self._self_wxid not in members_by_id:
+            in_group = False
         if in_group is False:
             lines += ["", "⚠️ 你已经不在这个群里了。"]
         if note:
@@ -1188,7 +1190,7 @@ class GroupsMixin:
         gid = str(data.get("groupId") or "").strip()
         if not gid:
             if self.web_app is not None:
-                self.web_app.invalidate_group(None)
+                self.web_app.invalidate_group(None, keep_meta=True)
             return
         await self.on_wx_profile_changed(gid)
         if not self.cfg.bridge.group_system_notices or not self.wx_ready or not is_group_id(gid):

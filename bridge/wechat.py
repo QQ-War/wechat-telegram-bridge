@@ -1112,6 +1112,22 @@ class WeChatClient:
         data = await self._req("GET", self._a(f"groups/{_id(room)}/members/{_id(username)}"))
         return data.get("member")
 
+    async def group_member_status(self, room: str, username: str) -> tuple[str, dict | None]:
+        """Single-member lookup returning `(state, member_dict_or_None)`."""
+        data = await self._req("GET", self._a(f"groups/{_id(room)}/members/{_id(username)}"))
+        if not isinstance(data, dict):
+            return "", None
+        member = data.get("member")
+        return str(data.get("state") or "").strip().lower(), (member if isinstance(member, dict) else None)
+
+    async def group_members_sample(self, room: str, *, limit: int = 5) -> list[dict]:
+        """Fetch a single small page of non-deleted group members without full pagination."""
+        page_limit = max(1, min(200, int(limit)))
+        data = await self._req("GET", self._a(f"groups/{_id(room)}/members"), params={"limit": page_limit})
+        if not isinstance(data, dict):
+            return []
+        return [m for m in (data.get("items") or []) if isinstance(m, dict) and not m.get("deleted")]
+
     async def group_members(self, room: str, *, search: str | None = None) -> list[dict]:
         items: list[dict] = []
         seen: set[str] = set()

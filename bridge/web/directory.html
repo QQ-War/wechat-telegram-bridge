@@ -1760,6 +1760,7 @@
     loading: true,
     partial: false,
     summaryGroups: false,
+    groupsEnriching: false,
     error: '',
     busySync: false,
     busyAction: false,
@@ -1977,7 +1978,11 @@
       } catch (e) {
         if (controller && controller.signal.aborted) throw e;
       }
-      if (!res.ok) throw new Error((data && data.error) || ('请求失败（' + res.status + '）'));
+      if (!res.ok) {
+        var httpErr = new Error((data && data.error) || ('请求失败（' + res.status + '）'));
+        httpErr.status = res.status;
+        throw httpErr;
+      }
       if (!data || typeof data !== 'object') throw new Error('通讯录响应格式异常，请重试');
       if (data.ticket) {
         ticket = data.ticket;
@@ -2026,6 +2031,7 @@
       cachedDirMeta.blocked === state.blocked &&
       cachedDirMeta.counts === state.counts &&
       cachedDirMeta.summaryGroups === state.summaryGroups &&
+      cachedDirMeta.groupsEnriching === state.groupsEnriching &&
       cachedDirMeta.labelsRefreshPending === state.labelsRefreshPending &&
       cachedDirMeta.pendingRequests === (state.counts ? state.counts.pendingRequests : 0)
     ) {
@@ -2042,7 +2048,7 @@
       h1 = hashMixNum(h1, v);
       h2 = Math.imul(h2 ^ h1, 2246822519) >>> 0;
     }
-    mixNum((state.summaryGroups ? 1 : 0) | (state.labelsRefreshPending ? 2 : 0));
+    mixNum((state.summaryGroups ? 1 : 0) | (state.labelsRefreshPending ? 2 : 0) | (state.groupsEnriching ? 4 : 0));
     var c = state.counts || {};
     mixNum(c.friends || 0); mixNum(c.starred || 0); mixNum(c.blocked || 0);
     mixNum(c.pendingRequests || 0); mixNum(c.chatsOnly || 0); mixNum(c.groups || 0);
@@ -2122,6 +2128,7 @@
       blocked: state.blocked,
       counts: state.counts,
       summaryGroups: state.summaryGroups,
+      groupsEnriching: state.groupsEnriching,
       labelsRefreshPending: state.labelsRefreshPending,
       pendingRequests: state.counts ? state.counts.pendingRequests : 0
     };
@@ -2134,6 +2141,8 @@
     if (Array.isArray(data.friends)) state.friends = data.friends;
     if (Array.isArray(data.groups)) state.groups = data.groups;
     if (typeof data.summaryGroups === 'boolean') state.summaryGroups = data.summaryGroups;
+    if (typeof data.groupsEnriching === 'boolean') state.groupsEnriching = data.groupsEnriching;
+    else if (!state.summaryGroups) state.groupsEnriching = false;
     if (Array.isArray(data.labels)) state.labels = data.labels;
     if (typeof data.labelsRefreshPending === 'boolean') state.labelsRefreshPending = data.labelsRefreshPending;
     if (Array.isArray(data.officialAccounts)) state.officialAccounts = data.officialAccounts;
@@ -2152,7 +2161,14 @@
     }
     if (Array.isArray(data.friends) && !data.pending && !data.stale) {
       state.partial = false;
-      if (!skipCacheWrite) writeCachedDir(data);
+      if (!skipCacheWrite) {
+        if (!data.summaryGroups) writeCachedDir(data);
+        else {
+          if (cacheWriteTimer) { clearTimeout(cacheWriteTimer); cacheWriteTimer = null; }
+          pendingCacheSnap = null;
+          try { sessionStorage.removeItem(DIR_CACHE_KEY); } catch (e) {}
+        }
+      }
     }
   }
 
@@ -2314,7 +2330,15 @@
         window.location.href = res.pageUrl + (inTg ? location.hash : '');
       }
     } catch (e) {
-      showToast(e.message || '暂时无法打开群聊管理');
+      if (e && e.status === 403) {
+        if (cacheWriteTimer) { clearTimeout(cacheWriteTimer); cacheWriteTimer = null; }
+        pendingCacheSnap = null;
+        try { sessionStorage.removeItem(DIR_CACHE_KEY); } catch (err) {}
+        showToast('该群聊已不在当前通讯录中，正在刷新…');
+        loadDirectory(true);
+      } else {
+        showToast(e.message || '暂时无法打开群聊管理');
+      }
     } finally {
       state.busyAction = false;
     }
@@ -2644,6 +2668,29 @@
 
   // Actions
   var directoryLoading = false;
+  var groupEnrichTimer = null;
+  var groupEnrichPolls = 0;
+  var GROUP_ENRICH_POLL_MAX = 20;
+  var GROUP_ENRICH_POLL_MS = 2500;
+  function clearGroupEnrichPoll() {
+    if (groupEnrichTimer) { clearTimeout(groupEnrichTimer); groupEnrichTimer = null; }
+  }
+  function scheduleGroupEnrichPoll() {
+    clearGroupEnrichPoll();
+    if (!state.summaryGroups || !state.groupsEnriching || groupEnrichPolls >= GROUP_ENRICH_POLL_MAX) return;
+    groupEnrichPolls += 1;
+    groupEnrichTimer = setTimeout(function () {
+      groupEnrichTimer = null;
+      if (!state.summaryGroups || !state.groupsEnriching || document.hidden) return;
+      loadDirectory(true);
+    }, GROUP_ENRICH_POLL_MS);
+  }
+  window.addEventListener('pagehide', clearGroupEnrichPoll);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && state.summaryGroups && state.groupsEnriching && !directoryLoading && !groupEnrichTimer) {
+      scheduleGroupEnrichPoll();
+    }
+  });
   var DIRECTORY_LOAD_TIMEOUT_MS = 60000;
   var DIRECTORY_REQUEST_TIMEOUT_MS = 15000;
   var DIRECTORY_MIN_REMAINING_MS = 250;
@@ -2772,6 +2819,11 @@
       }
       if (isStale) {
         showToast('更新通讯录失败，当前显示已有数据');
+      } else if (state.summaryGroups && state.groupsEnriching) {
+        scheduleGroupEnrichPoll();
+      } else {
+        clearGroupEnrichPoll();
+        groupEnrichPolls = 0;
       }
     } catch (e) {
       if (!silent && !hadCache) {
@@ -2803,6 +2855,9 @@
     try {
       var data = await apiCall({action: 'sync_contacts'});
       applyDirState(data);
+      groupEnrichPolls = 0;
+      if (state.summaryGroups && state.groupsEnriching) scheduleGroupEnrichPoll();
+      else clearGroupEnrichPoll();
       showToast(data.message || '已从微信同步通讯录');
     } catch (e) {
       showToast(e.message || '同步通讯录失败');
@@ -4310,7 +4365,9 @@
     if (state.summaryGroups) {
       var note = document.createElement('p');
       note.className = 'summary-note';
-      note.textContent = '群聊较多，已按摘要快速加载（可能包含已退群）；打开单个群聊即可查看完整详情。';
+      note.textContent = state.groupsEnriching
+        ? '正在后台核验群聊状态，已退群聊将在完成后自动隐藏…'
+        : '群聊较多，已按摘要快速加载（可能包含已退群）；打开单个群聊即可查看完整详情。';
       body.appendChild(note);
     }
 

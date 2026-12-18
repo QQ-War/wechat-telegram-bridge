@@ -130,14 +130,16 @@ class DirectoryDaemon(GroupDaemon):
                 if q and q not in (g.get("displayName") or "").lower() and q not in g["id"].lower():
                     continue
                 if self.minimal_group_list:
-                    items.append({
+                    row = {
                         "id": g["id"],
                         "roomId": g["id"],
                         "displayName": g.get("displayName"),
                         "ownerId": g.get("ownerId"),
                         "announcement": g.get("announcement"),
-                        "version": str(g.get("version") or "1"),
-                    })
+                    }
+                    if not getattr(self, "omit_group_version", False):
+                        row["version"] = str(g.get("version") or "1")
+                    items.append(row)
                 else:
                     items.append(g)
             return httpx.Response(200, json={"items": items, "nextCursor": None})
@@ -1180,7 +1182,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             return [
                 p.rsplit("/groups/", 1)[1]
                 for m, p in self.daemon.http_calls
-                if m == "GET" and "/groups/" in p
+                if m == "GET" and "/groups/" in p and "/members" not in p
             ]
 
         # 1) Cold load enriches every group once and caches metadata (including left/removed negative entries)
@@ -2879,7 +2881,7 @@ async function runContactEmbeddedScenario(contactJs) {
             return [
                 p.rsplit("/groups/", 1)[1]
                 for m, p in self.daemon.http_calls
-                if m == "GET" and "/groups/" in p
+                if m == "GET" and "/groups/" in p and "/members" not in p
             ]
 
         # 1) Cold load enriches all <=200 groups, excludes left/removed groups, and persists group meta to SQLite
@@ -3196,6 +3198,256 @@ async function runContactEmbeddedScenario(contactJs) {
         async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{ct_data['contact']['avatarUrl']}") as r:
             self.assertEqual(r.status, 200)
             self.assertEqual(await r.read(), newer_av)
+
+    async def test_left_groups_stay_excluded_across_ttl_thread_events_sync_leave_and_preview(self):
+        from unittest.mock import patch
+        from bridge.web import load_text
+        from bridge.webapp import directory as dir_mod, server as srv_mod
+
+        self.daemon.minimal_group_list = True
+        self.daemon.omit_group_version = True
+        left_ids = {f"990{i}@chatroom" for i in range(5)}
+        for i in range(205):
+            gid = f"990{i}@chatroom"
+            self.daemon.add_group(
+                gid, f"核验群{i}", isInGroup=(gid not in left_ids), savedToContacts=False,
+            )
+
+        app = self.b.web_app
+        app.invalidate_all_caches()
+        app._bg_prewarm_enabled = True
+        self.b.wx_state = "online"
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 1) Cold load >200 versionless groups schedules background enrichment and exposes groupsEnriching=True
+        with patch.object(dir_mod, "_GROUP_BG_ENRICH_YIELD", 0.0):
+            async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+                self.assertEqual(r.status, 200)
+                first = await r.json()
+            self.assertTrue(first["summaryGroups"])
+            self.assertTrue(first.get("groupsEnriching"))
+            task = app._group_meta_enrich_task
+            self.assertIsNotNone(task)
+            await asyncio.wait_for(task, timeout=10.0)
+
+        # 2) Versionless catalog entries >1h old (in RAM and after idle prune/restart) must NOT resurrect left groups
+        stale_mono = time.monotonic() - (dir_mod._GROUP_META_CACHE_TTL + 600.0)
+        stale_wall = time.time() - (dir_mod._GROUP_META_CACHE_TTL + 600.0)
+        for gid, (meta_v, ver_v, _) in list(app._group_meta_cache.items()):
+            app._group_meta_cache[gid] = (meta_v, ver_v, stale_mono)
+            app._group_meta_wall_ts[gid] = stale_wall
+        app._group_meta_disk_dirty = True
+        await app._save_group_meta_snapshot(app._directory_identity())
+
+        # 2a) Active RAM past 1h without idle prune
+        app.invalidate_directory()
+        with patch.object(dir_mod, "_GROUP_BG_ENRICH_YIELD", 0.0):
+            async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+                self.assertEqual(r.status, 200)
+                after_ram_ttl = await r.json()
+            if app._group_meta_enrich_task is not None:
+                await asyncio.wait_for(app._group_meta_enrich_task, timeout=10.0)
+        self.assertFalse(after_ram_ttl["summaryGroups"])
+        self.assertTrue(left_ids.isdisjoint({g["id"] for g in after_ram_ttl["groups"]}))
+
+        # 2b) After idle prune + SQLite restore past 1h on versionless catalog
+        for gid, (meta_v, ver_v, _) in list(app._group_meta_cache.items()):
+            app._group_meta_cache[gid] = (meta_v, ver_v, stale_mono)
+            app._group_meta_wall_ts[gid] = stale_wall
+        app._group_meta_disk_dirty = True
+        access_ts = time.monotonic()
+        app._last_web_access_at = access_ts
+        with patch.object(srv_mod, "schedule_trim_memory"):
+            await app.prune_idle_caches(idle_seconds=600.0, now=access_ts + 700.0)
+        self.assertEqual(len(app._group_meta_cache), 0)
+        with patch.object(dir_mod, "_GROUP_BG_ENRICH_YIELD", 0.0):
+            async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+                self.assertEqual(r.status, 200)
+                after_disk_ttl = await r.json()
+            if app._group_meta_enrich_task is not None:
+                await asyncio.wait_for(app._group_meta_enrich_task, timeout=10.0)
+        self.assertFalse(after_disk_ttl["summaryGroups"])
+        self.assertTrue(left_ids.isdisjoint({g["id"] for g in after_disk_ttl["groups"]}))
+
+        # 3) Versioned catalog entries >1h old in RAM (without idle prune) must still hit without detail calls
+        self.daemon.omit_group_version = False
+        for gid, (meta_v, _, _) in list(app._group_meta_cache.items()):
+            app._group_meta_cache[gid] = (meta_v, "1", stale_mono)
+        app.invalidate_directory()
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_ver_ram_ttl = await r.json()
+        self.assertFalse(after_ver_ram_ttl["summaryGroups"])
+        self.assertTrue(left_ids.isdisjoint({g["id"] for g in after_ver_ram_ttl["groups"]}))
+        self.assertFalse(any(m == "GET" and "/groups/" in p for m, p in self.daemon.http_calls))
+
+        # 4) SSE thread.updated (on active + left groups) & bulk group.updated (groupId=None) preserve tombstones
+        for gid in ("9900@chatroom", "9901@chatroom", "9905@chatroom"):
+            await self.b.handle_event({"kind": "thread.updated", "data": {"threadId": gid}})
+        await self.b.handle_event({"kind": "group.updated", "data": {"groupId": None}})
+        self.daemon.http_calls.clear()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_sse = await r.json()
+        self.assertFalse(after_sse["summaryGroups"])
+        self.assertTrue(left_ids.isdisjoint({g["id"] for g in after_sse["groups"]}))
+        self.assertFalse(any(m == "GET" and "/groups/" in p for m, p in self.daemon.http_calls))
+
+        # 5) Explicit sync_contacts on >200 groups must NOT resurrect known left groups
+        with patch.object(dir_mod, "_GROUP_BG_ENRICH_YIELD", 0.0):
+            async with self.http.post(
+                f"{self.base}/directory/groups/data",
+                json={"initData": owner_init, "action": "sync_contacts"},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                after_sync = await r.json()
+            if app._group_meta_enrich_task is not None:
+                await asyncio.wait_for(app._group_meta_enrich_task, timeout=10.0)
+        self.assertTrue(left_ids.isdisjoint({g["id"] for g in after_sync["groups"]}))
+
+        # 6) Leaving an unbridged group followed immediately by SSE group.updated (while daemon still lags
+        #    with isInGroup=True) must keep the left group excluded AND filter stale disk previews
+        unbridged_room = "9906@chatroom"
+        self.daemon.groups[unbridged_room]["isInGroup"] = True
+        self.daemon.group_members[unbridged_room] = [{"id": SELF_ID, "displayName": "我"}]
+        async with self.http.post(
+            f"{self.base}/group/r_9906/data",
+            json={"initData": owner_init, "action": "leave"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+        # Simulate lagging daemon: still reports isInGroup=True and fires group.updated for the unbridged group
+        self.daemon.groups[unbridged_room]["isInGroup"] = True
+        await self.b.handle_event({
+            "kind": "group.updated",
+            "data": {"groupId": unbridged_room, "source": "native_mutation"},
+        })
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_unbridged_leave = await r.json()
+        self.assertNotIn(unbridged_room, {g["id"] for g in after_unbridged_leave["groups"]})
+
+        # 7) Opening a left group in Group Mini App immediately invalidates cached directory state
+        opened_left = "9907@chatroom"
+        self.daemon.groups[opened_left]["isInGroup"] = False
+        self.daemon.group_members[opened_left] = []
+        self.assertIsNotNone(app._directory_cache)
+        async with self.http.post(f"{self.base}/group/r_9907/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+        self.assertIsNone(app._directory_cache)
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            after_open_left = await r.json()
+        self.assertNotIn(opened_left, {g["id"] for g in after_open_left["groups"]})
+
+        # 8) Progressive disk snapshot (fresh hit and preview) filters known left tombstones immediately
+        disk_left = "9908@chatroom"
+        app._directory_cache = None
+        app._directory_dirty = False
+        app.mark_group_left(disk_left)
+        await app._save_group_meta_snapshot(app._directory_identity())
+        # Simulate process restart where directory:v1 still contains disk_left, but group_meta:v1 has tombstone
+        app._group_meta_cache.clear()
+        app._group_explicit_left.clear()
+        app._group_meta_disk_owner = ""
+        app._directory_cache = None
+        app._directory_dirty = False
+        async with self.http.post(
+            f"{self.base}/directory/groups/data",
+            json={"initData": owner_init, "progressive": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            prog_disk = await r.json()
+        self.assertNotIn(disk_left, {g["id"] for g in prog_disk["groups"]})
+
+        # 9) Frontend guards: directory.html does not cache summaryGroups to sessionStorage and polls groupsEnriching
+        dir_html = load_text("directory.html")
+        self.assertIn("groupsEnriching", dir_html)
+        self.assertIn("!data.summaryGroups", dir_html)
+        group_html = load_text("group.html")
+        self.assertIn("data.group.isInGroup === false", group_html)
+
+    async def test_small_group_list_excludes_per_group_profile_unavailable_and_self_absent_groups(self):
+        from bridge.web import load_text
+
+        self.daemon.minimal_group_list = True
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # Simulate a ~30-group account with:
+        # 1) Active ordinary & WeCom groups (some with synced members including self, some unsynced/empty)
+        self.daemon.groups[ROOM_SAVED].update({"isInGroup": True, "savedToContacts": True, "version": "1"})
+        self.daemon.group_members[ROOM_SAVED] = [
+            {"id": SELF_ID, "displayName": "我"},
+            {"id": FRIEND_L, "displayName": "林梅"},
+        ]
+        self.daemon.groups[ROOM_OTHER].update({"isInGroup": None, "savedToContacts": False, "version": "1"})
+        self.daemon.group_members[ROOM_OTHER] = [
+            {"id": SELF_ID, "displayName": "我"},
+            {"id": WECOM_USER, "displayName": "陈经理"},
+        ]
+        unsynced_active = "310@chatroom"
+        self.daemon.add_group(unsynced_active, "未同步成员群", isInGroup=True, savedToContacts=False, version="1")
+        # unsynced_active has no cached members ([]), must NOT be falsely excluded
+
+        # 2) Two exited WeCom groups whose GET /groups/{id} always returns 409 profile_unavailable
+        unavail_wecom_1 = "321@im.chatroom"
+        unavail_wecom_2 = "322@im.chatroom"
+        self.daemon.add_group(unavail_wecom_1, "已退企微群1", isInGroup=None, savedToContacts=False, version="1")
+        self.daemon.add_group(unavail_wecom_2, "已退企微群2", isInGroup=None, savedToContacts=False, version="1")
+        self.daemon.group_detail_errors[unavail_wecom_1] = (409, "profile_unavailable")
+        self.daemon.group_detail_errors[unavail_wecom_2] = (409, "profile_unavailable")
+
+        # 3) Exited ordinary group and exited WeCom group whose GET /groups/{id} returns 200 OK
+        #    with isInGroup=True / None, yet their populated member list does NOT contain SELF_ID
+        absent_ordinary = "331@chatroom"
+        absent_wecom = "332@im.chatroom"
+        self.daemon.add_group(absent_ordinary, "列表无我普通群", isInGroup=True, savedToContacts=False, version="1")
+        self.daemon.group_members[absent_ordinary] = [
+            {"id": FRIEND_A, "displayName": "安娜"},
+            {"id": FRIEND_L, "displayName": "林梅"},
+        ]
+        self.daemon.add_group(absent_wecom, "列表无我企微群", isInGroup=None, savedToContacts=False, version="1")
+        self.daemon.group_members[absent_wecom] = [
+            {"id": WECOM_USER, "displayName": "陈经理"},
+        ]
+
+        # 4) Ordinary exited group with explicit isInGroup=False listed AFTER the profile_unavailable WeCom groups
+        explicit_left = "340@chatroom"
+        self.daemon.add_group(explicit_left, "明确已退群", isInGroup=False, savedToContacts=False, version="1")
+
+        # Add more normal active groups to mirror a ~30-group account
+        for i in range(24):
+            gid = f"35{i:02d}@chatroom"
+            self.daemon.add_group(gid, f"正常群{i}", isInGroup=True, savedToContacts=False, version="1")
+            self.daemon.group_members[gid] = [{"id": SELF_ID, "displayName": "我"}]
+
+        app = self.b.web_app
+        app.invalidate_all_caches()
+        async with self.http.post(f"{self.base}/directory/groups/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            data = await r.json()
+
+        self.assertFalse(data["summaryGroups"])
+        got_ids = {g["id"] for g in data["groups"]}
+        # Active groups (synced and unsynced) stay
+        self.assertIn(ROOM_SAVED, got_ids)
+        self.assertIn(ROOM_OTHER, got_ids)
+        self.assertIn(unsynced_active, got_ids)
+        # Per-group profile_unavailable WeCom groups, self-absent groups, and explicit isInGroup=False are ALL excluded
+        for gone in (unavail_wecom_1, unavail_wecom_2, absent_ordinary, absent_wecom, explicit_left):
+            self.assertNotIn(gone, got_ids, f"Expected {gone} to be excluded")
+
+        # Group Mini App directly opening a self-absent group also marks isInGroup=False and canLeave=False
+        async with self.http.post(f"{self.base}/group/r_331/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            g_state = await r.json()
+        self.assertFalse(g_state["group"]["isInGroup"])
+        self.assertFalse(g_state["group"]["canLeave"])
+
+        # Frontend refreshes stale directory cache if open_group ever receives 403
+        dir_html = load_text("directory.html")
+        self.assertIn("open_group", dir_html)
+        self.assertIn("status === 403", dir_html)
 
 
 if __name__ == "__main__":
