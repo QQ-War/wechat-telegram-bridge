@@ -291,18 +291,32 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   // Video state: WebCodecs H.264 Annex-B preferred when supported, Canvas JPEG universal fallback.
   // On iOS/Safari (WKWebView), VideoDecoder lacks software fallback and Apple VideoToolbox rejects WeChat's
   // Vcodec1->H.264 passthrough bitstreams, so iOS always requests server-transcoded JPEG on the receive path.
+  const H264_ENC_TIERS = [
+    {w: 1920, h: 1080, codecs: ['avc1.420028', 'avc1.42e028']},
+    {w: 1280, h: 720, codecs: ['avc1.42001f', 'avc1.42e01f']},
+    {w: 640, h: 480, codecs: ['avc1.42001e', 'avc1.42e01e']},
+  ];
   let h264EncCodec = 'avc1.42001e', h264DecCodec = 'avc1.42001e';
+  const h264EncTiers = [];
+  let h264EncCap = {w: 1920, h: 1080};
   let videoCaps = {sendCodecs: ['jpeg'], receiveCodecs: ['jpeg'], maxWidth: 640, maxHeight: 480, maxFps: 15};
   const videoCapsReady = (async () => {
     let enc = false, dec = false;
+    let maxW = 640, maxH = 480;
     if (typeof VideoEncoder === 'function' && VideoEncoder.isConfigSupported) {
-      for (const c of ['avc1.42001e', 'avc1.42e01e']) {
-        try {
-          const s = await VideoEncoder.isConfigSupported({
-            codec: c, width: 640, height: 480, avc: {format: 'annexb'},
-          });
-          if (s && s.supported) { h264EncCodec = c; enc = true; break; }
-        } catch (e) {}
+      for (const tier of H264_ENC_TIERS) {
+        for (const c of tier.codecs) {
+          try {
+            const s = await VideoEncoder.isConfigSupported({
+              codec: c, width: tier.w, height: tier.h, avc: {format: 'annexb'},
+            });
+            if (s && s.supported) {
+              h264EncTiers.push({w: tier.w, h: tier.h, codec: c});
+              if (!enc) { h264EncCodec = c; maxW = tier.w; maxH = tier.h; enc = true; }
+              break;
+            }
+          } catch (e) {}
+        }
       }
     }
     if (!IS_IOS_OR_SAFARI && typeof VideoDecoder === 'function' && VideoDecoder.isConfigSupported) {
@@ -316,13 +330,28 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     videoCaps = {
       sendCodecs: enc ? ['h264', 'jpeg'] : ['jpeg'],
       receiveCodecs: dec ? ['h264', 'jpeg'] : ['jpeg'],
-      maxWidth: 640, maxHeight: 480, maxFps: 15,
+      maxWidth: maxW, maxHeight: maxH, maxFps: 15,
     };
     return videoCaps;
   })();
 
-  let camStream = null, camStarting = null, camFacing = 'user', camGen = 0;
-  let videoEncoder = null, encDims = null, encRotated = false, forceKeyframe = true, framesSinceKf = 0, lastSendGen = null;
+  function pickH264EncCodec(w, h) {
+    const longEdge = Math.max(w, h), shortEdge = Math.min(w, h);
+    for (let i = h264EncTiers.length - 1; i >= 0; i--) {
+      const t = h264EncTiers[i];
+      if (longEdge <= t.w && shortEdge <= t.h) return t.codec;
+    }
+    return h264EncTiers.length ? h264EncTiers[0].codec : h264EncCodec;
+  }
+
+  function stepDownH264Cap(w, h) {
+    const longEdge = Math.max(w, h), shortEdge = Math.min(w, h);
+    if (longEdge > 1280 || shortEdge > 720) h264EncCap = {w: 1280, h: 720};
+    else if (longEdge > 640 || shortEdge > 480) h264EncCap = {w: 640, h: 480};
+  }
+
+  let camStream = null, camStarting = null, camFacing = 'user', camGen = 0, camRequestedSize = {w: 640, h: 480};
+  let videoEncoder = null, encDims = null, encRotated = false, encBitrate = 0, encCodec = '', forceKeyframe = true, framesSinceKf = 0, lastSendGen = null;
   let captureTimer = null, captureBusy = false;
   const capCanvas = document.createElement('canvas');
   const capCtx = capCanvas.getContext('2d');
@@ -387,23 +416,30 @@ border-top-color:#fff;animation:spin .8s linear infinite}
 
   function sendVideoBinary(gen, kind, flags, tsMicros, payload) {
     if (!payload || payload.byteLength > 524288) return false;
-    if (!ws || ws.readyState !== 1 || ws.bufferedAmount > 48000) {
+    const vs = st && st.videoSend;
+    const isHd = !!(vs && ((vs.maxWidth || 640) > 640 || (vs.maxHeight || 480) > 480));
+    const maxBuf = isHd ? 262144 : 48000;
+    if (!ws || ws.readyState !== 1 || ws.bufferedAmount > maxBuf) {
       if (kind === 3) forceKeyframe = true;
       return false;
     }
-    if (!st || !st.mine || !isCameraOn() || !st.videoSend || !st.videoSend.active) return false;
+    if (!st || !st.mine || !isCameraOn() || !vs || !vs.active) return false;
     ws.send(packWxv1(gen, kind, flags, tsMicros, payload));
     return true;
   }
 
   function closeEncoder() {
     if (videoEncoder) { try { videoEncoder.close(); } catch (e) {} videoEncoder = null; }
-    encDims = null; encRotated = false; framesSinceKf = 0;
+    encDims = null; encRotated = false; encBitrate = 0; encCodec = ''; framesSinceKf = 0;
   }
 
   function ensureH264Encoder(w, h, fps, bitrateKbps, rotated) {
     if (typeof VideoEncoder !== 'function' || typeof VideoFrame !== 'function') return false;
-    if (videoEncoder && videoEncoder.state === 'configured' && encDims && encDims.w === w && encDims.h === h && encRotated === rotated) {
+    const codec = pickH264EncCodec(w, h);
+    const bitrate = Math.max(200, bitrateKbps || 600) * 1000;
+    if (videoEncoder && videoEncoder.state === 'configured' && encDims
+        && encDims.w === w && encDims.h === h && encRotated === rotated
+        && encBitrate === bitrate && encCodec === codec) {
       return true;
     }
     closeEncoder();
@@ -416,11 +452,17 @@ border-top-color:#fff;animation:spin .8s linear infinite}
           const flags = (chunk.type === 'key' ? 1 : 0) | (rotated ? 4 : 0);
           sendVideoBinary(st.videoSend.generation, 3, flags, chunk.timestamp, bytes);
         },
-        error: () => { closeEncoder(); },
+        error: () => {
+          const prev = encDims;
+          closeEncoder();
+          if (prev && (Math.max(prev.w, prev.h) > 640 || Math.min(prev.w, prev.h) > 480)) {
+            stepDownH264Cap(prev.w, prev.h);
+          }
+        },
       });
       const baseCfg = {
-        codec: h264EncCodec, width: w, height: h,
-        bitrate: Math.max(200, bitrateKbps || 600) * 1000,
+        codec: codec, width: w, height: h,
+        bitrate: bitrate,
         framerate: fps, avc: {format: 'annexb'},
       };
       try {
@@ -428,9 +470,14 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       } catch (e) {
         encoder.configure(baseCfg);
       }
-      videoEncoder = encoder; encDims = {w: w, h: h}; encRotated = rotated; forceKeyframe = true; framesSinceKf = 0;
+      videoEncoder = encoder; encDims = {w: w, h: h}; encRotated = rotated; encBitrate = bitrate; encCodec = codec;
+      forceKeyframe = true; framesSinceKf = 0;
       return true;
-    } catch (e) { closeEncoder(); return false; }
+    } catch (e) {
+      closeEncoder();
+      stepDownH264Cap(w, h);
+      return false;
+    }
   }
 
   function syncPipLayout() {
@@ -449,8 +496,33 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   }
   ['loadedmetadata', 'resize'].forEach((ev) => $('selfVideo').addEventListener(ev, syncPipLayout));
 
+  function desiredCameraSize() {
+    const vs = st && st.videoSend;
+    const capW = (videoCaps && videoCaps.maxWidth) || 640;
+    const capH = (videoCaps && videoCaps.maxHeight) || 480;
+    const srvW = (vs && vs.maxWidth) || (st && st.videoMaxWidth) || 640;
+    const srvH = (vs && vs.maxHeight) || (st && st.videoMaxHeight) || 480;
+    const allowHd = !(st && st.group) && (!vs || vs.codec === 'h264');
+    const w = allowHd ? Math.min(capW, srvW, h264EncCap.w, 1920) : 640;
+    const h = allowHd ? Math.min(capH, srvH, h264EncCap.h, 1080) : 480;
+    return {w: Math.max(640, w), h: Math.max(480, h)};
+  }
+
   function cameraConstraints(facing) {
-    return {facingMode: facing, width: {ideal: 640}, height: {ideal: 480}, frameRate: {ideal: 15}};
+    const sz = desiredCameraSize();
+    camRequestedSize = sz;
+    return {facingMode: facing, width: {ideal: sz.w}, height: {ideal: sz.h}, frameRate: {ideal: 15}};
+  }
+
+  function maybeUpgradeCamera() {
+    if (!camStream || !st || st.phase !== 'active' || !st.videoSend || !st.videoSend.active) return;
+    const sz = desiredCameraSize();
+    if (sz.w <= camRequestedSize.w && sz.h <= camRequestedSize.h) return;
+    camRequestedSize = sz;
+    const tr = camStream.getVideoTracks && camStream.getVideoTracks()[0];
+    if (tr && typeof tr.applyConstraints === 'function') {
+      tr.applyConstraints({width: {ideal: sz.w}, height: {ideal: sz.h}, frameRate: {ideal: 15}}).catch(() => {});
+    }
   }
 
   function requestCamera(facing) {
@@ -513,9 +585,12 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       const vid = $('selfVideo');
       if (st && st.mine && st.phase === 'active' && isCameraOn() && vs && vs.active && vid && vid.readyState >= 2 && vid.videoWidth > 0 && !captureBusy) {
         const vw = vid.videoWidth, vh = vid.videoHeight;
-        const limW = Math.min(vs.maxWidth || 640, 640), limH = Math.min(vs.maxHeight || 480, 480);
         const useH264 = vs.codec === 'h264' && typeof VideoEncoder === 'function' && typeof VideoFrame === 'function' && capCtx;
-        // Portrait mobile camera (e.g. 480x640) rotated 90 deg CCW becomes 640x480, fitting maxWidth x maxHeight at full resolution.
+        const capLimW = useH264 ? Math.min(1920, h264EncCap.w) : 640;
+        const capLimH = useH264 ? Math.min(1080, h264EncCap.h) : 480;
+        const limW = Math.min(vs.maxWidth || 640, capLimW), limH = Math.min(vs.maxHeight || 480, capLimH);
+        // Portrait mobile camera (e.g. 480x640 or 1080x1920) rotated 90 deg CCW becomes 640x480 or 1920x1080,
+        // fitting maxWidth x maxHeight at full resolution.
         const boxW = (useH264 && vw < vh) ? Math.min(limW, limH) : limW;
         const boxH = (useH264 && vw < vh) ? Math.max(limW, limH) : limH;
         const scale = Math.min(1, boxW / vw, boxH / vh);
@@ -524,7 +599,10 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         if (useH264) {
           // Pre-rotate outgoing H.264 90 deg CCW and signal FLAG_ROTATE_90 (+90 deg CW) per agent-wechat #661
           const encW = h, encH = w;
-          if (ensureH264Encoder(encW, encH, fps, vs.bitrateKbps || 600, true) && videoEncoder.encodeQueueSize <= 2) {
+          const steppedDown = h264EncCap.w < (vs.maxWidth || 640) || h264EncCap.h < (vs.maxHeight || 480);
+          const sizeKbps = Math.max(600, Math.min(3375, Math.round((w * h * 500) / (640 * 480))));
+          const targetKbps = steppedDown ? Math.min(vs.bitrateKbps || sizeKbps, sizeKbps) : (vs.bitrateKbps || sizeKbps);
+          if (ensureH264Encoder(encW, encH, fps, targetKbps, true) && videoEncoder.encodeQueueSize <= 2) {
             let vf = null;
             try {
               if (capCanvas.width !== encW || capCanvas.height !== encH) { capCanvas.width = encW; capCanvas.height = encH; }
@@ -2672,7 +2750,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     const showPip = (p === 'calling' || p === 'connecting' || p === 'active') && !!st.mine && isCameraOn() && !!camStream;
     $('stage').hidden = !showStage;
     $('pip').hidden = !showPip;
-    if (showPip && p === 'active' && st.videoSend && st.videoSend.active) scheduleCapture();
+    if (showPip && p === 'active' && st.videoSend && st.videoSend.active) { maybeUpgradeCamera(); scheduleCapture(); }
     renderPeers(!!(st.group && (p === 'active' || p === 'connecting' || p === 'calling') && !showStage));
     syncWorkletTx();
     syncWorkletSpeaker();

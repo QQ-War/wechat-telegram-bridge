@@ -1328,6 +1328,147 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await vws.close()
 
+    async def test_direct_hd_video_negotiation_passthrough_bitrate_conference_sd_and_buffer(self):
+        from bridge.webapp import VIDEO_WS_MAX_BUFFER, encode_wxv1_frame
+        from bridge.webapp.calls import _sanitize_video_caps
+
+        self.daemon.add_thread("wxid_alice", "Alice")
+        # 1) Sanitization rules: HD allowed only with H.264 send + both dims + HD host ceiling + direct call
+        host_hd = {"sendCodecs": ["h265", "h264", "jpeg"], "receiveCodecs": ["h265", "h264", "jpeg"],
+                   "maxWidth": 1920, "maxHeight": 1080, "maxFps": 15}
+        host_sd = {"sendCodecs": ["h264", "jpeg"], "receiveCodecs": ["h264", "jpeg"],
+                   "maxWidth": 640, "maxHeight": 480, "maxFps": 15}
+        browser_hd = {"sendCodecs": ["h264", "jpeg"], "receiveCodecs": ["h264", "jpeg"],
+                      "maxWidth": 1920, "maxHeight": 1080, "maxFps": 15}
+        self.assertEqual(
+            _sanitize_video_caps(browser_hd, host_caps=host_hd, allow_hd=True),
+            {"sendCodecs": ["h264", "jpeg"], "receiveCodecs": ["h264", "jpeg"],
+             "maxWidth": 1920, "maxHeight": 1080, "maxFps": 15},
+        )
+        # Legacy SD daemon clamps browser HD down to 640x480
+        self.assertEqual(
+            _sanitize_video_caps(browser_hd, host_caps=host_sd, allow_hd=True)["maxWidth"], 640,
+        )
+        self.assertEqual(
+            _sanitize_video_caps(browser_hd, host_caps=host_sd, allow_hd=True)["maxHeight"], 480,
+        )
+        # Conference call stays capped at SD even on an HD daemon
+        conf_caps = _sanitize_video_caps(browser_hd, host_caps=host_hd, allow_hd=False)
+        self.assertEqual((conf_caps["maxWidth"], conf_caps["maxHeight"]), (640, 480))
+        # JPEG-only browser stays capped at SD
+        jpeg_caps = _sanitize_video_caps(
+            {"sendCodecs": ["jpeg"], "receiveCodecs": ["jpeg"], "maxWidth": 1920, "maxHeight": 1080, "maxFps": 15},
+            host_caps=host_hd, allow_hd=True,
+        )
+        self.assertEqual((jpeg_caps["maxWidth"], jpeg_caps["maxHeight"]), (640, 480))
+        # Partial dimensions (missing maxHeight) fall back to SD ceilings
+        partial_caps = _sanitize_video_caps(
+            {"sendCodecs": ["h264", "jpeg"], "receiveCodecs": ["h264", "jpeg"], "maxWidth": 1920, "maxFps": 15},
+            host_caps=host_hd, allow_hd=True,
+        )
+        self.assertEqual((partial_caps["maxWidth"], partial_caps["maxHeight"]), (640, 480))
+
+        # 2) End-to-end direct HD video answer with passthrough bitrate derivation & HD uplink buffer
+        await self.b.handle_call_event({
+            "type": "hello", "protocolVersion": 4, "clientId": "ctl-hd", "conferenceInvitations": [],
+            "capabilities": {
+                "directAudio": True, "directVideo": True,
+                "conferenceCreate": True, "conferenceJoin": True, "conferenceInvite": True,
+                "conferenceAudio": True, "conferenceVideo": True,
+            },
+            "audioFormat": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+            "videoCapabilities": host_hd,
+        })
+        self.ready_payload = {
+            "type": "media.ready",
+            "protocolVersion": 4,
+            "sendTracks": [
+                {"media": "audio", "id": 1, "generation": 1, "direction": "send",
+                 "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20}},
+                {"media": "video", "id": 65537, "generation": 1, "direction": "send", "active": True,
+                 "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 1920, "maxHeight": 1080, "maxFps": 15}},
+            ],
+            "receiveTracks": [
+                {"media": "audio", "id": 2, "generation": 1, "direction": "receive",
+                 "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20}},
+                {"media": "video", "id": 65538, "generation": 1, "direction": "receive",
+                 "participantId": "wxid_alice", "active": True,
+                 "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 640, "maxHeight": 480, "maxFps": 15}},
+            ],
+        }
+
+        async def on_hd_cmd(cmd):
+            if cmd["type"] == "call.answer":
+                async def connected():
+                    await asyncio.sleep(0.01)
+                    await self.b.handle_call_event({"type": "call.state", "call": {
+                        "callId": "vid-hd-1", "revision": 3, "kind": "direct", "callType": "video",
+                        "direction": "incoming", "state": "connected", "ownedByThisClient": True}})
+                asyncio.create_task(connected())
+                return {"type": "command.result", "status": "accepted", "callId": "vid-hd-1", "ownerToken": "own-hd1"}
+            return None
+
+        self.sock.on_command = on_hd_cmd
+        self.sock.commands.clear()
+        await self.b.handle_call_event({"type": "call.offered", "offer": {
+            "callId": "vid-hd-1", "revision": 2, "kind": "direct", "callType": "video", "callerId": "wxid_alice"}})
+        tok = _button_urls(self.b.bot.sent[-1])[0].rsplit("/", 1)[1]
+        ws = await self._page(tok, video_caps=browser_hd)
+        try:
+            st0 = await self._next_json(ws)
+            self.assertEqual((st0.get("videoMaxWidth"), st0.get("videoMaxHeight")), (1920, 1080))
+            await ws.send_json({"type": "answer", "cameraEnabled": True, "videoCaps": browser_hd})
+            st_active = await self._next_json(ws, pred=lambda m: m.get("phase") == "active")
+            ready_cmds = [c for c in self.sock.commands if c["type"] == "call.ready" and c.get("ready")]
+            self.assertTrue(ready_cmds)
+            self.assertEqual((ready_cmds[-1]["video"]["maxWidth"], ready_cmds[-1]["video"]["maxHeight"]), (1920, 1080))
+            vsend = st_active["videoSend"]
+            self.assertEqual((vsend["maxWidth"], vsend["maxHeight"]), (1920, 1080))
+            self.assertEqual(vsend["bitrateKbps"], 3375)
+
+            # HD uplink allows buffer bursts above SD's 2x limit (e.g. 3x = 192 KiB) without dropping
+            self.media.write_buffer_size = lambda: VIDEO_WS_MAX_BUFFER * 3
+            tx_before = len(self.media.sent_bytes)
+            kf = encode_wxv1_frame(1, WXCM_KIND_H264, 0x05, 1000, b"\x00\x00\x00\x01\x65\x88")
+            await ws.send_bytes(kf)
+            await self._until(lambda: len(self.media.sent_bytes) == tx_before + 1)
+
+            # Congestion above HD's 8x limit drops P-frame
+            self.media.write_buffer_size = lambda: VIDEO_WS_MAX_BUFFER * 9
+            pf = encode_wxv1_frame(1, WXCM_KIND_H264, 0x04, 2000, b"\x00\x00\x00\x01\x41\x9a")
+            await ws.send_bytes(pf)
+            await asyncio.sleep(0.03)
+            self.assertEqual(len(self.media.sent_bytes), tx_before + 1)
+            self.media.write_buffer_size = lambda: 0
+
+            # 720p passthrough track update derives 1500 kbps
+            await self.b.handle_call_event({
+                "type": "track.updated",
+                "callId": "vid-hd-1",
+                "track": {
+                    "media": "video", "id": 65537, "generation": 2, "direction": "send", "active": True,
+                    "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 1280, "maxHeight": 720, "maxFps": 15},
+                },
+            })
+            st_720 = await self._next_json(ws, pred=lambda m: (m.get("videoSend") or {}).get("generation") == 2)
+            self.assertEqual(st_720["videoSend"]["bitrateKbps"], 1500)
+        finally:
+            await ws.close()
+
+        # 3) Conference invite state keeps videoMaxWidth/Height at SD 640x480 even on an HD daemon
+        self.daemon.add_thread("999@chatroom", "Dev Group", kind="group")
+        await self.b.handle_call_event({"type": "conference.invitations", "invitations": [{
+            "invitationId": "inv-hd-check", "revision": 1, "groupId": "999@chatroom",
+            "callerId": "wxid_alice", "callType": "video",
+        }]})
+        itok = _button_urls(self.b.bot.sent[-1])[0].rsplit("/", 1)[1]
+        iws = await self._page(itok, video_caps=browser_hd)
+        try:
+            ist = await self._next_json(iws)
+            self.assertEqual((ist.get("videoMaxWidth"), ist.get("videoMaxHeight")), (640, 480))
+        finally:
+            await iws.close()
+
 
 class BrowserAudioAndVideoJsTests(unittest.TestCase):
     def test_worklet_upsampling_downsampling_tx_gate_and_smooth_jitter_buffer(self):
@@ -3735,4 +3876,245 @@ async function runCase(mode) {{
         res = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
         self.assertIn("H264_MID_CALL_RESIZE_OK", res.stdout)
+
+    def test_call_html_hd_1080p_h264_probing_camera_encoding_and_fallback_in_node(self):
+        import re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        web_dir = Path(__file__).resolve().parent.parent / "bridge" / "web"
+        html = (web_dir / "call.html").read_text(encoding="utf-8")
+        worklet = (web_dir / "worklet.js").read_text(encoding="utf-8")
+        rendered = (
+            html.replace("__NONCE__", "testnonce")
+            .replace("__CFG__", json.dumps({"base": "/wxcall"}))
+            .replace("__WORKLET__", json.dumps(worklet))
+        )
+        main_js = re.findall(r'<script nonce="testnonce">([\s\S]*?)</script>', rendered)[1]
+
+        harness = f"""
+const vm = require('vm');
+const MAIN_JS = {json.dumps(main_js)};
+
+async function runScenario(opts) {{
+  const timers = [];
+  let nextTimerId = 1;
+  const gumCalls = [];
+  const encoderConfigs = [];
+  const sentBinary = [];
+  function makeEl(id) {{
+    return {{
+      id: id || '', className: '', textContent: '', _html: '', hidden: false, disabled: false,
+      get innerHTML() {{ return this._html; }},
+      set innerHTML(v) {{ this._html = v; if (!v) this.children = []; }},
+      style: {{}}, children: [], listeners: {{}},
+      videoWidth: opts.camW || 1920, videoHeight: opts.camH || 1080, readyState: 4, srcObject: null,
+      classList: {{
+        _set: new Set(),
+        add(c) {{ this._set.add(c); }},
+        remove(c) {{ this._set.delete(c); }},
+        toggle(c, on) {{ if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }},
+        contains(c) {{ return this._set.has(c); }},
+      }},
+      appendChild(ch) {{ ch.parentNode = this; this.children.push(ch); return ch; }},
+      removeChild(ch) {{ this.children = this.children.filter((x) => x !== ch); }},
+      addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+      play() {{ return Promise.resolve(); }},
+      getBoundingClientRect() {{ return {{left: 200, top: 70, width: 100, height: 133}}; }},
+      getContext() {{ return {{ save() {{}}, restore() {{}}, setTransform() {{}}, translate() {{}}, rotate() {{}}, drawImage() {{}} }}; }},
+    }};
+  }}
+  const els = {{}};
+  ['stage', 'pip', 'selfVideo', 'main', 'avatar', 'title', 'name', 'status', 'timer', 'peers', 'hint', 'actions'].forEach((id) => {{
+    els[id] = makeEl(id);
+  }});
+  els.stage.hidden = true; els.pip.hidden = true; els.peers.hidden = true;
+
+  const sockets = [];
+  class FakeWS {{
+    constructor(url) {{ this.url = url; this.readyState = 0; this.bufferedAmount = 0; this.sent = []; sockets.push(this); }}
+    send(d) {{ this.sent.push(d); if (typeof d !== 'string') sentBinary.push(d); }}
+    close() {{ this.readyState = 3; if (this.onclose) this.onclose(); }}
+  }}
+  class FakeVideoEncoder {{
+    static isConfigSupported(cfg) {{
+      const ok = opts.supportedEncCodecs.includes(cfg.codec) && cfg.width <= opts.maxEncW && cfg.height <= opts.maxEncH;
+      return Promise.resolve({{supported: ok}});
+    }}
+    constructor(init) {{ this._out = init.output; this.state = 'unconfigured'; this.encodeQueueSize = 0; }}
+    configure(cfg) {{
+      if (opts.failConfigureTall1080 && cfg.width === 1080 && cfg.height === 1920) {{
+        throw new Error('tall 1080p rejected by driver');
+      }}
+      encoderConfigs.push(cfg);
+      this.state = 'configured';
+    }}
+    encode(vf, o) {{
+      const payload = new Uint8Array([0, 0, 0, 1, o && o.keyFrame ? 0x65 : 0x41]);
+      this._out({{ type: o && o.keyFrame ? 'key' : 'delta', timestamp: vf.timestamp || 1000, byteLength: payload.byteLength, copyTo: (dst) => dst.set(payload) }});
+    }}
+    close() {{ this.state = 'closed'; }}
+  }}
+  class FakeVideoFrame {{ constructor(src, o) {{ this.timestamp = (o && o.timestamp) || 0; }} close() {{}} }}
+  class FakeAudioContext {{
+    constructor() {{ this.state = 'running'; this.currentTime = 0; this.destination = {{}}; this.audioWorklet = {{ addModule: () => Promise.resolve() }}; }}
+    resume() {{ return Promise.resolve(); }}
+    close() {{ this.state = 'closed'; }}
+    createMediaStreamSource() {{ return {{connect() {{}}}}; }}
+    createMediaStreamDestination() {{ return {{stream: {{getAudioTracks: () => [{{kind: 'audio'}}]}}}}; }}
+    createGain() {{ return {{gain: {{value: 1, setValueAtTime() {{}}, linearRampToValueAtTime() {{}}, setTargetAtTime() {{}}}}, connect() {{}}, disconnect() {{}}}}; }}
+    createDynamicsCompressor() {{ return {{threshold: {{value: 0}}, knee: {{value: 0}}, ratio: {{value: 1}}, attack: {{value: 0}}, release: {{value: 0}}, connect() {{}}, disconnect() {{}}}}; }}
+  }}
+  class FakeWorkletNode {{ constructor() {{ this.port = {{ onmessage: null, postMessage() {{}} }}; }} connect() {{}} }}
+
+  const sandbox = {{
+    window: null, document: null, navigator: null,
+    location: {{ protocol: 'https:', host: 'call.example.com', origin: 'https://call.example.com', pathname: '/wxcall/call/tok123456', search: '', hash: '' }},
+    URL: {{ createObjectURL: () => 'blob:worklet', revokeObjectURL: () => {{}} }},
+    Blob: class {{}}, WebSocket: FakeWS, DataView, Uint8Array, Int16Array, ArrayBuffer, Math, JSON, Date, Number, String,
+    Promise, Set, Map, Array, Object, Error, URLSearchParams, encodeURIComponent, decodeURIComponent,
+    performance: {{now: () => 100}},
+    VideoEncoder: FakeVideoEncoder, VideoFrame: FakeVideoFrame, AudioWorkletNode: FakeWorkletNode,
+    setTimeout: (fn, ms) => {{ const id = nextTimerId++; timers.push({{id, fn, ms}}); return id; }},
+    clearTimeout: (id) => {{ const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); }},
+    setInterval: () => nextTimerId++, clearInterval: () => {{}},
+  }};
+  sandbox.window = Object.assign(sandbox, {{ isSecureContext: true, innerWidth: 1280, innerHeight: 800, AudioContext: FakeAudioContext }});
+  sandbox.window.parent = sandbox.window;
+  sandbox.document = {{
+    body: makeEl('body'), getElementById: (id) => els[id] || makeEl(id),
+    createElement: (tag) => makeEl(tag), createTextNode: (t) => ({{textContent: t}}),
+    addEventListener: () => {{}}, hidden: false,
+  }};
+  sandbox.navigator = {{
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    mediaDevices: {{
+      getUserMedia: (c) => {{
+        gumCalls.push(c);
+        return Promise.resolve({{ getTracks: () => [{{kind: c.video ? 'video' : 'audio', stop() {{}}}}], getVideoTracks: () => [{{applyConstraints() {{ return Promise.resolve(); }}, stop() {{}}}}] }});
+      }},
+    }},
+  }};
+
+  vm.runInNewContext(MAIN_JS, sandbox);
+  const ws = sockets[0]; ws.readyState = 1; await ws.onopen();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const auth = JSON.parse(ws.sent[0]);
+  return {{ ws, els, timers, gumCalls, encoderConfigs, sentBinary, auth }};
+}}
+
+(async () => {{
+  // 1) Full 1080p HD direct call: Level 4.0 codec, 1920x1080 camera, rotated 1080x1920 encode @ 3375 kbps, 120KB buffer passes
+  const s1 = await runScenario({{
+    supportedEncCodecs: ['avc1.420028', 'avc1.42001f', 'avc1.42001e'],
+    maxEncW: 1920, maxEncH: 1080, camW: 1920, camH: 1080,
+  }});
+  if (s1.auth.videoCaps.maxWidth !== 1920 || s1.auth.videoCaps.maxHeight !== 1080) {{
+    throw new Error('Expected 1920x1080 videoCaps, got ' + JSON.stringify(s1.auth.videoCaps));
+  }}
+  s1.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信视频来电', name: 'Alice', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, rate: 16000, frame: 320, videoTracks: [], participants: [],
+  }})}});
+  s1.els.actions.children[1].onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const vidGum = s1.gumCalls.find((c) => c && c.video);
+  if (!vidGum || vidGum.video.width.ideal !== 1920 || vidGum.video.height.ideal !== 1080) {{
+    throw new Error('Expected 1920x1080 ideal camera constraints, got ' + JSON.stringify(vidGum));
+  }}
+  s1.ws.bufferedAmount = 120000;  // 120 KB (> SD 48 KB limit, < HD 256 KB limit)
+  s1.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信视频通话', name: 'Alice', status: '🟢 通话中',
+    mine: true, muted: false, camera: true, elapsed: 1, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, rate: 16000, frame: 320,
+    videoSend: {{id: 65537, generation: 1, codec: 'h264', maxWidth: 1920, maxHeight: 1080, maxFps: 15, bitrateKbps: 3375, active: true}},
+    videoTracks: [], participants: [],
+  }})}});
+  const capT = s1.timers.find((x) => x.ms <= 100);
+  if (!capT) throw new Error('Expected capture timer');
+  capT.fn();
+  if (!s1.encoderConfigs.length) throw new Error('Expected encoder configure');
+  const cfg1 = s1.encoderConfigs[0];
+  if (cfg1.codec !== 'avc1.420028' || cfg1.width !== 1080 || cfg1.height !== 1920 || cfg1.bitrate !== 3375000) {{
+    throw new Error('Expected 1080p Level 4.0 rotated encode cfg, got ' + JSON.stringify(cfg1));
+  }}
+  if (s1.sentBinary.length !== 1) {{
+    throw new Error('Expected HD frame to send at 120KB bufferedAmount, sent=' + s1.sentBinary.length);
+  }}
+
+  // 2) Portrait 1080x1920 mobile camera encodes as 1920x1080
+  s1.els.selfVideo.videoWidth = 1080; s1.els.selfVideo.videoHeight = 1920;
+  const capT2 = s1.timers[s1.timers.length - 1];
+  capT2.fn();
+  const cfg2 = s1.encoderConfigs[s1.encoderConfigs.length - 1];
+  if (cfg2.codec !== 'avc1.420028' || cfg2.width !== 1920 || cfg2.height !== 1080) {{
+    throw new Error('Expected portrait 1080x1920 -> 1920x1080 rotated encode cfg, got ' + JSON.stringify(cfg2));
+  }}
+
+  // 3) Hardware encoder rejecting tall 1080x1920 steps down cleanly to 720p Level 3.1 (720x1280)
+  const s2 = await runScenario({{
+    supportedEncCodecs: ['avc1.420028', 'avc1.42001f', 'avc1.42001e'],
+    maxEncW: 1920, maxEncH: 1080, camW: 1920, camH: 1080, failConfigureTall1080: true,
+  }});
+  s2.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信视频来电', name: 'Alice', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, rate: 16000, frame: 320, videoTracks: [], participants: [],
+  }})}});
+  s2.els.actions.children[1].onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  s2.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信视频通话', name: 'Alice', status: '🟢 通话中',
+    mine: true, muted: false, camera: true, elapsed: 1, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, rate: 16000, frame: 320,
+    videoSend: {{id: 65537, generation: 1, codec: 'h264', maxWidth: 1920, maxHeight: 1080, maxFps: 15, bitrateKbps: 3375, active: true}},
+    videoTracks: [], participants: [],
+  }})}});
+  // Tick 1 fails 1080x1920 and steps cap down; Tick 2 encodes at 720x1280 with Level 3.1
+  for (let step = 0; step < 2; step++) {{
+    const t = s2.timers.find((x) => x.ms <= 100);
+    s2.timers.splice(s2.timers.indexOf(t), 1);
+    t.fn();
+  }}
+  if (!s2.encoderConfigs.length || s2.encoderConfigs[0].width !== 720 || s2.encoderConfigs[0].height !== 1280 || s2.encoderConfigs[0].codec !== 'avc1.42001f') {{
+    throw new Error('Expected step-down to 720x1280 avc1.42001f, got ' + JSON.stringify(s2.encoderConfigs));
+  }}
+
+  // 4) Level 3.1-only browser advertises 1280x720
+  const s3 = await runScenario({{
+    supportedEncCodecs: ['avc1.42001f', 'avc1.42001e'],
+    maxEncW: 1280, maxEncH: 720, camW: 1280, camH: 720,
+  }});
+  if (s3.auth.videoCaps.maxWidth !== 1280 || s3.auth.videoCaps.maxHeight !== 720) {{
+    throw new Error('Expected 1280x720 videoCaps for Level 3.1 browser, got ' + JSON.stringify(s3.auth.videoCaps));
+  }}
+
+  // 5) Conference call keeps camera constraints at SD 640x480 even on 1080p-capable browser
+  const s4 = await runScenario({{
+    supportedEncCodecs: ['avc1.420028', 'avc1.42001f', 'avc1.42001e'],
+    maxEncW: 1920, maxEncH: 1080, camW: 640, camH: 480,
+  }});
+  s4.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'invite', title: '微信群通话邀请', name: 'Dev Group', caller: 'Alice', status: '🔔 邀请中…',
+    mine: false, muted: false, camera: false, joinable: true, group: true, videoEnabled: true,
+    videoMaxWidth: 640, videoMaxHeight: 480, rate: 16000, frame: 320, videoTracks: [], participants: [],
+  }})}});
+  s4.els.actions.children[1].onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const confGum = s4.gumCalls.find((c) => c && c.video);
+  if (!confGum || confGum.video.width.ideal !== 640 || confGum.video.height.ideal !== 480) {{
+    throw new Error('Expected SD 640x480 camera for conference call, got ' + JSON.stringify(confGum));
+  }}
+
+  console.log('HD_1080P_VIDEO_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        self.assertIn("HD_1080P_VIDEO_OK", res.stdout)
 
