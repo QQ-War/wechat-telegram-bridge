@@ -1798,11 +1798,15 @@ vm.runInNewContext({json.dumps(main_js)}, sandbox);
     throw new Error('Expected automatic attach with cameraEnabled=true on reconnect, got ' + JSON.stringify(attachMsg));
   }}
 
-  // Outgoing calling state shows PiP self-preview, triggers 450Hz ringback oscillator, and does NOT show speaker toggle before connected
+  // Outgoing calling state shows PiP self-preview, triggers 450Hz ringback oscillator, keeps unity gain in video mode, and does NOT show speaker toggle before connected
   ws2.onmessage({{data: JSON.stringify({{
     type: 'state', phase: 'calling', title: '微信视频通话', name: 'Alice', status: '🔔 对方响铃中…',
     mine: true, muted: false, camera: true, videoCall: true, videoEnabled: true, rate: 16000, frame: 320,
   }})}});
+  const voiceGainNode = FakeAudioContext.gains[0];
+  if (voiceGainNode.gain.value !== 1) {{
+    throw new Error('Expected video call voiceGain=1, got ' + voiceGainNode.gain.value);
+  }}
   if (els.pip.hidden) throw new Error('Expected self-preview PiP to be visible during outgoing video calling');
   if (oscCount < 1) throw new Error('Expected ringback tone oscillator during outgoing calling');
   const callingLabels = els.actions.children.map((b) => b.children.map((c) => c.textContent || '').join(''));
@@ -1836,8 +1840,12 @@ vm.runInNewContext({json.dumps(main_js)}, sandbox);
     throw new Error('Expected Opus low-latency SDP tuning, got ' + lastAnswerSdp);
   }}
 
+  // Mobile voice call defaults to softer earpiece gain (0.45) instead of full-scale 1.0
+  if (voiceGainNode.gain.value !== 0.45) {{
+    throw new Error('Expected mobile earpiece default voiceGain=0.45, got ' + voiceGainNode.gain.value);
+  }}
+
   // Toggle speakerphone ON in Android voice call -> button becomes 扬声器已开, voiceGain boosts to 1.8, worklet speaker=true, and Android routes directly to loudspeaker
-  const voiceGainNode = FakeAudioContext.gains[0];
   const closedBeforeSpk = aecClosedCount;
   els.actions.children[1].onclick();
   for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
@@ -1855,13 +1863,13 @@ vm.runInNewContext({json.dumps(main_js)}, sandbox);
     throw new Error('Expected Android speakerphone ON to exit telephony loopback to media loudspeaker');
   }}
 
-  // Toggle speakerphone OFF -> button returns to 扬声器已关, voiceGain restores to 1, and AEC loopback re-engages
+  // Toggle speakerphone OFF -> button returns to 扬声器已关, voiceGain restores to earpiece 0.45, and AEC loopback re-engages
   const playedBeforeOff = aecAudioPlayed;
   els.actions.children[1].onclick();
   for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
   const offLabels = els.actions.children.map((b) => b.children.map((c) => c.textContent || '').join(''));
-  if (offLabels[1] !== '扬声器已关' || voiceGainNode.gain.value !== 1 || aecAudioPlayed <= playedBeforeOff) {{
-    throw new Error('Expected speakerphone OFF to restore 扬声器已关, gain=1, and AEC loopback');
+  if (offLabels[1] !== '扬声器已关' || voiceGainNode.gain.value !== 0.45 || aecAudioPlayed <= playedBeforeOff) {{
+    throw new Error('Expected speakerphone OFF to restore 扬声器已关, gain=0.45, and AEC loopback, got gain=' + voiceGainNode.gain.value);
   }}
 
   ws2.onmessage({{data: JSON.stringify({{
@@ -1921,7 +1929,7 @@ class FakeWS {{
   send(d) {{ this.sent.push(d); }}
   close() {{ this.readyState = 3; }}
 }}
-const ctxSinks = [], elSinks = [];
+const ctxSinks = [], elSinks = [], desktopGains = [];
 let outputs = [
   {{kind: 'audiooutput', deviceId: 'default', label: 'Default - Headphones (USB)'}},
   {{kind: 'audiooutput', deviceId: 'hp-usb', label: 'USB Headset'}},
@@ -1937,7 +1945,11 @@ class FakeAudioContext {{
   close() {{ this.state = 'closed'; }}
   setSinkId(id) {{ ctxSinks.push(id); return Promise.resolve(); }}
   createMediaStreamSource() {{ return {{connect() {{}}}}; }}
-  createGain() {{ return {{gain: {{value: 1, setTargetAtTime(v) {{ this.value = v; }}}}, connect() {{}}, disconnect() {{}}}}; }}
+  createGain() {{
+    const g = {{gain: {{value: 1, setTargetAtTime(v) {{ this.value = v; }}}}, connect() {{}}, disconnect() {{}}}};
+    desktopGains.push(g);
+    return g;
+  }}
 }}
 class FakeWorkletNode {{
   constructor() {{ this.port = {{ onmessage: null, postMessage() {{}} }}; }}
@@ -1993,18 +2005,23 @@ vm.runInNewContext({json.dumps(main_js)}, sandbox);
   }})}});
   for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
 
+  // Desktop voice call stays at unity gain (1.0), not mobile earpiece attenuation
+  if (!desktopGains.length || desktopGains[0].gain.value !== 1) {{
+    throw new Error('Expected desktop voice call gain=1, got ' + (desktopGains[0] && desktopGains[0].gain.value));
+  }}
+
   // 1) Auto-switches to enumerated built-in speaker ('spk-builtin') without prompting picker
   els.actions.children[1].onclick();
   for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
-  if (ctxSinks[ctxSinks.length - 1] !== 'spk-builtin' || pickerCalls !== 0) {{
-    throw new Error('Expected setSinkId(spk-builtin) without picker, got sinks=' + JSON.stringify(ctxSinks) + ', picker=' + pickerCalls);
+  if (ctxSinks[ctxSinks.length - 1] !== 'spk-builtin' || pickerCalls !== 0 || desktopGains[0].gain.value !== 1.8) {{
+    throw new Error('Expected setSinkId(spk-builtin) & gain=1.8 without picker, got sinks=' + JSON.stringify(ctxSinks) + ', picker=' + pickerCalls + ', gain=' + desktopGains[0].gain.value);
   }}
 
-  // 2) Toggling off switches right back to non-default headset ('hp-usb')
+  // 2) Toggling off switches right back to non-default headset ('hp-usb') and unity gain
   els.actions.children[1].onclick();
   for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r));
-  if (ctxSinks[ctxSinks.length - 1] !== 'hp-usb') {{
-    throw new Error('Expected setSinkId(hp-usb) on speaker OFF, got ' + JSON.stringify(ctxSinks));
+  if (ctxSinks[ctxSinks.length - 1] !== 'hp-usb' || desktopGains[0].gain.value !== 1) {{
+    throw new Error('Expected setSinkId(hp-usb) & gain=1 on speaker OFF, got ' + JSON.stringify(ctxSinks) + ', gain=' + desktopGains[0].gain.value);
   }}
 
   // 3) When enumerateDevices hides outputs (e.g. Firefox), tapping speaker ON invokes selectAudioOutput()
@@ -2141,11 +2158,13 @@ class FakeAudioContext {{
     return src;
   }}
   createGain() {{
-    return {{
+    const g = {{
       gain: {{ value: 1, setValueAtTime(v) {{ this.value = v; }}, linearRampToValueAtTime(v) {{ this.value = v; }}, setTargetAtTime(v) {{ this.value = v; }} }},
       connect(n) {{ return n; }},
       disconnect() {{}},
     }};
+    (this.gains = this.gains || []).push(g);
+    return g;
   }}
   createDynamicsCompressor() {{
     return {{
@@ -2776,11 +2795,13 @@ class StrictWKWebViewAudioContext {{
   close() {{ this.state = 'closed'; return Promise.resolve(); }}
   createMediaStreamSource(stream) {{ return {{stream, connect() {{}}, disconnect() {{}}}}; }}
   createGain() {{
-    return {{
+    const g = {{
       gain: {{ value: 1, setValueAtTime(v) {{ this.value = v; }}, linearRampToValueAtTime(v) {{ this.value = v; }}, setTargetAtTime(v) {{ this.value = v; }} }},
       connect(n) {{ return n; }},
       disconnect() {{}},
     }};
+    (this.gains = this.gains || []).push(g);
+    return g;
   }}
   createDynamicsCompressor() {{
     return {{
@@ -2910,6 +2931,9 @@ async function fireTimersUpTo(maxMs) {{
   const liveCtx = contexts.find((c) => c.state === 'running');
   if (!liveCtx || !liveCtx.silentBufferStarted) {{
     throw new Error('Expected gesture-unlocked running AudioContext, got states=' + JSON.stringify(contexts.map((c) => c.state)));
+  }}
+  if (!liveCtx.gains || !liveCtx.gains.length || liveCtx.gains[0].gain.value !== 0.45) {{
+    throw new Error('Expected iOS voice call default earpiece gain=0.45, got ' + (liveCtx.gains && liveCtx.gains[0] && liveCtx.gains[0].gain.value));
   }}
   if (!ws.sent.some((s) => typeof s === 'string' && JSON.parse(s).type === 'answer')) {{
     throw new Error('Expected answer command sent to backend');

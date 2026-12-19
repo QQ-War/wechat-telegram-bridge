@@ -276,13 +276,17 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   let timerBase = null, timerId = null, wakeLock = null, pending = null, lastPhase = null, micGranted = false;
   let closingConfirm = null, speakerOn = false, speakerSinkId = '', lastWorkletSpeaker = null, lastSentVisible = null;
 
-  const IS_IOS_OR_SAFARI = (function () {
+  const IS_IOS = (function () {
     const ua = (navigator && navigator.userAgent) || '';
     if (/iPad|iPhone|iPod/.test(ua)) return true;
-    if (/Macintosh/.test(ua) && navigator && navigator.maxTouchPoints > 1) return true;
+    return /Macintosh/.test(ua) && !!(navigator && navigator.maxTouchPoints > 1);
+  })();
+  const IS_IOS_OR_SAFARI = IS_IOS || (function () {
+    const ua = (navigator && navigator.userAgent) || '';
     return /Safari/.test(ua) && !/Chrome|Chromium|CriOS|Edg|OPR|Android/.test(ua);
   })();
   const IS_ANDROID = /Android/i.test((navigator && navigator.userAgent) || '');
+  const IS_MOBILE = IS_IOS || IS_ANDROID;
 
   // Video state: WebCodecs H.264 Annex-B preferred when supported, Canvas JPEG universal fallback.
   // On iOS/Safari (WKWebView), VideoDecoder lacks software fallback and Apple VideoToolbox rejects WeChat's
@@ -1676,7 +1680,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     let voiceGain = null, keepAlive = null, lim = null, outBus = node;
     if (typeof ctx.createGain === 'function') {
       voiceGain = ctx.createGain();
-      if (voiceGain && voiceGain.gain) voiceGain.gain.value = 1;
+      if (voiceGain && voiceGain.gain) voiceGain.gain.value = targetVoiceGain();
       node.connect(voiceGain);
       outBus = voiceGain;
       // Silent pull path to ctx.destination so disconnecting outBus during WebRTC loopback AEC never starves
@@ -2030,9 +2034,21 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     return res;
   }
 
+  // Phone earpieces playing full-scale AGC-normalized WeChat PCM (plus the limiter's ~1 dB makeup gain) feel
+  // maxed out at 1.0; attenuate mobile voice-call earpiece playback (~ -6 dB net) while keeping speakerphone and
+  // video/desktop playback untouched.
+  const EARPIECE_VOICE_GAIN = 0.45;
+  const SPEAKER_VOICE_GAIN = 1.8;
+
+  function targetVoiceGain() {
+    if (isVideoMode()) return 1;
+    if (speakerOn) return SPEAKER_VOICE_GAIN;
+    return IS_MOBILE ? EARPIECE_VOICE_GAIN : 1;
+  }
+
   function applySpeakerGain(curAudio) {
     if (!curAudio || !curAudio.voiceGain || !curAudio.voiceGain.gain) return;
-    const target = (speakerOn && !isVideoMode()) ? 1.8 : 1;
+    const target = targetVoiceGain();
     const g = curAudio.voiceGain.gain;
     try {
       if (typeof g.setTargetAtTime === 'function') g.setTargetAtTime(target, curAudio.ctx.currentTime || 0, 0.015);
