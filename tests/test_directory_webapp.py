@@ -2687,25 +2687,37 @@ async function runDirectoryScenario(dirJs) {
   assert.strictEqual(navigatedHref, null, 'Duplicate contact_profile_navigate while navigating must be ignored');
   assert.strictEqual(JSON.parse(storage.getItem('wxMiniAppBackStack') || '[]').length, 1, 'Duplicate navigate must not push twice to back stack');
 
-  // 5b) Returning from Moments via bfcache (pageshow persisted=true) MUST keep the contact profile open
-  //     and re-enable TG back button, then pressing Back returns to directory at scrollY=420
+  // 5b) Returning from Moments via bfcache (pageshow persisted=true) MUST remount a fresh contact profile
+  //     iframe (iOS WKWebView bfcache drops/freezes nested position:fixed iframes) over .restoring,
+  //     re-enable TG back button, and close back to directory at scrollY=420 when Back is pressed
   loc._href = 'https://example.com/wxcall/?tgWebAppStartParam=d_main#tgWebAppData=fake&tgWebAppVersion=7.0';
   tgPosted.length = 0;
   (winListeners.pageshow || []).forEach(fn => fn({persisted: true}));
   await flushMicrotasks();
   assert.strictEqual(layer.hidden, false, 'Expected bfcache return from Moments to keep contact profile overlay open');
-  assert.strictEqual(findOne(layer, 'iframe'), frame3, 'Expected bfcache return from Moments to keep contact iframe mounted');
+  const frame3Remount = findOne(layer, 'iframe');
+  assert(frame3Remount && frame3Remount !== frame3, 'Expected bfcache return from Moments to remount a fresh contact iframe instead of reusing frozen bfcache frame');
+  assert.strictEqual(layer.classList.contains('restoring'), true, 'Expected .restoring while remounting bfcache contact iframe');
+  assert.strictEqual(layer.classList.contains('pending'), true, 'Expected .pending until remounted iframe signals ready');
+  assert(frame3Remount.src.includes('tgWebAppStartParam=c_u_wxid_anna') && frame3Remount.src.includes('embedded=1'), 'Expected remounted iframe src to match Anna contact profile: ' + frame3Remount.src);
   assert.strictEqual(body.classList.contains('modal-open'), true, 'Expected bfcache return from Moments to keep body scroll locked');
   assert.strictEqual(storage.getItem('wxDirReturnState:main'), null, 'Expected bfcache pageshow to clear consumed return state');
   assert(
     tgPosted.some(e => e.eventType === 'web_app_setup_back_button' && e.eventData && e.eventData.is_visible === true),
     'Expected bfcache return from Moments to re-show TG back button: ' + JSON.stringify(tgPosted),
   );
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame3Remount.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_ready'}),
+  }));
+  assert.strictEqual(layer.classList.contains('pending'), false, 'Expected remounted iframe to reveal on contact_profile_ready');
+  assert.strictEqual(layer.classList.contains('restoring'), false, 'Expected .restoring cleared on contact_profile_ready');
 
   // Subsequent Back from contact profile closes overlay and returns to directory at scrollY=420
   tgPosted.length = 0;
   (winListeners.message || []).forEach(fn => fn({
-    source: frame3.contentWindow,
+    source: frame3Remount.contentWindow,
     origin: 'https://example.com',
     data: JSON.stringify({eventType: 'contact_profile_close'}),
   }));
@@ -2905,13 +2917,20 @@ async function runDirectoryReloadRestoreScenario(dirJs, savedRetRaw) {
     'Expected second Moments round-trip to preserve contactUrl, got: ' + JSON.stringify(savedRet2),
   );
 
-  // Simulating bfcache return from that second trip, then Back closes to directory at scrollY=420
+  // Simulating bfcache return from that second trip remounts a fresh iframe, then Back closes to directory at scrollY=420
   (winListeners.pageshow || []).forEach(fn => fn({persisted: true}));
   await flushMicrotasks();
   assert.strictEqual(layer.hidden, false, 'Expected contact overlay still open after second Moments bfcache return');
+  const frame2 = findOne(layer, 'iframe');
+  assert(frame2 && frame2 !== frame, 'Expected fresh iframe remounted on second Moments bfcache return');
+  (winListeners.message || []).forEach(fn => fn({
+    source: frame2.contentWindow,
+    origin: 'https://example.com',
+    data: JSON.stringify({eventType: 'contact_profile_ready'}),
+  }));
   tgPosted.length = 0;
   (winListeners.message || []).forEach(fn => fn({
-    source: frame.contentWindow,
+    source: frame2.contentWindow,
     origin: 'https://example.com',
     data: JSON.stringify({eventType: 'contact_profile_close'}),
   }));
@@ -3119,6 +3138,475 @@ async function runContactEmbeddedScenario(contactJs) {
   await runContactEmbeddedScenario(__CONTACT_JS__);
   console.log('OK');
 })().catch(err => {
+  console.error(err && err.stack || err);
+  process.exit(1);
+});
+""".replace("__DIR_JS__", json.dumps(dir_js)).replace("__CONTACT_JS__", json.dumps(contact_js))
+
+        res = subprocess.run(
+            [node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("OK", res.stdout)
+
+    def test_ios_wkwebview_return_recovery_and_back_deadlock_guards_in_node(self):
+        """Regression tests for iOS WKWebView black-screen & back-button deadlock recovery."""
+        import re
+        import shutil
+        import subprocess
+        from bridge.web import load_text
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        dir_html = load_text("directory.html")
+        contact_html = load_text("contact.html")
+        dir_scripts = re.findall(r'<script nonce="__NONCE__">([\s\S]*?)</script>', dir_html)
+        contact_scripts = re.findall(r'<script nonce="__NONCE__">([\s\S]*?)</script>', contact_html)
+        dir_js = dir_scripts[-1].replace("__CFG__", json.dumps({
+            "base": "/wxcall", "eid": "main", "sig": "", "initialTab": "main",
+        }))
+        contact_js = contact_scripts[-1].replace("__CFG__", json.dumps({
+            "base": "/wxcall", "eid": "u_wxid_anna", "sig": "", "initialTab": "", "embedded": True,
+        }))
+
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add(...xs) { xs.forEach(x => s.add(x)); },
+    remove(...xs) { xs.forEach(x => s.delete(x)); },
+    contains(x) { return s.has(x); },
+    toggle(x, f) { if (f === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (f) s.add(x); else s.delete(x); return !!f; },
+  };
+}
+
+function makeEl(tag, id) {
+  const attrs = {};
+  const listeners = {};
+  const el = {
+    tagName: tag.toUpperCase(),
+    id: id || '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    style: {},
+    children: [],
+    parentNode: null,
+    classList: makeClassList(),
+    _text: '',
+    _src: '',
+    offsetHeight: 844,
+    get textContent() { return this._text; },
+    set textContent(v) { this._text = String(v); this.children = []; },
+    set innerHTML(v) { this._html = String(v); this.children = []; },
+    get innerHTML() { return this._html || ''; },
+    get firstChild() { return this.children[0] || null; },
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.children.indexOf(this);
+      return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+    },
+    get isConnected() {
+      let cur = this;
+      while (cur) {
+        if (cur.tagName === 'BODY') return true;
+        cur = cur.parentNode;
+      }
+      return false;
+    },
+    get src() { return this._src; },
+    set src(v) { this._src = String(v); },
+    appendChild(child) {
+      if (!child) return child;
+      if (child.isFragment) {
+        child.children.forEach(c => this.appendChild(c));
+        return child;
+      }
+      child.parentNode = this;
+      this.children.push(child);
+      return child;
+    },
+    insertBefore(child, ref) {
+      if (!ref) return this.appendChild(child);
+      const idx = this.children.indexOf(ref);
+      if (idx < 0) return this.appendChild(child);
+      child.parentNode = this;
+      this.children.splice(idx, 0, child);
+      return child;
+    },
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      child.parentNode = null;
+      return child;
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] || null; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    dispatchEvent(type, ev) {
+      (listeners[type] || []).slice().forEach(fn => fn(ev || {preventDefault() {}, stopPropagation() {}, target: el}));
+    },
+    querySelector(sel) { return findOne(this, sel); },
+    querySelectorAll(sel) { return findAll(this, sel); },
+  };
+  if (tag.toLowerCase() === 'iframe') {
+    el._received = [];
+    el.contentWindow = {
+      postMessage(data, origin) { el._received.push({data, origin}); },
+    };
+  }
+  return el;
+}
+
+function matchesSel(el, sel) {
+  if (!el || !el.tagName || !el.classList) return false;
+  if (sel.startsWith('#')) return el.id === sel.slice(1);
+  if (sel.startsWith('.')) {
+    const cls = sel.slice(1);
+    return el.classList.contains(cls) || String(el.className || '').split(/\s+/).includes(cls);
+  }
+  return el.tagName.toLowerCase() === sel.toLowerCase();
+}
+
+function findAll(root, sel, out) {
+  out = out || [];
+  if (!root || !root.children) return out;
+  for (const ch of root.children) {
+    if (matchesSel(ch, sel)) out.push(ch);
+    findAll(ch, sel, out);
+  }
+  return out;
+}
+function findOne(root, sel) { return findAll(root, sel)[0] || null; }
+
+function makeStorage(initial) {
+  const m = new Map(Object.entries(initial || {}));
+  return {
+    get length() { return m.size; },
+    key(i) { return Array.from(m.keys())[i] || null; },
+    getItem(k) { return m.has(k) ? m.get(k) : null; },
+    setItem(k, v) { m.set(k, String(v)); },
+    removeItem(k) { m.delete(k); },
+  };
+}
+
+function makeTimerHub() {
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    setTimeout(fn, ms) {
+      const id = nextId++;
+      timers.set(id, {id, fn, ms: Number(ms) || 0});
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    runAll(predicate) {
+      const due = Array.from(timers.values()).filter(t => !predicate || predicate(t));
+      for (const t of due) {
+        if (!timers.has(t.id)) continue;
+        timers.delete(t.id);
+        t.fn();
+      }
+      return due.length;
+    },
+    list() { return Array.from(timers.values()); },
+  };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+}
+
+function bootDirectory(dirJs, savedRetObj) {
+  const tgPosted = [];
+  const winListeners = {};
+  const docListeners = {};
+  const timers = makeTimerHub();
+  const storage = makeStorage(savedRetObj ? {'wxDirReturnState:main': JSON.stringify(savedRetObj)} : {});
+  const byId = {};
+  const body = makeEl('body');
+  ['viewStage', 'edgeBackPill', 'main', 'azRail', 'azHud', 'modalMask', 'modalSheet', 'toast'].forEach(id => {
+    const el = makeEl('div', id);
+    if (id === 'modalMask' || id === 'azRail' || id === 'azHud' || id === 'toast') el.hidden = true;
+    byId[id] = el;
+    body.appendChild(el);
+  });
+  let scrolledY = 0;
+  const fakeParent = { postMessage(raw) { try { tgPosted.push(JSON.parse(raw)); } catch (e) {} } };
+  const doc = {
+    documentElement: makeEl('html'),
+    body,
+    hidden: false,
+    getElementById(id) { return byId[id] || findOne(body, '#' + id); },
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(t) { return {tagName: '#TEXT', textContent: String(t), children: []}; },
+    createDocumentFragment() { return {isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; }}; },
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    querySelector(sel) { return findOne(body, sel); },
+  };
+  const loc = {
+    origin: 'https://example.com',
+    href: 'https://example.com/wxcall/?tgWebAppStartParam=d_main#tgWebAppData=fake&tgWebAppVersion=8.0',
+    hash: '#tgWebAppData=fake&tgWebAppVersion=8.0',
+    search: '?tgWebAppStartParam=d_main',
+    replace() {},
+  };
+  const ctx = {
+    console, URL, URLSearchParams, Date, Math, JSON, Promise, Set, Map, Array, Object, RegExp, Error,
+    Number, String, Boolean, parseInt, parseFloat, decodeURIComponent, encodeURIComponent,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    document: doc,
+    location: loc,
+    sessionStorage: storage,
+    history: {length: 2, back() {}},
+    innerWidth: 390,
+    innerHeight: 844,
+    get scrollY() { return scrolledY; },
+    scrollTo(x, y) { scrolledY = y; },
+    matchMedia() { return {matches: false}; },
+    navigator: {clipboard: null},
+    parent: fakeParent,
+    open() {},
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ticket: 't2',
+        pending: false,
+        stale: false,
+        friends: [{id: 'wxid_anna', name: '安娜', remark: '安娜', letter: 'A', labels: []}],
+        groups: [], labels: [], officialAccounts: [], wecom: [], blocked: [],
+        counts: {friends: 1, starred: 0, blocked: 0, pendingRequests: 0, chatsOnly: 0, groups: 0, savedGroups: 0, foldedGroups: 0, labels: 0, oa: 0, wecom: 0},
+      }),
+    }),
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(dirJs, ctx);
+  return {body, byId, winListeners, docListeners, timers, tgPosted, fakeParent, getScrolledY: () => scrolledY};
+}
+
+async function runTests(dirJs, contactJs) {
+  const retPayload = {
+    view: 'main',
+    groupTab: 'saved',
+    activeLabelId: null,
+    scrollY: 420,
+    contactUrl: '/wxcall/?tgWebAppStartParam=c_u_wxid_anna&back=1&embedded=1',
+    ts: Date.now(),
+  };
+
+  // A) Reload restore where iframe fires 'load' on a blank/error document WITHOUT contact_profile_ready
+  //    must retry once with a fresh iframe, and reveal cleanly once the retried iframe completes handshake
+  {
+    const env = bootDirectory(dirJs, retPayload);
+    await flushMicrotasks();
+    const layer = findOne(env.body, '.contact-profile-layer');
+    const frame1 = findOne(layer, 'iframe');
+    assert(layer && frame1, 'Expected initial restoring overlay and iframe');
+    frame1.dispatchEvent('load'); // blank/error page load: no contact_profile_ready ever arrives
+    const fired = env.timers.runAll(t => t.ms >= 400 && t.ms <= 1000);
+    assert(fired >= 1, 'Expected post-load missing-handshake watchdog timer to be scheduled, timers=' + JSON.stringify(env.timers.list().map(t => t.ms)));
+    const frame2 = findOne(layer, 'iframe');
+    assert(frame2 && frame2 !== frame1, 'Expected watchdog to retry once with a fresh iframe');
+    (env.winListeners.message || []).forEach(fn => fn({
+      source: frame2.contentWindow,
+      origin: 'https://example.com',
+      data: JSON.stringify({eventType: 'contact_profile_ready'}),
+    }));
+    assert.strictEqual(layer.classList.contains('pending'), false, 'Expected retried iframe to reveal after contact_profile_ready');
+    assert.strictEqual(layer.classList.contains('restoring'), false, 'Expected .restoring cleared after contact_profile_ready');
+  }
+
+  // B) Reload restore where BOTH attempts stall without contact_profile_ready must fall back to Directory
+  //    instead of staying permanently trapped on an opaque dark .restoring screen
+  {
+    const env = bootDirectory(dirJs, retPayload);
+    await flushMicrotasks();
+    const layer = findOne(env.body, '.contact-profile-layer');
+    const frame1 = findOne(layer, 'iframe');
+    assert(frame1, 'Expected restoring iframe');
+    // Stall attempt 1 -> retries once
+    assert(env.timers.runAll(t => t.ms >= 2000) >= 1, 'Expected stall watchdog timer on attempt 1');
+    const frame2 = findOne(layer, 'iframe');
+    assert(frame2 && frame2 !== frame1, 'Expected fresh retry iframe after stall');
+    // Stall attempt 2 -> closes overlay cleanly back to directory at scrollY=420
+    assert(env.timers.runAll(t => t.ms >= 2000) >= 1, 'Expected stall watchdog timer on attempt 2');
+    assert.strictEqual(layer.hidden, true, 'Expected overlay to close back to Directory after retry also fails');
+    assert.strictEqual(findOne(layer, 'iframe'), null, 'Expected stuck iframe removed on fallback close');
+    assert.strictEqual(env.body.classList.contains('modal-open'), false, 'Expected body.modal-open cleared on fallback close');
+    assert.strictEqual(env.getScrolledY(), 420, 'Expected directory scrollY=420 restored on fallback close');
+  }
+
+  // C) goBack() deadlock guard:
+  //    - When iframe is alive and handles back in-page (contact_profile_back_handled), overlay stays open
+  //    - When iframe is frozen/unresponsive and never replies, fallback timer closes overlay cleanly
+  {
+    const env = bootDirectory(dirJs, retPayload);
+    await flushMicrotasks();
+    const layer = findOne(env.body, '.contact-profile-layer');
+    const frame = findOne(layer, 'iframe');
+    (env.winListeners.message || []).forEach(fn => fn({
+      source: frame.contentWindow,
+      origin: 'https://example.com',
+      data: JSON.stringify({eventType: 'contact_profile_ready'}),
+    }));
+
+    // C1: iframe ACKs in-page back handling -> fallback timer is cancelled and overlay stays open
+    (env.winListeners.message || []).forEach(fn => fn({
+      source: env.fakeParent,
+      origin: 'https://web.telegram.org',
+      data: JSON.stringify({eventType: 'back_button_pressed'}),
+    }));
+    assert(frame._received.some(m => JSON.parse(m.data).eventType === 'back_button_pressed'), 'Expected back forwarded to iframe');
+    (env.winListeners.message || []).forEach(fn => fn({
+      source: frame.contentWindow,
+      origin: 'https://example.com',
+      data: JSON.stringify({eventType: 'contact_profile_back_handled'}),
+    }));
+    env.timers.runAll(t => t.ms >= 100 && t.ms <= 500);
+    assert.strictEqual(layer.hidden, false, 'Expected overlay to stay open when iframe ACKed in-page back');
+
+    // C2: iframe is dead/unresponsive and sends no reply -> fallback timer escapes cleanly to Directory
+    // Advance past the 160ms back-button debounce
+    const realNow = Date.now;
+    Date.now = () => realNow() + 500;
+    try {
+      (env.winListeners.message || []).forEach(fn => fn({
+        source: env.fakeParent,
+        origin: 'https://web.telegram.org',
+        data: JSON.stringify({eventType: 'back_button_pressed'}),
+      }));
+    } finally {
+      Date.now = realNow;
+    }
+    const firedBackFallback = env.timers.runAll(t => t.ms >= 100 && t.ms <= 500);
+    assert(firedBackFallback >= 1, 'Expected goBack fallback timer when iframe does not reply');
+    assert.strictEqual(layer.hidden, true, 'Expected unresponsive iframe to close via goBack fallback (no deadlock)');
+    assert.strictEqual(env.body.classList.contains('modal-open'), false, 'Expected body scroll unlocked after fallback close');
+    assert.strictEqual(env.getScrolledY(), 420, 'Expected directory scrollY=420 restored after fallback close');
+  }
+
+  // D) contact.html: throttled rAF still delivers contact_profile_ready via fallback timer (exactly once),
+  //    and closing an in-page sub-view/modal sends contact_profile_back_handled (not contact_profile_close)
+  {
+    const parentMsgs = [];
+    const winListeners = {};
+    const docListeners = {};
+    const timers = makeTimerHub();
+    const storage = makeStorage();
+    const byId = {};
+    const body = makeEl('body');
+    ['viewStage', 'edgeBackPill', 'main', 'modalMask', 'modalSheet', 'lightbox', 'lbImg', 'lbClose', 'toast'].forEach(id => {
+      const el = makeEl('div', id);
+      if (id === 'modalMask' || id === 'lightbox' || id === 'toast') el.hidden = true;
+      byId[id] = el;
+      body.appendChild(el);
+    });
+    const fakeParent = { postMessage(raw, origin) { parentMsgs.push({msg: JSON.parse(raw), origin}); } };
+    const doc = {
+      documentElement: makeEl('html'),
+      body,
+      getElementById(id) { return byId[id] || findOne(body, '#' + id); },
+      createElement(tag) { return makeEl(tag); },
+      createTextNode(t) { return {tagName: '#TEXT', textContent: String(t), children: []}; },
+      createDocumentFragment() { return {isFragment: true, children: [], appendChild(c) { this.children.push(c); return c; }}; },
+      addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+      querySelector(sel) { return findOne(body, sel); },
+    };
+    const loc = {
+      origin: 'https://example.com',
+      href: 'https://example.com/wxcall/?tgWebAppStartParam=c_u_wxid_anna&back=1&embedded=1#tgWebAppData=fake&tgWebAppVersion=8.0',
+      hash: '#tgWebAppData=fake&tgWebAppVersion=8.0',
+      search: '?tgWebAppStartParam=c_u_wxid_anna&back=1&embedded=1',
+      replace() {},
+    };
+    let queuedRaf = null;
+    const ctx = {
+      console, URL, URLSearchParams, Date, Math, JSON, Promise, Set, Map, Array, Object, RegExp, Error,
+      Number, String, Boolean, parseInt, parseFloat, decodeURIComponent, encodeURIComponent,
+      setTimeout: timers.setTimeout,
+      clearTimeout: timers.clearTimeout,
+      requestAnimationFrame(fn) { queuedRaf = fn; return 1; }, // simulates WebKit throttling rAF on opacity:0 iframe
+      document: doc,
+      location: loc,
+      sessionStorage: storage,
+      history: {length: 1, back() {}},
+      innerWidth: 390,
+      innerHeight: 844,
+      scrollTo() {},
+      matchMedia() { return {matches: false}; },
+      navigator: {clipboard: null},
+      parent: fakeParent,
+      open() {},
+      addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+      fetch: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ticket: 'ct1',
+          contact: {
+            id: 'wxid_anna', displayName: '安娜', displayNameRendered: '安娜',
+            relation: 'friend', canEditLabels: true, labels: [],
+          },
+          allLabels: [{id: 1, name: '朋友'}],
+        }),
+      }),
+    };
+    ctx.window = ctx;
+    vm.createContext(ctx);
+    vm.runInContext(contactJs, ctx);
+    await flushMicrotasks();
+
+    // rAF never fired yet -> fallback timer must still deliver contact_profile_ready
+    assert.strictEqual(parentMsgs.filter(m => m.msg.eventType === 'contact_profile_ready').length, 0);
+    assert(timers.runAll(t => t.ms >= 50 && t.ms <= 250) >= 1, 'Expected fallback timer for contact_profile_ready when rAF is throttled');
+    assert.strictEqual(parentMsgs.filter(m => m.msg.eventType === 'contact_profile_ready').length, 1, 'Expected contact_profile_ready delivered via timer fallback');
+    if (queuedRaf) queuedRaf();
+    assert.strictEqual(parentMsgs.filter(m => m.msg.eventType === 'contact_profile_ready').length, 1, 'Expected contact_profile_ready sent at most once');
+
+    // Open Labels view then press back -> must emit contact_profile_back_handled (not contact_profile_close)
+    const cells = findAll(byId.main, '.cell');
+    const lblCell = cells.find(c => findAll(c, '.cell-title').some(t => t.textContent === '标签'));
+    assert(lblCell, 'Expected Labels cell on contact profile');
+    lblCell.dispatchEvent('click');
+    parentMsgs.length = 0;
+    (winListeners.message || []).forEach(fn => fn({
+      source: fakeParent,
+      origin: 'https://example.com',
+      data: JSON.stringify({eventType: 'back_button_pressed'}),
+    }));
+    assert(
+      parentMsgs.some(m => m.msg.eventType === 'contact_profile_back_handled'),
+      'Expected contact_profile_back_handled when closing in-page labels view, got: ' + JSON.stringify(parentMsgs),
+    );
+    assert(
+      !parentMsgs.some(m => m.msg.eventType === 'contact_profile_close'),
+      'In-page labels back must not close the entire embedded profile',
+    );
+
+    // E) Left-edge swipe touchcancel must NOT commit goBack (prevents colliding with iOS native swipe)
+    parentMsgs.length = 0;
+    (docListeners.touchstart || []).forEach(fn => fn({touches: [{clientX: 10, clientY: 200}]}));
+    (docListeners.touchmove || []).forEach(fn => fn({touches: [{clientX: 140, clientY: 202}], preventDefault() {}}));
+    (docListeners.touchcancel || []).forEach(fn => fn({}));
+    timers.runAll();
+    assert(
+      !parentMsgs.some(m => m.msg.eventType === 'contact_profile_close'),
+      'touchcancel on left-edge swipe must cancel and snap back instead of committing close',
+    );
+  }
+}
+
+runTests(__DIR_JS__, __CONTACT_JS__).then(() => console.log('OK')).catch(err => {
   console.error(err && err.stack || err);
   process.exit(1);
 });

@@ -3085,6 +3085,238 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_moments_edge_swipe_touchcancel_and_back_fallback_in_node(self):
+        """Regression test: iOS touchcancel must not commit swipe-back, and stuck history.back falls back to prevUrl."""
+        import re
+        import shutil
+        import subprocess
+        from bridge.web import load_text
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        html_src = load_text("moments.html")
+        scripts = re.findall(r'<script nonce="__NONCE__">([\s\S]*?)</script>', html_src)
+        self.assertGreaterEqual(len(scripts), 2)
+        moments_js = scripts[-1].replace("__CFG__", json.dumps({
+            "base": "/wxcall",
+            "eid": "a_wxid_anna",
+            "sig": "sig1",
+            "initialAuthor": "wxid_anna",
+            "initialMomentId": "",
+            "initialShareDraft": "",
+            "maxUploadMb": 25,
+        }))
+
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add(...xs) { xs.forEach(x => s.add(x)); },
+    remove(...xs) { xs.forEach(x => s.delete(x)); },
+    contains(x) { return s.has(x); },
+    toggle(x, f) { if (f === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; } if (f) s.add(x); else s.delete(x); return !!f; },
+  };
+}
+
+function makeEl(tag, id) {
+  const listeners = {};
+  const attrs = {};
+  const el = {
+    tagName: (tag || 'div').toUpperCase(),
+    id: id || '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    value: '',
+    style: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    classList: makeClassList(),
+    textContent: '',
+    innerHTML: '',
+    files: [],
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] || null; },
+    removeAttribute(k) { delete attrs[k]; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    removeEventListener() {},
+    appendChild(c) { if (c) { c.parentNode = this; this.children.push(c); } return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) this.children.splice(i, 1); return c; },
+    insertBefore(c) { return this.appendChild(c); },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    closest() { return null; },
+    focus() {},
+    blur() {},
+    click() {},
+    getBoundingClientRect() { return {top: 0, left: 0, width: 390, height: 200, bottom: 200, right: 390}; },
+    dispatchEvent(type, ev) { (listeners[type] || []).slice().forEach(fn => fn(ev || {preventDefault() {}, stopPropagation() {}, target: el})); },
+  };
+  return el;
+}
+
+function makeTimers() {
+  let nextId = 1;
+  const map = new Map();
+  return {
+    setTimeout(fn, ms) { const id = nextId++; map.set(id, {id, fn, ms: Number(ms) || 0}); return id; },
+    clearTimeout(id) { map.delete(id); },
+    runAll(pred) {
+      const list = Array.from(map.values()).filter(t => !pred || pred(t));
+      for (const t of list) {
+        if (!map.has(t.id)) continue;
+        map.delete(t.id);
+        t.fn();
+      }
+      return list.length;
+    },
+  };
+}
+
+function bootMoments(momentsJs, prevUrl) {
+  const byId = new Map();
+  const winListeners = {};
+  const docListeners = {};
+  const timers = makeTimers();
+  const storageMap = new Map();
+  if (prevUrl) storageMap.set('wxMiniAppBackStack', JSON.stringify([prevUrl]));
+  const storage = {
+    getItem(k) { return storageMap.has(k) ? storageMap.get(k) : null; },
+    setItem(k, v) { storageMap.set(k, String(v)); },
+    removeItem(k) { storageMap.delete(k); },
+  };
+  const hiddenMasks = new Set([
+    'lightbox', 'composerMask', 'sheetMask', 'postOverlay', 'audOverlay',
+    'cameraSheetMask', 'coverSheetMask', 'coverCropMask', 'backBtn',
+    'noticesBtn', 'postBtn', 'feedPillWrap', 'noticePillWrap', 'toast',
+  ]);
+  function getEl(id) {
+    if (!byId.has(id)) {
+      const el = makeEl('div', id);
+      if (hiddenMasks.has(id)) el.hidden = true;
+      byId.set(id, el);
+    }
+    return byId.get(id);
+  }
+  const appShell = makeEl('div', 'appShell');
+  const body = makeEl('body');
+  const doc = {
+    documentElement: makeEl('html'),
+    body,
+    hidden: false,
+    getElementById: getEl,
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(t) { return {tagName: '#TEXT', textContent: String(t)}; },
+    createDocumentFragment() { return makeEl('fragment'); },
+    querySelector(sel) { return sel === '.app-shell' ? appShell : null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    removeEventListener() {},
+  };
+  let historyBackCalls = 0;
+  let replacedUrl = null;
+  const loc = {
+    origin: 'https://example.com',
+    href: 'https://example.com/wxcall/moments/a_wxid_anna?sig=sig1&back=1#tgWebAppVersion=8.0',
+    search: '?sig=sig1&back=1',
+    hash: '#tgWebAppVersion=8.0',
+    replace(u) { replacedUrl = String(u); },
+  };
+  const ctx = {
+    console, URL, URLSearchParams, Date, Math, JSON, Promise, Set, Map, Array, Object, RegExp, Error,
+    Number, String, Boolean, parseInt, parseFloat, decodeURIComponent, encodeURIComponent,
+    setTimeout: timers.setTimeout,
+    clearTimeout: timers.clearTimeout,
+    setInterval() { return 1; },
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn(); return 1; },
+    cancelAnimationFrame() {},
+    document: doc,
+    location: loc,
+    sessionStorage: storage,
+    history: {length: 2, back() { historyBackCalls += 1; }},
+    innerWidth: 390,
+    innerHeight: 844,
+    scrollY: 0,
+    scrollTo() {},
+    matchMedia() { return {matches: false}; },
+    navigator: {clipboard: null, userAgent: 'iPhone'},
+    parent: {postMessage() {}},
+    open() {},
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    removeEventListener() {},
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ticket: 'mt1', posts: [], profile: {id: 'wxid_anna', name: '安娜'}, next: null}),
+    }),
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(momentsJs, ctx);
+  return {
+    getEl, winListeners, docListeners, timers, storage,
+    getHistoryBackCalls: () => historyBackCalls,
+    getReplacedUrl: () => replacedUrl,
+  };
+}
+
+// 1) touchcancel mid-swipe (e.g. iOS native screen-edge gesture takeover) must NOT commit history.back()
+{
+  const env = bootMoments(__MOMENTS_JS__, 'https://example.com/wxcall/directory/main?sig=d1');
+  const ptr = env.getEl('ptrContent');
+  (env.docListeners.touchstart || []).forEach(fn => fn({touches: [{clientX: 12, clientY: 300}]}));
+  (env.docListeners.touchmove || []).forEach(fn => fn({touches: [{clientX: 150, clientY: 304}], preventDefault() {}}));
+  (env.docListeners.touchcancel || []).forEach(fn => fn({}));
+  env.timers.runAll();
+  assert.strictEqual(env.getHistoryBackCalls(), 0, 'touchcancel must not call window.history.back()');
+  assert.strictEqual(env.getReplacedUrl(), null, 'touchcancel must not call location.replace()');
+  assert.strictEqual(ptr.style.transform, '', 'touchcancel must reset ptrContent transform');
+}
+
+// 2) Committed swipe calls history.back() once, and falls back to location.replace(prevUrl) if page stays alive
+{
+  const prevUrl = 'https://example.com/wxcall/directory/main?sig=d1';
+  const env = bootMoments(__MOMENTS_JS__, prevUrl);
+  (env.docListeners.touchstart || []).forEach(fn => fn({touches: [{clientX: 12, clientY: 300}]}));
+  (env.docListeners.touchmove || []).forEach(fn => fn({touches: [{clientX: 150, clientY: 304}], preventDefault() {}}));
+  (env.docListeners.touchend || []).forEach(fn => fn({}));
+  env.timers.runAll(t => t.ms <= 250);
+  assert.strictEqual(env.getHistoryBackCalls(), 1, 'Expected committed swipe to call history.back() once');
+  assert.strictEqual(env.getReplacedUrl(), null, 'Fallback replace must wait for history.back() first');
+  assert(env.timers.runAll(t => t.ms >= 300) >= 1, 'Expected history.back() fallback timer when prevUrl is available');
+  assert.strictEqual(env.getReplacedUrl(), prevUrl, 'Expected fallback location.replace(prevUrl) if history.back() stalled');
+}
+
+// 3) When pagehide fires after history.back(), fallback location.replace() is cancelled
+{
+  const prevUrl = 'https://example.com/wxcall/directory/main?sig=d1';
+  const env = bootMoments(__MOMENTS_JS__, prevUrl);
+  (env.docListeners.touchstart || []).forEach(fn => fn({touches: [{clientX: 12, clientY: 300}]}));
+  (env.docListeners.touchmove || []).forEach(fn => fn({touches: [{clientX: 150, clientY: 304}], preventDefault() {}}));
+  (env.docListeners.touchend || []).forEach(fn => fn({}));
+  env.timers.runAll(t => t.ms <= 250);
+  assert.strictEqual(env.getHistoryBackCalls(), 1);
+  (env.winListeners.pagehide || []).forEach(fn => fn({persisted: true}));
+  env.timers.runAll();
+  assert.strictEqual(env.getReplacedUrl(), null, 'Fallback replace must not run after pagehide');
+}
+
+console.log('OK');
+""".replace("__MOMENTS_JS__", json.dumps(moments_js))
+
+        res = subprocess.run(
+            [node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("OK", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

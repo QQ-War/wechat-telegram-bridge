@@ -1384,6 +1384,8 @@
     border: 0;
     color-scheme: inherit;
     background: var(--bg);
+    -webkit-transform: translateZ(0);
+    transform: translateZ(0);
   }
 </style>
 </head>
@@ -1600,10 +1602,14 @@
   var contactProfileUrl = '';
   var contactProfileOpen = false;
   var contactProfileReady = false;
+  var contactProfileHandshake = false;
   var contactProfileDirty = false;
   var contactProfileNavigating = false;
   var contactProfileKeepBack = false;
   var contactProfileScrollY = 0;
+  var contactProfileRestoreAttempt = 0;
+  var contactProfileRevealTimer = null;
+  var contactProfileBackTimer = null;
   var pendingSilentRefresh = false;
 
   var AVATAR_COLORS = ['#4f8ef7', '#07c160', '#f59f00', '#fa5151', '#7950f2', '#15aabf'];
@@ -2281,6 +2287,17 @@
     document.body.appendChild(contactProfileLayer);
   }
 
+  function clearContactProfileTimers() {
+    if (contactProfileRevealTimer) {
+      clearTimeout(contactProfileRevealTimer);
+      contactProfileRevealTimer = null;
+    }
+    if (contactProfileBackTimer) {
+      clearTimeout(contactProfileBackTimer);
+      contactProfileBackTimer = null;
+    }
+  }
+
   function destroyContactProfileFrame() {
     if (contactProfileFrame) {
       if (contactProfileFrame.parentNode) contactProfileFrame.parentNode.removeChild(contactProfileFrame);
@@ -2288,13 +2305,40 @@
     }
   }
 
-  function revealContactProfileFrame(frame) {
+  function revealContactProfileFrame(frame, fromHandshake) {
     if (!frame || contactProfileFrame !== frame || !contactProfileOpen) return;
+    if (fromHandshake) {
+      contactProfileHandshake = true;
+      if (contactProfileRevealTimer) {
+        clearTimeout(contactProfileRevealTimer);
+        contactProfileRevealTimer = null;
+      }
+    }
     contactProfileReady = true;
     if (contactProfileLayer) {
       contactProfileLayer.classList.remove('pending');
       contactProfileLayer.classList.remove('restoring');
     }
+    try { void frame.offsetHeight; } catch (e) {}
+  }
+
+  function recoverRestoringContactProfile(frame) {
+    if (!contactProfileOpen || contactProfileFrame !== frame || contactProfileHandshake) return;
+    if (contactProfileRestoreAttempt < 1 && contactProfileUrl) {
+      var retryUrl = contactProfileUrl;
+      var retryY = contactProfileScrollY;
+      var retryDirty = contactProfileDirty;
+      var nextAttempt = contactProfileRestoreAttempt + 1;
+      if (openContactProfileInPlace(retryUrl, {
+        scrollY: retryY,
+        dirty: retryDirty,
+        restoring: true,
+        restoreAttempt: nextAttempt
+      })) {
+        return;
+      }
+    }
+    closeContactProfileInPlace();
   }
 
   function openContactProfileInPlace(url, opts) {
@@ -2306,26 +2350,48 @@
     var savedProfileUrl = target.pathname + target.search;
     target.hash = location.hash;
     ensureContactProfileLayer();
+    clearContactProfileTimers();
     destroyContactProfileFrame();
     contactProfileUrl = savedProfileUrl;
     contactProfileScrollY = typeof opts.scrollY === 'number' ? opts.scrollY : (window.scrollY || 0);
     contactProfileOpen = true;
     contactProfileReady = false;
+    contactProfileHandshake = false;
     contactProfileDirty = !!opts.dirty;
     contactProfileNavigating = false;
     contactProfileKeepBack = false;
+    contactProfileRestoreAttempt = typeof opts.restoreAttempt === 'number' ? opts.restoreAttempt : 0;
+    var isRestoring = !!opts.restoring;
     var frame = document.createElement('iframe');
     frame.className = 'contact-profile-frame';
     frame.title = '联系人资料';
     frame.addEventListener('load', function () {
-      revealContactProfileFrame(frame);
+      revealContactProfileFrame(frame, false);
+      if (isRestoring && contactProfileFrame === frame && contactProfileOpen && !contactProfileHandshake) {
+        if (contactProfileRevealTimer) { clearTimeout(contactProfileRevealTimer); contactProfileRevealTimer = null; }
+        contactProfileRevealTimer = setTimeout(function () {
+          contactProfileRevealTimer = null;
+          recoverRestoringContactProfile(frame);
+        }, 600);
+      }
+    });
+    frame.addEventListener('error', function () {
+      if (contactProfileFrame !== frame || !contactProfileOpen) return;
+      if (isRestoring) recoverRestoringContactProfile(frame);
+      else closeContactProfileInPlace();
     });
     frame.src = target.href;
     contactProfileFrame = frame;
     contactProfileLayer.classList.add('pending');
-    contactProfileLayer.classList.toggle('restoring', !!opts.restoring);
+    contactProfileLayer.classList.toggle('restoring', isRestoring);
     contactProfileLayer.hidden = false;
     contactProfileLayer.appendChild(frame);
+    if (isRestoring) {
+      contactProfileRevealTimer = setTimeout(function () {
+        contactProfileRevealTimer = null;
+        recoverRestoringContactProfile(frame);
+      }, contactProfileRestoreAttempt > 0 ? 4000 : 3500);
+    }
     syncBodyScrollLock();
     if (inTg) syncTgChrome(false, true);
     return true;
@@ -2335,12 +2401,15 @@
     if (!contactProfileOpen) return;
     var needRefresh = contactProfileDirty;
     var savedY = contactProfileScrollY;
+    clearContactProfileTimers();
     contactProfileUrl = '';
     contactProfileOpen = false;
     contactProfileReady = false;
+    contactProfileHandshake = false;
     contactProfileDirty = false;
     contactProfileNavigating = false;
     contactProfileKeepBack = false;
+    contactProfileRestoreAttempt = 0;
     if (contactProfileLayer) {
       contactProfileLayer.hidden = true;
       contactProfileLayer.classList.remove('pending');
@@ -2590,9 +2659,17 @@
   function goBack() {
     if (contactProfileOpen) {
       if (contactProfileReady && contactProfileFrame && contactProfileFrame.contentWindow) {
+        if (contactProfileBackTimer) { clearTimeout(contactProfileBackTimer); contactProfileBackTimer = null; }
+        var targetFrame = contactProfileFrame;
         contactProfileFrame.contentWindow.postMessage(
           JSON.stringify({eventType: 'back_button_pressed'}), location.origin,
         );
+        contactProfileBackTimer = setTimeout(function () {
+          contactProfileBackTimer = null;
+          if (contactProfileOpen && contactProfileFrame === targetFrame) {
+            closeContactProfileInPlace();
+          }
+        }, 280);
       } else {
         closeContactProfileInPlace();
       }
@@ -2667,7 +2744,11 @@
         if (fromContact) {
           if (ev.origin !== location.origin || !d || !contactProfileOpen) return;
           if (d.eventType === 'contact_profile_ready') {
-            revealContactProfileFrame(contactProfileFrame);
+            revealContactProfileFrame(contactProfileFrame, true);
+            return;
+          }
+          if (d.eventType === 'contact_profile_back_handled') {
+            if (contactProfileBackTimer) { clearTimeout(contactProfileBackTimer); contactProfileBackTimer = null; }
             return;
           }
           if (d.eventType === 'contact_profile_close') {
@@ -2754,8 +2835,19 @@
       viewStage.style.transform = commit ? ('translate3d(' + vw + 'px,0,0)') : 'translate3d(0,0,0)';
       setTimeout(function () { resetStage(); if (commit) goBack(); }, 195);
     }
+    function cancelSwipe() {
+      if (!tracking) return;
+      if (!locked) { tracking = false; return; }
+      tracking = false; locked = false;
+      edgeBackPill.classList.remove('visible', 'armed');
+      viewStage.style.transition = 'transform 0.18s cubic-bezier(0.22,1,0.36,1)';
+      viewStage.style.transform = 'translate3d(0,0,0)';
+      setTimeout(resetStage, 185);
+    }
     document.addEventListener('touchend', finish, {passive: true});
-    document.addEventListener('touchcancel', finish, {passive: true});
+    document.addEventListener('touchcancel', cancelSwipe, {passive: true});
+    window.addEventListener('pagehide', resetStage);
+    window.addEventListener('pageshow', resetStage);
   })();
 
   // Actions
@@ -5144,9 +5236,14 @@
     contactProfileKeepBack = false;
     if (ev.persisted) {
       popReturnState();
-      if (keepContact) {
-        if (inTg) syncTgChrome(false, true, true);
-        return;
+      if (keepContact && contactProfileUrl) {
+        var savedUrl = contactProfileUrl;
+        var savedY = contactProfileScrollY;
+        var wasDirty = contactProfileDirty;
+        if (openContactProfileInPlace(savedUrl, {scrollY: savedY, dirty: wasDirty, restoring: true})) {
+          if (inTg) syncTgChrome(false, true, true);
+          return;
+        }
       }
       if (contactProfileOpen) closeContactProfileInPlace();
       var showBack = !state.loading && !state.error && state.view !== 'main';

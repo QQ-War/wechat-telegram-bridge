@@ -1779,18 +1779,28 @@
   });
 
   function goBack() {
-    if (!lightbox.hidden) { closeAvatarLightbox(); return true; }
-    if (!modalMask.hidden) { closeModal(); return true; }
+    if (!lightbox.hidden) {
+      closeAvatarLightbox();
+      if (embedded) postTg('contact_profile_back_handled');
+      return true;
+    }
+    if (!modalMask.hidden) {
+      closeModal();
+      if (embedded) postTg('contact_profile_back_handled');
+      return true;
+    }
     if (!state.loading && !state.error && state.view === 'label_mgr') {
       state.view = 'labels';
       window.scrollTo(0, 0);
       render();
+      if (embedded) postTg('contact_profile_back_handled');
       return true;
     }
     if (!state.loading && !state.error && state.view === 'labels') {
       state.view = 'profile';
       window.scrollTo(0, 0);
       render();
+      if (embedded) postTg('contact_profile_back_handled');
       return true;
     }
     if (backToPrev) {
@@ -1938,8 +1948,20 @@
         setTimeout(resetStage, 185);
       }
     }
+    function onTouchCancel() {
+      if (!tracking) return;
+      if (!locked) { tracking = false; return; }
+      tracking = false;
+      locked = false;
+      edgeBackPill.classList.remove('visible', 'armed');
+      viewStage.style.transition = 'transform 0.18s cubic-bezier(0.22, 1, 0.36, 1)';
+      viewStage.style.transform = 'translate3d(0, 0, 0)';
+      setTimeout(resetStage, 185);
+    }
     document.addEventListener('touchend', onTouchEnd, {passive: true});
-    document.addEventListener('touchcancel', onTouchEnd, {passive: true});
+    document.addEventListener('touchcancel', onTouchCancel, {passive: true});
+    window.addEventListener('pagehide', resetStage);
+    window.addEventListener('pageshow', resetStage);
   })();
 
   // Modals (WeChat-native top Cancel/Done bar on text input sheets)
@@ -4065,9 +4087,18 @@
 
   loadInitial(false);
   if (embedded) {
-    var notifyProfileReady = function () { postTg('contact_profile_ready'); };
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(notifyProfileReady);
-    else notifyProfileReady();
+    var readyNotified = false;
+    var notifyProfileReady = function () {
+      if (readyNotified) return;
+      readyNotified = true;
+      postTg('contact_profile_ready');
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(notifyProfileReady);
+      setTimeout(notifyProfileReady, 120);
+    } else {
+      notifyProfileReady();
+    }
   }
 })();
 </script>
