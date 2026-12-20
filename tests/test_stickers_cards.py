@@ -145,6 +145,28 @@ class StickerForwardingTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.daemon.sends[-1][0]["kind"], "sticker")
         self.assertEqual(self.b.store.wx_for_tg(chat, 8002), ("local-sticker-2", "802"))
 
+        # Verify FakeDaemon mirrors agent-wechat v4.12.1 (#1350): top-level serverMessageId matches result.serverMessageId
+        st_job = await self.b.wx.media_job("stjob1")
+        self.assertEqual(st_job.get("serverMessageId"), "801")
+        self.assertEqual((st_job.get("result") or {}).get("serverMessageId"), "801")
+
+        # Legacy pre-v4.12.1 sticker_send jobs (without top-level serverMessageId) still map cleanly
+        self.daemon.media_job_override = [{
+            "state": "available",
+            "result": {
+                "serverAcceptance": "accepted",
+                "serverMessageId": "899",
+                "messageId": "local-sticker-legacy",
+            },
+        }]
+        ev_legacy = SimpleNamespace(chat_id=chat, message=SimpleNamespace(
+            id=8003, message="", action=None, via_bot_id=None, reply_to=None,
+            photo=None, sticker=True, voice=None, video=None, video_note=None, gif=None,
+            file=SimpleNamespace(size=len(webp), mime_type="image/webp", name=None, ext=".webp"),
+            media=types.MessageMediaDocument(), download_media=dl_webp))
+        await self.b.on_tg_message(ev_legacy)
+        self.assertEqual(self.b.store.wx_for_tg(chat, 8003), ("local-sticker-legacy", "899"))
+
     async def test_sticker_prep_and_disk_cache_reuse_and_expiry_recovery(self):
         from unittest import mock
 

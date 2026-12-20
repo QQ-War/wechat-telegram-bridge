@@ -440,6 +440,7 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `TG_FORUM_CHAT` | `0` | `topics` 模式话题群 ID（`-100...`），留空可在群内发 `/forum` 指定 |
 | `BRIDGE_OFFICIAL_ACCOUNTS` | `true` | 是否桥接微信公众号/服务号推送 |
 | `WEB_APP_LISTEN` | `127.0.0.1:8780` | Mini App 网页服务本机监听地址（兼容 `CALL_WEB_LISTEN`） |
+| `CALL_HEVC_RECEIVE` | `false` | 微信视频通话中开放 H.265/HEVC 直通接收（支持 WebCodecs HEVC 解码的非 iOS/Safari 浏览器可免转码直通最高 1080p，降低 VPS CPU 占用） |
 | `ARTICLE_PROXY` | 空 | 仅用于小红书抓取及抖音/B 站短链解析的独立代理（与 `TG_PROXY` 独立） |
 | `VOICE_STT_MODEL` | `@cf/openai/whisper-large-v3-turbo` | Cloudflare Workers AI 语音转文字模型名 |
 | `VOICE_STT_LANGUAGE` | 空 | 可选固定识别语言（如 `zh`/`en`），留空自动检测兼顾中英混说 |

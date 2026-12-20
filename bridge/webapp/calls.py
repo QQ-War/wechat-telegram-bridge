@@ -62,6 +62,7 @@ WXV1_MAGIC = b"WXV1"
 WXV1_HEADER_STRUCT = struct.Struct("!4sBBHIQ")
 _WXV1_VIDEO_KINDS = (WXCM_KIND_H265, WXCM_KIND_H264, WXCM_KIND_JPEG)
 _WXV1_ALLOWED_CODECS = ("h264", "jpeg")
+_WXV1_HEVC_RECEIVE_CODECS = ("h265", "h264", "jpeg")
 _SD_VIDEO_WIDTH = 640
 _SD_VIDEO_HEIGHT = 480
 _MAX_VIDEO_WIDTH = 1920
@@ -121,13 +122,21 @@ def decode_wxv1_frame(data: bytes) -> dict | None:
     }
 
 
+def _is_hd_dims(width: int | None, height: int | None) -> bool:
+    """True when orientation-independent long/short edge limits exceed SD (640x480)."""
+    w = int(width or _SD_VIDEO_WIDTH)
+    h = int(height or _SD_VIDEO_HEIGHT)
+    return max(w, h) > _SD_VIDEO_WIDTH or min(w, h) > _SD_VIDEO_HEIGHT
+
+
 def _video_send_bitrate_kbps(width: int, height: int) -> int:
-    """Default H.264 send bitrate scaled by pixel count (matches agent-wechat v4.12.0 video_send_kbps)."""
-    w = max(64, min(_MAX_VIDEO_WIDTH, int(width)))
-    h = max(64, min(_MAX_VIDEO_HEIGHT, int(height)))
-    if w <= _SD_VIDEO_WIDTH and h <= _SD_VIDEO_HEIGHT:
+    """Default H.264 send bitrate scaled by pixel count (matches agent-wechat v4.12.0+ video_send_kbps)."""
+    raw_w, raw_h = int(width), int(height)
+    long_edge = max(64, min(_MAX_VIDEO_WIDTH, max(raw_w, raw_h)))
+    short_edge = max(64, min(_MAX_VIDEO_HEIGHT, min(raw_w, raw_h)))
+    if long_edge <= _SD_VIDEO_WIDTH and short_edge <= _SD_VIDEO_HEIGHT:
         return 600
-    return max(600, min(3375, (w * h * 500) // (_SD_VIDEO_WIDTH * _SD_VIDEO_HEIGHT)))
+    return max(600, min(3375, (long_edge * short_edge * 500) // (_SD_VIDEO_WIDTH * _SD_VIDEO_HEIGHT)))
 
 
 def _host_video_ceiling(host_caps: dict | None, *, allow_hd: bool = True) -> tuple[int, int]:
@@ -151,16 +160,17 @@ def _sanitize_video_caps(
     *,
     host_caps: dict | None = None,
     allow_hd: bool = True,
+    allow_hevc_receive: bool = False,
 ) -> dict:
     """Validate browser-advertised video codecs/bounds into a daemon-compatible CallVideoCapabilities dict."""
     if not isinstance(raw, dict):
         return dict(_DEFAULT_VIDEO_CAPS)
 
-    def clean_codecs(val) -> list[str]:
+    def clean_codecs(val, allowed: tuple[str, ...]) -> list[str]:
         out: list[str] = []
         if isinstance(val, list):
             for c in val:
-                if c in _WXV1_ALLOWED_CODECS and c not in out:
+                if c in allowed and c not in out:
                     out.append(c)
         return out or ["jpeg"]
 
@@ -170,10 +180,15 @@ def _sanitize_video_caps(
         except (TypeError, ValueError):
             return default
 
-    send_codecs = clean_codecs(raw.get("sendCodecs"))
-    receive_codecs = clean_codecs(raw.get("receiveCodecs"))
+    send_codecs = clean_codecs(raw.get("sendCodecs"), _WXV1_ALLOWED_CODECS)
+    rx_allowed = _WXV1_HEVC_RECEIVE_CODECS if allow_hevc_receive else _WXV1_ALLOWED_CODECS
+    receive_codecs = clean_codecs(raw.get("receiveCodecs"), rx_allowed)
     has_both_dims = raw.get("maxWidth") is not None and raw.get("maxHeight") is not None
-    hd_ok = allow_hd and "h264" in send_codecs and has_both_dims
+    # agent-wechat v4.12.1 (#1346): direct compressed (h264/h265) receive tracks also negotiate up to 1080p
+    # when both dimensions are requested; jpeg tracks and conference calls remain capped at 640x480.
+    hd_ok = allow_hd and (
+        "h264" in send_codecs or "h264" in receive_codecs or "h265" in receive_codecs
+    ) and has_both_dims
     ceil_w, ceil_h = _host_video_ceiling(host_caps, allow_hd=hd_ok)
     return {
         "sendCodecs": send_codecs,
@@ -391,13 +406,18 @@ class CallSession:
         if not isinstance(tid, int) or tid <= 0:
             return
         self.video_receive = True
-        fmt = track.get("format") or {}
+        prev = self.video_rx_tracks.get(tid) or {}
+        fmt = track.get("format") if isinstance(track.get("format"), dict) else {}
         pid = track.get("participantId")
         name = await self._participant_name(str(pid) if pid else None)
+        max_w = int(fmt.get("maxWidth") or prev.get("maxWidth") or _SD_VIDEO_WIDTH)
+        max_h = int(fmt.get("maxHeight") or prev.get("maxHeight") or _SD_VIDEO_HEIGHT)
         self.video_rx_tracks[tid] = {
             "id": tid,
-            "codec": fmt.get("codec") or "jpeg",
-            "mode": fmt.get("mode") or "",
+            "codec": fmt.get("codec") or prev.get("codec") or "jpeg",
+            "mode": fmt.get("mode") or prev.get("mode") or "",
+            "maxWidth": max_w,
+            "maxHeight": max_h,
             "participantId": str(pid) if pid else "",
             "name": name,
             "active": bool(track.get("active", True)),
@@ -568,9 +588,10 @@ class CallSession:
                         AUDIO_CHECK_SECONDS, self.tx_nonzero_chunks, self.tx_peak, self.muted, extra)
 
     def _rx_tracks_desc(self) -> str:
-        """Compact "id codec/mode" list of the video receive tracks, for logs."""
+        """Compact "id codec/mode WxH" list of the video receive tracks, for logs."""
         return ", ".join(
-            f"{tid} {meta.get('codec') or '?'}/{meta.get('mode') or '?'}"
+            f"{tid} {meta.get('codec') or '?'}/{meta.get('mode') or '?'} "
+            f"{int(meta.get('maxWidth') or _SD_VIDEO_WIDTH)}x{int(meta.get('maxHeight') or _SD_VIDEO_HEIGHT)}"
             + ("" if meta.get("active", True) else " inactive")
             for tid, meta in self.video_rx_tracks.items()
         )
@@ -739,7 +760,7 @@ class CallSession:
         # Drop video frames early if the browser socket write buffer is backed up so audio stays crisp.
         transport = getattr(ws, "_req", None)
         tr = getattr(transport, "transport", None) if transport is not None else None
-        if tr is not None and getattr(tr, "get_write_buffer_size", lambda: 0)() > VIDEO_WS_MAX_BUFFER:
+        if tr is not None and getattr(tr, "get_write_buffer_size", lambda: 0)() > self._rx_video_buffer_limit(track_id):
             if inter_coded:
                 self._rx_need_kf.add(track_id)
                 await self._maybe_request_keyframe(track_id)
@@ -845,10 +866,15 @@ class CallSession:
         if can_clear:
             self.web._spawn(self.web.clear_video(self))
 
+    def _rx_video_buffer_limit(self, track_id: int) -> int:
+        meta = self.video_rx_tracks.get(track_id) or {}
+        if _is_hd_dims(meta.get("maxWidth"), meta.get("maxHeight")):
+            return VIDEO_WS_MAX_BUFFER * 8
+        return VIDEO_WS_MAX_BUFFER
+
     def _tx_video_buffer_limit(self) -> int:
         fmt = self.video_send_format or {}
-        if (int(fmt.get("maxWidth") or _SD_VIDEO_WIDTH) > _SD_VIDEO_WIDTH
-                or int(fmt.get("maxHeight") or _SD_VIDEO_HEIGHT) > _SD_VIDEO_HEIGHT):
+        if _is_hd_dims(fmt.get("maxWidth"), fmt.get("maxHeight")):
             return VIDEO_WS_MAX_BUFFER * 8
         return VIDEO_WS_MAX_BUFFER * 2
 
@@ -1026,6 +1052,9 @@ class CallsWebMixin:
         caps = self.bridge._calls_caps
         return bool(caps.get("conferenceVideo") if conference else caps.get("directVideo"))
 
+    def _allow_hevc_receive(self) -> bool:
+        return bool(getattr(self.bridge.cfg.bridge, "call_hevc_receive", False))
+
     def is_ws_visible(self, ws: web.WebSocketResponse | None) -> bool:
         return bool(ws is not None and not ws.closed and self._ws_visible.get(ws, True))
 
@@ -1161,7 +1190,12 @@ class CallsWebMixin:
         is_video = entry.get("call_type") == "video"
         want_cam = bool(is_video if camera_enabled is None else camera_enabled) if is_video else False
         ready_video = (
-            _sanitize_video_caps(video_caps, host_caps=self.bridge._calls_video_caps, allow_hd=True)
+            _sanitize_video_caps(
+                video_caps,
+                host_caps=self.bridge._calls_video_caps,
+                allow_hd=True,
+                allow_hevc_receive=self._allow_hevc_receive(),
+            )
             if (is_video and self.can_video(False)) else None
         )
         entry["answering"] = True
@@ -1250,7 +1284,12 @@ class CallsWebMixin:
         want_video = self.can_video(True)
         want_cam = bool(camera_enabled) if want_video else False
         ready_video = (
-            _sanitize_video_caps(video_caps, host_caps=self.bridge._calls_video_caps, allow_hd=False)
+            _sanitize_video_caps(
+                video_caps,
+                host_caps=self.bridge._calls_video_caps,
+                allow_hd=False,
+                allow_hevc_receive=self._allow_hevc_receive(),
+            )
             if want_video else None
         )
         inv["joining"] = True
@@ -1324,7 +1363,12 @@ class CallsWebMixin:
             target = {"kind": "direct", "contactId": req["contact_id"]}
         want_cam = bool(True if camera_enabled is None else camera_enabled) if is_video else False
         ready_video = (
-            _sanitize_video_caps(video_caps, host_caps=self.bridge._calls_video_caps, allow_hd=not conf)
+            _sanitize_video_caps(
+                video_caps,
+                host_caps=self.bridge._calls_video_caps,
+                allow_hd=not conf,
+                allow_hevc_receive=self._allow_hevc_receive(),
+            )
             if (is_video or (conf and self.can_video(True))) else None
         )
         req["dialing"] = True
@@ -1693,7 +1737,10 @@ class CallsWebMixin:
 
     def _call_page_response(self) -> web.Response:
         nonce = secrets.token_urlsafe(12)
-        cfg_bytes = json.dumps({"base": self.prefix}, ensure_ascii=False).encode("utf-8")
+        cfg_bytes = json.dumps(
+            {"base": self.prefix, "hevcReceive": self._allow_hevc_receive()},
+            ensure_ascii=False,
+        ).encode("utf-8")
         worklet_json_bytes = json.dumps(load_bytes("worklet.js").decode("utf-8")).encode("utf-8")
         html_body = (
             load_bytes("call.html")

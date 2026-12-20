@@ -1066,6 +1066,7 @@ class FakeDaemon:
             if jid.startswith("stjob"):
                 n = jid.removeprefix("stjob")
                 return httpx.Response(200, json={"id": jid, "state": "available", "kind": "sticker_send",
+                                                 "serverMessageId": f"80{n}",
                                                  "result": {"serverAcceptance": "accepted",
                                                             "serverMessageId": f"80{n}",
                                                             "messageId": f"local-sticker-{n}"}})

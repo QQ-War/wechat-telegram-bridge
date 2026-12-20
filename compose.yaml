@@ -108,6 +108,7 @@ services:
       WEB_APP_URL: ${WEB_APP_URL:-}
       WEB_APP_LISTEN: ${WEB_APP_LISTEN:-}
       WEB_APP_NAME: ${WEB_APP_NAME:-}
+      CALL_HEVC_RECEIVE: ${CALL_HEVC_RECEIVE:-}
       # Deprecated aliases (kept so existing .env files with CALL_WEB_* continue working seamlessly):
       CALL_WEB_URL: ${CALL_WEB_URL:-}
       CALL_WEB_LISTEN: ${CALL_WEB_LISTEN:-}

@@ -78,6 +78,8 @@ class BridgeConfig:
     max_media_mb: int = 512  # MiB; matches agent-wechat's 512 MiB max file/video limit
     tg_transfer_workers: int = 0  # 0 = auto (4-8 parallel 512 KiB MTProto connections), 1 = stock Telethon, 2-16 = cap
     call_notifications: bool = True
+    # Optional opt-in HEVC (H.265) passthrough video receive in call Mini App (default false for broadest compatibility).
+    call_hevc_receive: bool = False
     # Telegram Mini App / web server (calls, chat history, Moments, Favorites, link readers; empty URL = off):
     # web_app_url is the public HTTPS address your reverse proxy forwards to web_app_listen.
     web_app_url: str = ""
@@ -149,6 +151,7 @@ class BridgeConfig:
             "sync_avatar",
             "mark_read_on_reply",
             "call_notifications",
+            "call_hevc_receive",
             "link_card_images",
             "article_reader",
             "xhs_reader",
@@ -318,6 +321,7 @@ ENV = {
     "WEB_APP_URL": ("bridge", "web_app_url"),
     "WEB_APP_LISTEN": ("bridge", "web_app_listen"),
     "WEB_APP_NAME": ("bridge", "web_app_name"),
+    "CALL_HEVC_RECEIVE": ("bridge", "call_hevc_receive"),
     "ARTICLE_PROXY": ("bridge", "article_proxy"),
     "XHS_DIRECT_MEDIA": ("bridge", "xhs_direct_media"),
     "CF_ACCOUNT_ID": ("bridge", "cf_account_id"),
@@ -337,6 +341,7 @@ INT_KEYS = {"api_id", "forum_chat", "official_accounts_forum_chat", "tg_transfer
 BOOL_KEYS = {
     "auto_relogin",
     "bridge_official_accounts",
+    "call_hevc_receive",
     "emoji_to_wechat",
     "group_system_notices",
     "moment_notifications",

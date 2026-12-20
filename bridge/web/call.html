@@ -296,13 +296,26 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     {w: 1280, h: 720, codecs: ['avc1.42001f', 'avc1.42e01f']},
     {w: 640, h: 480, codecs: ['avc1.42001e', 'avc1.42e01e']},
   ];
-  let h264EncCodec = 'avc1.42001e', h264DecCodec = 'avc1.42001e';
+  const H264_DEC_TIERS = [
+    {w: 1920, h: 1080, codecs: ['avc1.420028', 'avc1.42e028', 'avc1.4d4028', 'avc1.640028']},
+    {w: 1280, h: 720, codecs: ['avc1.42001f', 'avc1.42e01f', 'avc1.4d401f', 'avc1.64001f']},
+    {w: 640, h: 480, codecs: ['avc1.42001e', 'avc1.42e01e', 'avc1.4d401e', 'avc1.64001e']},
+  ];
+  const HEVC_DEC_TIERS = [
+    {w: 1920, h: 1080, codecs: ['hvc1.1.6.L120.90', 'hvc1.1.6.L120.B0', 'hev1.1.6.L120.90']},
+    {w: 1280, h: 720, codecs: ['hvc1.1.6.L93.90', 'hvc1.1.6.L93.B0', 'hev1.1.6.L93.90']},
+    {w: 640, h: 480, codecs: ['hvc1.1.6.L90.90', 'hvc1.1.6.L90.B0', 'hev1.1.6.L90.90']},
+  ];
+  const ALLOW_HEVC_RECEIVE = !!CFG.hevcReceive;
+  let h264EncCodec = 'avc1.42001e', h264DecCodec = 'avc1.42001e', hevcDecCodec = 'hvc1.1.6.L120.90';
   const h264EncTiers = [];
-  let h264EncCap = {w: 1920, h: 1080};
+  let h264EncCap = {w: 640, h: 480};
   let videoCaps = {sendCodecs: ['jpeg'], receiveCodecs: ['jpeg'], maxWidth: 640, maxHeight: 480, maxFps: 15};
   const videoCapsReady = (async () => {
-    let enc = false, dec = false;
-    let maxW = 640, maxH = 480;
+    let enc = false, dec = false, hevcDec = false;
+    let encMaxW = 640, encMaxH = 480;
+    let decMaxW = 640, decMaxH = 480;
+    let hevcDecMaxW = 640, hevcDecMaxH = 480;
     if (typeof VideoEncoder === 'function' && VideoEncoder.isConfigSupported) {
       for (const tier of H264_ENC_TIERS) {
         for (const c of tier.codecs) {
@@ -312,25 +325,50 @@ border-top-color:#fff;animation:spin .8s linear infinite}
             });
             if (s && s.supported) {
               h264EncTiers.push({w: tier.w, h: tier.h, codec: c});
-              if (!enc) { h264EncCodec = c; maxW = tier.w; maxH = tier.h; enc = true; }
+              if (!enc) { h264EncCodec = c; encMaxW = tier.w; encMaxH = tier.h; enc = true; }
               break;
             }
           } catch (e) {}
         }
       }
     }
+    h264EncCap = enc ? {w: encMaxW, h: encMaxH} : {w: 640, h: 480};
     if (!IS_IOS_OR_SAFARI && typeof VideoDecoder === 'function' && VideoDecoder.isConfigSupported) {
-      for (const c of ['avc1.42001e', 'avc1.42e01e', 'avc1.4d401f', 'avc1.64001f']) {
-        try {
-          const s = await VideoDecoder.isConfigSupported({codec: c});
-          if (s && s.supported) { h264DecCodec = c; dec = true; break; }
-        } catch (e) {}
+      if (ALLOW_HEVC_RECEIVE) {
+        for (const tier of HEVC_DEC_TIERS) {
+          for (const c of tier.codecs) {
+            try {
+              const s = await VideoDecoder.isConfigSupported({
+                codec: c, codedWidth: tier.w, codedHeight: tier.h,
+              });
+              if (s && s.supported) { hevcDecCodec = c; hevcDecMaxW = tier.w; hevcDecMaxH = tier.h; hevcDec = true; break; }
+            } catch (e) {}
+          }
+          if (hevcDec) break;
+        }
+      }
+      for (const tier of H264_DEC_TIERS) {
+        for (const c of tier.codecs) {
+          try {
+            const s = await VideoDecoder.isConfigSupported({
+              codec: c, codedWidth: tier.w, codedHeight: tier.h,
+            });
+            if (s && s.supported) { h264DecCodec = c; decMaxW = tier.w; decMaxH = tier.h; dec = true; break; }
+          } catch (e) {}
+        }
+        if (dec) break;
       }
     }
+    const rxCodecs = [];
+    if (hevcDec) rxCodecs.push('h265');
+    if (dec) rxCodecs.push('h264');
+    rxCodecs.push('jpeg');
     videoCaps = {
       sendCodecs: enc ? ['h264', 'jpeg'] : ['jpeg'],
-      receiveCodecs: dec ? ['h264', 'jpeg'] : ['jpeg'],
-      maxWidth: maxW, maxHeight: maxH, maxFps: 15,
+      receiveCodecs: rxCodecs,
+      maxWidth: Math.max(enc ? encMaxW : 640, dec ? decMaxW : 640, hevcDec ? hevcDecMaxW : 640),
+      maxHeight: Math.max(enc ? encMaxH : 480, dec ? decMaxH : 480, hevcDec ? hevcDecMaxH : 480),
+      maxFps: 15,
     };
     return videoCaps;
   })();
@@ -500,9 +538,11 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     const vs = st && st.videoSend;
     const capW = (videoCaps && videoCaps.maxWidth) || 640;
     const capH = (videoCaps && videoCaps.maxHeight) || 480;
-    const srvW = (vs && vs.maxWidth) || (st && st.videoMaxWidth) || 640;
-    const srvH = (vs && vs.maxHeight) || (st && st.videoMaxHeight) || 480;
-    const allowHd = !(st && st.group) && (!vs || vs.codec === 'h264');
+    const srvRawW = (vs && vs.maxWidth) || (st && st.videoMaxWidth) || 640;
+    const srvRawH = (vs && vs.maxHeight) || (st && st.videoMaxHeight) || 480;
+    const srvW = Math.max(srvRawW, srvRawH);
+    const srvH = Math.min(srvRawW, srvRawH);
+    const allowHd = !(st && st.group) && h264EncTiers.length > 0 && (!vs || vs.codec === 'h264');
     const w = allowHd ? Math.min(capW, srvW, h264EncCap.w, 1920) : 640;
     const h = allowHd ? Math.min(capH, srvH, h264EncCap.h, 1080) : 480;
     return {w: Math.max(640, w), h: Math.max(480, h)};
@@ -588,7 +628,9 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         const useH264 = vs.codec === 'h264' && typeof VideoEncoder === 'function' && typeof VideoFrame === 'function' && capCtx;
         const capLimW = useH264 ? Math.min(1920, h264EncCap.w) : 640;
         const capLimH = useH264 ? Math.min(1080, h264EncCap.h) : 480;
-        const limW = Math.min(vs.maxWidth || 640, capLimW), limH = Math.min(vs.maxHeight || 480, capLimH);
+        const vsLong = Math.max(vs.maxWidth || 640, vs.maxHeight || 480);
+        const vsShort = Math.min(vs.maxWidth || 640, vs.maxHeight || 480);
+        const limW = Math.min(vsLong, capLimW), limH = Math.min(vsShort, capLimH);
         // Portrait mobile camera (e.g. 480x640 or 1080x1920) rotated 90 deg CCW becomes 640x480 or 1920x1080,
         // fitting maxWidth x maxHeight at full resolution.
         const boxW = (useH264 && vw < vh) ? Math.min(limW, limH) : limW;
@@ -599,7 +641,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         if (useH264) {
           // Pre-rotate outgoing H.264 90 deg CCW and signal FLAG_ROTATE_90 (+90 deg CW) per agent-wechat #661
           const encW = h, encH = w;
-          const steppedDown = h264EncCap.w < (vs.maxWidth || 640) || h264EncCap.h < (vs.maxHeight || 480);
+          const steppedDown = h264EncCap.w < vsLong || h264EncCap.h < vsShort;
           const sizeKbps = Math.max(600, Math.min(3375, Math.round((w * h * 500) / (640 * 480))));
           const targetKbps = steppedDown ? Math.min(vs.bitrateKbps || sizeKbps, sizeKbps) : (vs.bitrateKbps || sizeKbps);
           if (ensureH264Encoder(encW, encH, fps, targetKbps, true) && videoEncoder.encodeQueueSize <= 2) {
@@ -758,6 +800,131 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     return out;
   }
 
+  function stripEmulationPrevention(u, start, maxOut) {
+    const out = [];
+    let zeros = 0;
+    for (let i = start; i < u.byteLength && out.length < maxOut; i++) {
+      const b = u[i];
+      if (zeros === 2 && b === 3) { zeros = 0; continue; }
+      out.push(b);
+      zeros = (b === 0) ? (zeros + 1) : 0;
+    }
+    return new Uint8Array(out);
+  }
+
+  function reverseBits32(v) {
+    let x = v >>> 0, r = 0;
+    for (let i = 0; i < 32; i++) {
+      r = ((r << 1) | (x & 1)) >>> 0;
+      x >>>= 1;
+    }
+    return r >>> 0;
+  }
+
+  function parseHevcSpsInfo(nalus) {
+    let vps = null, sps = null, pps = null;
+    for (let i = 0; i < nalus.length; i++) {
+      const n = nalus[i];
+      if (!n || n.byteLength < 2 || (n[0] & 0x80) !== 0) continue;
+      const t = (n[0] >> 1) & 0x3f;
+      if (t === 32 && !vps) vps = n;
+      else if (t === 33 && !sps) sps = n;
+      else if (t === 34 && !pps) pps = n;
+    }
+    if (!sps) return null;
+    const rbsp = stripEmulationPrevention(sps, 2, 13);
+    if (rbsp.byteLength < 13) return null;
+    const maxSubLayersMinus1 = (rbsp[0] >> 1) & 0x07;
+    const temporalIdNested = rbsp[0] & 0x01;
+    const ptl = rbsp.subarray(1, 13);
+    const space = ['', 'A', 'B', 'C'][(ptl[0] >> 6) & 0x03];
+    const tier = ((ptl[0] >> 5) & 0x01) ? 'H' : 'L';
+    const profileIdc = ptl[0] & 0x1f;
+    const compatBe = (((ptl[1] << 24) | (ptl[2] << 16) | (ptl[3] << 8) | ptl[4]) >>> 0);
+    const revCompat = reverseBits32(compatBe).toString(16).toUpperCase();
+    const levelIdc = ptl[11];
+    let lastNonZero = 5;
+    while (lastNonZero >= 0 && ptl[5 + lastNonZero] === 0) lastNonZero--;
+    let constraints = '';
+    for (let i = 0; i <= lastNonZero; i++) constraints += '.' + hex2(ptl[5 + i]).toUpperCase();
+    const codecSuffix = (profileIdc > 0 && levelIdc > 0)
+      ? ('.' + space + profileIdc + '.' + revCompat + '.' + tier + levelIdc + constraints)
+      : '';
+    return {vps: vps, sps: sps, pps: pps, maxSubLayersMinus1: maxSubLayersMinus1,
+            temporalIdNested: temporalIdNested, ptl: ptl, codecSuffix: codecSuffix};
+  }
+
+  function buildHvcCDescription(info) {
+    if (!info || !info.sps || !info.pps || !info.ptl || info.ptl.byteLength < 12) return null;
+    const arrays = [];
+    if (info.vps && info.vps.byteLength <= 65535) arrays.push([32, info.vps]);
+    if (info.sps.byteLength <= 65535) arrays.push([33, info.sps]);
+    if (info.pps.byteLength <= 65535) arrays.push([34, info.pps]);
+    if (arrays.length < 2) return null;
+    let total = 23;
+    for (let i = 0; i < arrays.length; i++) total += 5 + arrays[i][1].byteLength;
+    const desc = new Uint8Array(total);
+    desc[0] = 1;
+    desc.set(info.ptl, 1);
+    desc[13] = 0xf0; desc[14] = 0x00;
+    desc[15] = 0xfc;
+    desc[16] = 0xfd;
+    desc[17] = 0xf8;
+    desc[18] = 0xf8;
+    desc[19] = 0x00; desc[20] = 0x00;
+    desc[21] = (((info.maxSubLayersMinus1 + 1) & 0x07) << 3) | ((info.temporalIdNested & 1) << 2) | 3;
+    desc[22] = arrays.length;
+    let pos = 23;
+    for (let i = 0; i < arrays.length; i++) {
+      const nt = arrays[i][0], nalu = arrays[i][1];
+      desc[pos] = 0x80 | (nt & 0x3f);
+      desc[pos + 1] = 0; desc[pos + 2] = 1;
+      desc[pos + 3] = (nalu.byteLength >>> 8) & 0xff;
+      desc[pos + 4] = nalu.byteLength & 0xff;
+      desc.set(nalu, pos + 5);
+      pos += 5 + nalu.byteLength;
+    }
+    return desc;
+  }
+
+  function annexBToHvccPayload(nalus) {
+    const keep = [];
+    let total = 0;
+    for (let i = 0; i < nalus.length; i++) {
+      const n = nalus[i];
+      if (!n || n.byteLength < 2) continue;
+      const t = (n[0] >> 1) & 0x3f;
+      if (t === 32 || t === 33 || t === 34 || t === 35) continue;
+      keep.push(n);
+      total += 4 + n.byteLength;
+    }
+    if (!total) return null;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    let pos = 0;
+    for (let i = 0; i < keep.length; i++) {
+      const n = keep[i];
+      dv.setUint32(pos, n.byteLength >>> 0, false);
+      out.set(n, pos + 4);
+      pos += 4 + n.byteLength;
+    }
+    return out;
+  }
+
+  function pickHevcCodec(spsSuffix, useHvcc, bad) {
+    const cands = [];
+    if (spsSuffix) {
+      if (useHvcc) cands.push('hvc1' + spsSuffix, 'hev1' + spsSuffix);
+      else cands.push('hev1' + spsSuffix, 'hvc1' + spsSuffix);
+    }
+    cands.push(hevcDecCodec, 'hvc1.1.6.L120.90', 'hvc1.1.6.L93.B0');
+    for (let i = 0; i < cands.length; i++) {
+      const k = cands[i];
+      if (k && (!bad || !bad.has(k))) return k;
+    }
+    return '';
+  }
+
   function ensureRemoteTile(trackId, name) {
     let tile = remoteTiles.get(trackId);
     if (!tile) {
@@ -840,7 +1007,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
 
   function onH264DecodeError(tile) {
     if (remoteTiles.get(tile.id) !== tile || ended) return;
-    if (!tile.decodedOk && tile.codec && tile.codec.indexOf('avc1.') === 0) tile.badCodecs.add(tile.codec);
+    if (!tile.decodedOk && tile.codec) tile.badCodecs.add(tile.codec);
     if (tile.decoder) { try { tile.decoder.close(); } catch (e) {} tile.decoder = null; }
     tile.awaitingKf = true;
     if (!tile.decodedOk && tile.lastKf && tile.retryCount < 14) {
@@ -849,7 +1016,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       Promise.resolve().then(() => {
         if (remoteTiles.get(tile.id) !== tile || ended || tile.decodedOk || !tile.awaitingKf) return;
         tile.rot = kf.rot;
-        decodeCompressedVideo(tile, {kind: 3, keyframe: true, ts: kf.ts, payload: kf.payload}, true);
+        decodeCompressedVideo(tile, {kind: kf.kind || 3, keyframe: true, ts: kf.ts, payload: kf.payload}, true);
       });
       return;
     }
@@ -866,44 +1033,60 @@ border-top-color:#fff;animation:spin .8s linear infinite}
 
   function decodeCompressedVideo(tile, f, isReplay) {
     if (typeof VideoDecoder !== 'function' || typeof EncodedVideoChunk !== 'function') return;
-    let nalus = null, avccChanged = false;
-    if (f.kind === 3 && f.keyframe && !isReplay) {
-      const sps = parseH264SpsCodec(f.payload);
+    const isH264 = f.kind === 3;
+    const isHevc = f.kind === 2;
+    if (!isH264 && !isHevc) return;
+    let nalus = null, descChanged = false;
+    if (f.keyframe && !isReplay) {
       nalus = splitAnnexBNalus(f.payload);
-      const desc = buildAvcCDescription(nalus);
+      let spsKey = '', desc = null;
+      if (isH264) {
+        spsKey = parseH264SpsCodec(f.payload);
+        desc = buildAvcCDescription(nalus);
+      } else {
+        const info = parseHevcSpsInfo(nalus);
+        spsKey = (info && info.codecSuffix) || '';
+        desc = info ? buildHvcCDescription(info) : null;
+      }
       if (desc) {
         if (tile.avccDesc && !sameBytes(desc, tile.avccDesc)) {
-          avccChanged = true;
+          descChanged = true;
           tile.decodedOk = false;
           if (!tile.useAvcc) tile.triedAvcc = false;
         }
         tile.avccDesc = desc;
       }
-      tile.lastKf = {ts: f.ts, rot: tile.rot, payload: new Uint8Array(f.payload)};
+      tile.lastKf = {kind: f.kind, ts: f.ts, rot: tile.rot, payload: new Uint8Array(f.payload)};
       tile.retryCount = 0;
-      if (sps && sps !== tile.spsCodec) {
-        tile.spsCodec = sps;
+      if (spsKey && spsKey !== tile.spsCodec) {
+        tile.spsCodec = spsKey;
         tile.badCodecs.clear();
-        tile.useAvcc = false;
-        tile.triedAvcc = false;
+        if (isH264 || !tile.useAvcc) {
+          tile.useAvcc = false;
+          tile.triedAvcc = false;
+        }
       }
     }
     if (tile.awaitingKf && !f.keyframe) { requestKeyframe(tile); return; }
-    let wantCodec = f.kind === 3 ? pickH264Codec(tile.spsCodec, tile.badCodecs) : 'hvc1.1.6.L93.B0';
-    if (f.kind === 3 && !wantCodec) {
+    const pickCodec = () => (isH264
+      ? pickH264Codec(tile.spsCodec, tile.badCodecs)
+      : pickHevcCodec(tile.spsCodec, tile.useAvcc, tile.badCodecs));
+    let wantCodec = pickCodec();
+    if (!wantCodec) {
       if (!tile.useAvcc && !tile.triedAvcc && tile.avccDesc) {
         tile.useAvcc = true;
         tile.triedAvcc = true;
         tile.badCodecs.clear();
-        wantCodec = pickH264Codec(tile.spsCodec, tile.badCodecs);
+        wantCodec = pickCodec();
       } else {
         tile.useAvcc = false;
         tile.badCodecs.clear();
-        wantCodec = pickH264Codec(tile.spsCodec, tile.badCodecs);
+        wantCodec = pickCodec();
       }
     }
-    const wantModeKey = (tile.useAvcc ? 'avcc:' : 'annexb:') + wantCodec;
-    if (!tile.decoder || tile.decoder.state === 'closed' || (f.keyframe && (tile.modeKey !== wantModeKey || avccChanged))) {
+    const modePrefix = tile.useAvcc ? (isH264 ? 'avcc:' : 'hvcc:') : 'annexb:';
+    const wantModeKey = modePrefix + wantCodec;
+    if (!tile.decoder || tile.decoder.state === 'closed' || (f.keyframe && (tile.modeKey !== wantModeKey || descChanged))) {
       let configured = false;
       for (let attempt = 0; attempt < 8 && wantCodec; attempt++) {
         if (!tile.decoder || tile.decoder.state === 'closed') {
@@ -923,7 +1106,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
           } catch (e) { tile.decoder = null; break; }
         }
         const cfgBase = {codec: wantCodec};
-        if (f.kind === 3 && tile.useAvcc && tile.avccDesc) cfgBase.description = tile.avccDesc;
+        if (tile.useAvcc && tile.avccDesc) cfgBase.description = tile.avccDesc;
         try {
           try {
             tile.decoder.configure(Object.assign({optimizeForLatency: true}, cfgBase));
@@ -931,20 +1114,19 @@ border-top-color:#fff;animation:spin .8s linear infinite}
             tile.decoder.configure(cfgBase);
           }
           tile.codec = wantCodec;
-          tile.modeKey = (tile.useAvcc ? 'avcc:' : 'annexb:') + wantCodec;
+          tile.modeKey = (tile.useAvcc ? (isH264 ? 'avcc:' : 'hvcc:') : 'annexb:') + wantCodec;
           tile.decodedOk = false;
           tile.awaitingKf = true;
           configured = true;
           break;
         } catch (e) {
-          if (f.kind !== 3) break;
           tile.badCodecs.add(wantCodec);
-          wantCodec = pickH264Codec(tile.spsCodec, tile.badCodecs);
+          wantCodec = pickCodec();
           if (!wantCodec && !tile.useAvcc && !tile.triedAvcc && tile.avccDesc) {
             tile.useAvcc = true;
             tile.triedAvcc = true;
             tile.badCodecs.clear();
-            wantCodec = pickH264Codec(tile.spsCodec, tile.badCodecs);
+            wantCodec = pickCodec();
           }
         }
       }
@@ -959,11 +1141,11 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     }
     if (tile.awaitingKf && !f.keyframe) { requestKeyframe(tile); return; }
     let chunkData = f.payload;
-    if (f.kind === 3 && tile.useAvcc && tile.avccDesc) {
+    if (tile.useAvcc && tile.avccDesc) {
       if (!nalus) nalus = splitAnnexBNalus(f.payload);
-      const avcc = annexBToAvccPayload(nalus);
-      if (!avcc) return;
-      chunkData = avcc;
+      const framed = isH264 ? annexBToAvccPayload(nalus) : annexBToHvccPayload(nalus);
+      if (!framed) return;
+      chunkData = framed;
     }
     if (f.keyframe) tile.awaitingKf = false;
     try {
