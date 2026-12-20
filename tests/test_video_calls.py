@@ -1702,6 +1702,123 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await ws.close()
 
+    async def test_direct_hd_24fps_negotiation_and_clamping_v4_13_0(self):
+        from bridge.webapp.calls import _sanitize_video_caps
+
+        self.daemon.add_thread("wxid_alice", "Alice")
+        host_hd24 = {
+            "sendCodecs": ["h265", "h264", "jpeg"],
+            "receiveCodecs": ["h265", "h264", "jpeg"],
+            "maxWidth": 1920, "maxHeight": 1080, "maxFps": 24,
+        }
+        host_hd15 = {**host_hd24, "maxFps": 15}
+        host_hd30 = {**host_hd24, "maxFps": 30}
+        browser_hd24 = {
+            "sendCodecs": ["h264", "jpeg"],
+            "receiveCodecs": ["h264", "jpeg"],
+            "maxWidth": 1920, "maxHeight": 1080, "maxFps": 24,
+        }
+        # 1) Sanitization: direct compressed tracks allow up to 24 fps on v4.13.0+ daemons,
+        #    clamp future >24 hosts to 24, clamp legacy 15 fps hosts to 15, and keep conference/JPEG at 15.
+        self.assertEqual(
+            _sanitize_video_caps(browser_hd24, host_caps=host_hd24, allow_hd=True)["maxFps"], 24,
+        )
+        self.assertEqual(
+            _sanitize_video_caps({**browser_hd24, "maxFps": 30}, host_caps=host_hd30, allow_hd=True)["maxFps"], 24,
+        )
+        self.assertEqual(
+            _sanitize_video_caps(browser_hd24, host_caps=host_hd15, allow_hd=True)["maxFps"], 15,
+        )
+        self.assertEqual(
+            _sanitize_video_caps(browser_hd24, host_caps=host_hd24, allow_hd=False)["maxFps"], 15,
+        )
+        self.assertEqual(
+            _sanitize_video_caps(
+                {"sendCodecs": ["jpeg"], "receiveCodecs": ["jpeg"], "maxWidth": 1920, "maxHeight": 1080, "maxFps": 24},
+                host_caps=host_hd24, allow_hd=True,
+            )["maxFps"],
+            15,
+        )
+        self.assertEqual(
+            _sanitize_video_caps(
+                {"sendCodecs": ["jpeg"], "receiveCodecs": ["h264", "jpeg"], "maxWidth": 1920, "maxHeight": 1080, "maxFps": 24},
+                host_caps=host_hd24, allow_hd=True,
+            )["maxFps"],
+            24,
+        )
+
+        # 2) End-to-end v4.13.0 daemon hello with maxFps=24 -> state exposes videoMaxFps=24,
+        #    call.ready advertises maxFps=24, and negotiated 24 fps track flows through to browser state.
+        await self.b.handle_call_event({
+            "type": "hello", "protocolVersion": 4, "clientId": "ctl-hd24", "conferenceInvitations": [],
+            "capabilities": {
+                "directAudio": True, "directVideo": True,
+                "conferenceCreate": True, "conferenceJoin": True, "conferenceInvite": True,
+                "conferenceAudio": True, "conferenceVideo": True,
+            },
+            "audioFormat": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+            "videoCapabilities": host_hd24,
+        })
+        self.ready_payload = {
+            "type": "media.ready",
+            "protocolVersion": 4,
+            "sendTracks": [
+                {"media": "audio", "id": 1, "generation": 1, "direction": "send",
+                 "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20}},
+                {"media": "video", "id": 65537, "generation": 1, "direction": "send", "active": True,
+                 "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}},
+            ],
+            "receiveTracks": [
+                {"media": "audio", "id": 2, "generation": 1, "direction": "receive",
+                 "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20}},
+                {"media": "video", "id": 65538, "generation": 1, "direction": "receive",
+                 "participantId": "wxid_alice", "active": True,
+                 "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}},
+            ],
+        }
+
+        async def on_hd24_cmd(cmd):
+            if cmd["type"] == "call.answer":
+                async def connected():
+                    await asyncio.sleep(0.01)
+                    await self.b.handle_call_event({"type": "call.state", "call": {
+                        "callId": "vid-hd24-1", "revision": 3, "kind": "direct", "callType": "video",
+                        "direction": "incoming", "state": "connected", "ownedByThisClient": True}})
+                asyncio.create_task(connected())
+                return {"type": "command.result", "status": "accepted", "callId": "vid-hd24-1", "ownerToken": "own-hd24"}
+            return None
+
+        self.sock.on_command = on_hd24_cmd
+        self.sock.commands.clear()
+        await self.b.handle_call_event({"type": "call.offered", "offer": {
+            "callId": "vid-hd24-1", "revision": 2, "kind": "direct", "callType": "video", "callerId": "wxid_alice"}})
+        tok = _button_urls(self.b.bot.sent[-1])[0].rsplit("/", 1)[1]
+        ws = await self._page(tok, video_caps=browser_hd24)
+        try:
+            st0 = await self._next_json(ws)
+            self.assertEqual((st0.get("videoMaxWidth"), st0.get("videoMaxHeight"), st0.get("videoMaxFps")), (1920, 1080, 24))
+            await ws.send_json({"type": "answer", "cameraEnabled": True, "videoCaps": browser_hd24})
+            st_active = await self._next_json(ws, pred=lambda m: m.get("phase") == "active")
+            ready_cmds = [c for c in self.sock.commands if c["type"] == "call.ready" and c.get("ready")]
+            self.assertEqual(ready_cmds[-1]["video"]["maxFps"], 24)
+            self.assertEqual(st_active["videoSend"]["maxFps"], 24)
+        finally:
+            await ws.close()
+
+        # 3) Conference invite state keeps videoMaxFps at 15 even on a 24 fps HD daemon
+        self.daemon.add_thread("999@chatroom", "Dev Group", kind="group")
+        await self.b.handle_call_event({"type": "conference.invitations", "invitations": [{
+            "invitationId": "inv-hd24-check", "revision": 1, "groupId": "999@chatroom",
+            "callerId": "wxid_alice", "callType": "video",
+        }]})
+        itok = _button_urls(self.b.bot.sent[-1])[0].rsplit("/", 1)[1]
+        iws = await self._page(itok, video_caps=browser_hd24)
+        try:
+            ist = await self._next_json(iws)
+            self.assertEqual((ist.get("videoMaxWidth"), ist.get("videoMaxHeight"), ist.get("videoMaxFps")), (640, 480, 15))
+        finally:
+            await iws.close()
+
 
 class BrowserAudioAndVideoJsTests(unittest.TestCase):
     def test_worklet_upsampling_downsampling_tx_gate_and_smooth_jitter_buffer(self):
@@ -4824,4 +4941,247 @@ async function runCase(opts) {{
         res = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
         self.assertIn("HEVC_OPT_IN_OK", res.stdout)
+
+    def test_call_html_direct_hd_24fps_camera_encoder_and_reconfig_in_node(self):
+        import re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        web_dir = Path(__file__).resolve().parent.parent / "bridge" / "web"
+        html = (web_dir / "call.html").read_text(encoding="utf-8")
+        worklet = (web_dir / "worklet.js").read_text(encoding="utf-8")
+        rendered = (
+            html.replace("__NONCE__", "testnonce")
+            .replace("__CFG__", json.dumps({"base": "/wxcall"}))
+            .replace("__WORKLET__", json.dumps(worklet))
+        )
+        main_js = re.findall(r'<script nonce="testnonce">([\s\S]*?)</script>', rendered)[1]
+
+        harness = f"""
+const vm = require('vm');
+const MAIN_JS = {json.dumps(main_js)};
+
+async function runFpsScenario(opts) {{
+  const timers = [];
+  let nextTimerId = 1;
+  const gumCalls = [];
+  const applyCalls = [];
+  const encoderConfigs = [];
+  function makeEl(id) {{
+    return {{
+      id: id || '', className: '', textContent: '', _html: '', hidden: false, disabled: false,
+      get innerHTML() {{ return this._html; }},
+      set innerHTML(v) {{ this._html = v; if (!v) this.children = []; }},
+      style: {{}}, children: [], listeners: {{}},
+      videoWidth: opts.camW || 1920, videoHeight: opts.camH || 1080, readyState: 4, srcObject: null,
+      classList: {{
+        _set: new Set(),
+        add(c) {{ this._set.add(c); }},
+        remove(c) {{ this._set.delete(c); }},
+        toggle(c, on) {{ if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }},
+        contains(c) {{ return this._set.has(c); }},
+      }},
+      appendChild(ch) {{ ch.parentNode = this; this.children.push(ch); return ch; }},
+      removeChild(ch) {{ this.children = this.children.filter((x) => x !== ch); }},
+      addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+      play() {{ return Promise.resolve(); }},
+      getBoundingClientRect() {{ return {{left: 200, top: 70, width: 100, height: 133}}; }},
+      getContext() {{ return {{ save() {{}}, restore() {{}}, setTransform() {{}}, translate() {{}}, rotate() {{}}, drawImage() {{}} }}; }},
+    }};
+  }}
+  const els = {{}};
+  ['stage', 'pip', 'selfVideo', 'main', 'avatar', 'title', 'name', 'status', 'timer', 'peers', 'hint', 'actions'].forEach((id) => {{
+    els[id] = makeEl(id);
+  }});
+  els.stage.hidden = true; els.pip.hidden = true; els.peers.hidden = true;
+
+  const sockets = [];
+  class FakeWS {{
+    constructor(url) {{ this.url = url; this.readyState = 0; this.bufferedAmount = 0; this.sent = []; sockets.push(this); }}
+    send(d) {{ this.sent.push(d); }}
+    close() {{ this.readyState = 3; if (this.onclose) this.onclose(); }}
+  }}
+  class FakeVideoEncoder {{
+    static isConfigSupported(cfg) {{
+      const ok = !opts.noH264 && cfg.width <= 1920 && cfg.height <= 1080;
+      return Promise.resolve({{supported: ok}});
+    }}
+    constructor(init) {{ this._out = init.output; this.state = 'unconfigured'; this.encodeQueueSize = 0; }}
+    configure(cfg) {{ encoderConfigs.push(cfg); this.state = 'configured'; }}
+    encode(vf, o) {{
+      const payload = new Uint8Array([0, 0, 0, 1, o && o.keyFrame ? 0x65 : 0x41]);
+      this._out({{ type: o && o.keyFrame ? 'key' : 'delta', timestamp: vf.timestamp || 1000, byteLength: payload.byteLength, copyTo: (dst) => dst.set(payload) }});
+    }}
+    close() {{ this.state = 'closed'; }}
+  }}
+  class FakeVideoFrame {{ constructor(src, o) {{ this.timestamp = (o && o.timestamp) || 0; }} close() {{}} }}
+  class FakeAudioContext {{
+    constructor() {{ this.state = 'running'; this.currentTime = 0; this.destination = {{}}; this.audioWorklet = {{ addModule: () => Promise.resolve() }}; }}
+    resume() {{ return Promise.resolve(); }}
+    close() {{ this.state = 'closed'; }}
+    createMediaStreamSource() {{ return {{connect() {{}}}}; }}
+    createMediaStreamDestination() {{ return {{stream: {{getAudioTracks: () => [{{kind: 'audio'}}]}}}}; }}
+    createGain() {{ return {{gain: {{value: 1, setValueAtTime() {{}}, linearRampToValueAtTime() {{}}, setTargetAtTime() {{}}}}, connect() {{}}, disconnect() {{}}}}; }}
+    createDynamicsCompressor() {{ return {{threshold: {{value: 0}}, knee: {{value: 0}}, ratio: {{value: 1}}, attack: {{value: 0}}, release: {{value: 0}}, connect() {{}}, disconnect() {{}}}}; }}
+  }}
+  class FakeWorkletNode {{ constructor() {{ this.port = {{ onmessage: null, postMessage() {{}} }}; }} connect() {{}} }}
+
+  const sandbox = {{
+    window: null, document: null, navigator: null,
+    location: {{ protocol: 'https:', host: 'call.example.com', origin: 'https://call.example.com', pathname: '/wxcall/call/tok24fps', search: '', hash: '' }},
+    URL: {{ createObjectURL: () => 'blob:worklet', revokeObjectURL: () => {{}} }},
+    Blob: class {{}}, WebSocket: FakeWS, DataView, Uint8Array, Int16Array, ArrayBuffer, Math, JSON, Date, Number, String,
+    Promise, Set, Map, Array, Object, Error, URLSearchParams, encodeURIComponent, decodeURIComponent,
+    performance: {{now: () => 100}},
+    VideoEncoder: opts.noH264 ? undefined : FakeVideoEncoder, VideoFrame: FakeVideoFrame, AudioWorkletNode: FakeWorkletNode,
+    setTimeout: (fn, ms) => {{ const id = nextTimerId++; timers.push({{id, fn, ms}}); return id; }},
+    clearTimeout: (id) => {{ const i = timers.findIndex((t) => t.id === id); if (i >= 0) timers.splice(i, 1); }},
+    setInterval: () => nextTimerId++, clearInterval: () => {{}},
+  }};
+  sandbox.window = Object.assign(sandbox, {{ isSecureContext: true, innerWidth: 1280, innerHeight: 800, AudioContext: FakeAudioContext }});
+  sandbox.window.parent = sandbox.window;
+  sandbox.document = {{
+    body: makeEl('body'), getElementById: (id) => els[id] || makeEl(id),
+    createElement: (tag) => makeEl(tag), createTextNode: (t) => ({{textContent: t}}),
+    addEventListener: () => {{}}, hidden: false,
+  }};
+  sandbox.navigator = {{
+    userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+    mediaDevices: {{
+      getUserMedia: (c) => {{
+        gumCalls.push(c);
+        return Promise.resolve({{
+          getTracks: () => [{{kind: c.video ? 'video' : 'audio', stop() {{}}}}],
+          getVideoTracks: () => [{{
+            applyConstraints(next) {{ applyCalls.push(next); return Promise.resolve(); }},
+            stop() {{}},
+          }}],
+        }});
+      }},
+    }},
+  }};
+
+  vm.runInNewContext(MAIN_JS, sandbox);
+  const ws = sockets[0]; ws.readyState = 1; await ws.onopen();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const auth = JSON.parse(ws.sent[0]);
+  return {{ ws, els, timers, gumCalls, applyCalls, encoderConfigs, auth }};
+}}
+
+(async () => {{
+  // 1) H.264 browser advertises maxFps=24; JPEG-only browser advertises maxFps=15
+  const h264 = await runFpsScenario({{ noH264: false }});
+  if (h264.auth.videoCaps.maxFps !== 24) {{
+    throw new Error('Expected H.264 browser videoCaps.maxFps=24, got ' + JSON.stringify(h264.auth.videoCaps));
+  }}
+  const jpeg = await runFpsScenario({{ noH264: true }});
+  if (jpeg.auth.videoCaps.maxFps !== 15) {{
+    throw new Error('Expected JPEG-only browser videoCaps.maxFps=15, got ' + JSON.stringify(jpeg.auth.videoCaps));
+  }}
+
+  // 2) Direct HD call with videoMaxFps=24 requests ideal frameRate=24, encodes at 24 fps, and schedules ~42ms ticks
+  h264.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信视频来电', name: 'Alice', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, videoMaxFps: 24, rate: 16000, frame: 320, videoTracks: [], participants: [],
+  }})}});
+  h264.els.actions.children[1].onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const vidGum = h264.gumCalls.find((c) => c && c.video);
+  if (!vidGum || vidGum.video.frameRate.ideal !== 24) {{
+    throw new Error('Expected frameRate.ideal=24 for direct HD call, got ' + JSON.stringify(vidGum));
+  }}
+  h264.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信视频通话', name: 'Alice', status: '🟢 通话中',
+    mine: true, muted: false, camera: true, elapsed: 1, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, videoMaxFps: 24, rate: 16000, frame: 320,
+    videoSend: {{id: 65537, generation: 1, codec: 'h264', maxWidth: 1920, maxHeight: 1080, maxFps: 24, bitrateKbps: 3375, active: true}},
+    videoTracks: [], participants: [],
+  }})}});
+  const t1 = h264.timers.find((x) => x.ms <= 100);
+  h264.timers.splice(h264.timers.indexOf(t1), 1);
+  t1.fn();
+  if (!h264.encoderConfigs.length || h264.encoderConfigs[0].framerate !== 24) {{
+    throw new Error('Expected encoder framerate=24, got ' + JSON.stringify(h264.encoderConfigs));
+  }}
+  const nextTick = h264.timers[h264.timers.length - 1];
+  if (!nextTick || nextTick.ms !== 42) {{
+    throw new Error('Expected 42ms tick for 24 fps, got ' + JSON.stringify(nextTick));
+  }}
+
+  // 3) Mid-call track update changing 15 -> 24 fps upgrades camera constraints and reconfigures encoder
+  const up = await runFpsScenario({{ noH264: false }});
+  up.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信视频来电', name: 'Alice', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, videoMaxFps: 15, rate: 16000, frame: 320, videoTracks: [], participants: [],
+  }})}});
+  up.els.actions.children[1].onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  up.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信视频通话', name: 'Alice', status: '🟢 通话中',
+    mine: true, muted: false, camera: true, elapsed: 1, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, videoMaxFps: 15, rate: 16000, frame: 320,
+    videoSend: {{id: 65537, generation: 1, codec: 'h264', maxWidth: 1920, maxHeight: 1080, maxFps: 15, bitrateKbps: 3375, active: true}},
+    videoTracks: [], participants: [],
+  }})}});
+  const u1 = up.timers.find((x) => x.ms <= 100);
+  up.timers.splice(up.timers.indexOf(u1), 1);
+  u1.fn();
+  if (up.encoderConfigs.length !== 1 || up.encoderConfigs[0].framerate !== 15) {{
+    throw new Error('Expected initial 15 fps encode cfg, got ' + JSON.stringify(up.encoderConfigs));
+  }}
+  up.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信视频通话', name: 'Alice', status: '🟢 通话中',
+    mine: true, muted: false, camera: true, elapsed: 2, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 1920, videoMaxHeight: 1080, videoMaxFps: 24, rate: 16000, frame: 320,
+    videoSend: {{id: 65537, generation: 2, codec: 'h264', maxWidth: 1920, maxHeight: 1080, maxFps: 24, bitrateKbps: 3375, active: true}},
+    videoTracks: [], participants: [],
+  }})}});
+  if (!up.applyCalls.length || up.applyCalls[up.applyCalls.length - 1].frameRate.ideal !== 24) {{
+    throw new Error('Expected applyConstraints frameRate.ideal=24 on upgrade, got ' + JSON.stringify(up.applyCalls));
+  }}
+  const u2 = up.timers[up.timers.length - 1];
+  u2.fn();
+  if (up.encoderConfigs.length !== 2 || up.encoderConfigs[1].framerate !== 24) {{
+    throw new Error('Expected encoder reconfigure to 24 fps, got ' + JSON.stringify(up.encoderConfigs));
+  }}
+
+  // 4) Conference call stays capped at 15 fps for both camera constraints and capture loop
+  const conf = await runFpsScenario({{ noH264: false, camW: 640, camH: 480 }});
+  conf.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'invite', title: '微信群通话邀请', name: 'Dev Group', caller: 'Alice', status: '🔔 邀请中…',
+    mine: false, muted: false, camera: false, joinable: true, group: true, videoEnabled: true,
+    videoMaxWidth: 640, videoMaxHeight: 480, videoMaxFps: 15, rate: 16000, frame: 320, videoTracks: [], participants: [],
+  }})}});
+  conf.els.actions.children[1].onclick();
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  const confGum = conf.gumCalls.find((c) => c && c.video);
+  if (!confGum || confGum.video.frameRate.ideal !== 15) {{
+    throw new Error('Expected conference frameRate.ideal=15, got ' + JSON.stringify(confGum));
+  }}
+  conf.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信群视频通话', name: 'Dev Group', status: '🟢 通话中',
+    mine: true, muted: false, camera: true, group: true, elapsed: 1, videoCall: true, videoEnabled: true,
+    videoMaxWidth: 640, videoMaxHeight: 480, videoMaxFps: 15, rate: 16000, frame: 320,
+    videoSend: {{id: 65537, generation: 1, codec: 'h264', maxWidth: 640, maxHeight: 480, maxFps: 24, bitrateKbps: 600, active: true}},
+    videoTracks: [], participants: [],
+  }})}});
+  const c1 = conf.timers.find((x) => x.ms <= 100);
+  conf.timers.splice(conf.timers.indexOf(c1), 1);
+  c1.fn();
+  if (!conf.encoderConfigs.length || conf.encoderConfigs[0].framerate !== 15) {{
+    throw new Error('Expected conference encoder framerate capped at 15, got ' + JSON.stringify(conf.encoderConfigs));
+  }}
+
+  console.log('HD_24FPS_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        self.assertIn("HD_24FPS_OK", res.stdout)
 

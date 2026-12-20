@@ -363,12 +363,13 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     if (hevcDec) rxCodecs.push('h265');
     if (dec) rxCodecs.push('h264');
     rxCodecs.push('jpeg');
+    const hasCompressed = enc || dec || hevcDec;
     videoCaps = {
       sendCodecs: enc ? ['h264', 'jpeg'] : ['jpeg'],
       receiveCodecs: rxCodecs,
       maxWidth: Math.max(enc ? encMaxW : 640, dec ? decMaxW : 640, hevcDec ? hevcDecMaxW : 640),
       maxHeight: Math.max(enc ? encMaxH : 480, dec ? decMaxH : 480, hevcDec ? hevcDecMaxH : 480),
-      maxFps: 15,
+      maxFps: hasCompressed ? 24 : 15,
     };
     return videoCaps;
   })();
@@ -388,8 +389,8 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     else if (longEdge > 640 || shortEdge > 480) h264EncCap = {w: 640, h: 480};
   }
 
-  let camStream = null, camStarting = null, camFacing = 'user', camGen = 0, camRequestedSize = {w: 640, h: 480};
-  let videoEncoder = null, encDims = null, encRotated = false, encBitrate = 0, encCodec = '', forceKeyframe = true, framesSinceKf = 0, lastSendGen = null;
+  let camStream = null, camStarting = null, camFacing = 'user', camGen = 0, camRequestedSize = {w: 640, h: 480}, camRequestedFps = 15;
+  let videoEncoder = null, encDims = null, encRotated = false, encBitrate = 0, encFps = 0, encCodec = '', forceKeyframe = true, framesSinceKf = 0, lastSendGen = null;
   let captureTimer = null, captureBusy = false;
   const capCanvas = document.createElement('canvas');
   const capCtx = capCanvas.getContext('2d');
@@ -468,7 +469,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
 
   function closeEncoder() {
     if (videoEncoder) { try { videoEncoder.close(); } catch (e) {} videoEncoder = null; }
-    encDims = null; encRotated = false; encBitrate = 0; encCodec = ''; framesSinceKf = 0;
+    encDims = null; encRotated = false; encBitrate = 0; encFps = 0; encCodec = ''; framesSinceKf = 0;
   }
 
   function ensureH264Encoder(w, h, fps, bitrateKbps, rotated) {
@@ -477,7 +478,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     const bitrate = Math.max(200, bitrateKbps || 600) * 1000;
     if (videoEncoder && videoEncoder.state === 'configured' && encDims
         && encDims.w === w && encDims.h === h && encRotated === rotated
-        && encBitrate === bitrate && encCodec === codec) {
+        && encBitrate === bitrate && encFps === fps && encCodec === codec) {
       return true;
     }
     closeEncoder();
@@ -508,7 +509,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       } catch (e) {
         encoder.configure(baseCfg);
       }
-      videoEncoder = encoder; encDims = {w: w, h: h}; encRotated = rotated; encBitrate = bitrate; encCodec = codec;
+      videoEncoder = encoder; encDims = {w: w, h: h}; encRotated = rotated; encBitrate = bitrate; encFps = fps; encCodec = codec;
       forceKeyframe = true; framesSinceKf = 0;
       return true;
     } catch (e) {
@@ -548,20 +549,33 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     return {w: Math.max(640, w), h: Math.max(480, h)};
   }
 
+  function desiredCameraFps() {
+    const vs = st && st.videoSend;
+    const capFps = (videoCaps && videoCaps.maxFps) || 15;
+    const srvFps = (vs && vs.maxFps) || (st && st.videoMaxFps) || 15;
+    const allowHd = !(st && st.group) && h264EncTiers.length > 0 && (!vs || vs.codec === 'h264');
+    const fps = allowHd ? Math.min(capFps, srvFps, 24) : 15;
+    return Math.max(5, fps);
+  }
+
   function cameraConstraints(facing) {
     const sz = desiredCameraSize();
+    const fps = desiredCameraFps();
     camRequestedSize = sz;
-    return {facingMode: facing, width: {ideal: sz.w}, height: {ideal: sz.h}, frameRate: {ideal: 15}};
+    camRequestedFps = fps;
+    return {facingMode: facing, width: {ideal: sz.w}, height: {ideal: sz.h}, frameRate: {ideal: fps}};
   }
 
   function maybeUpgradeCamera() {
     if (!camStream || !st || st.phase !== 'active' || !st.videoSend || !st.videoSend.active) return;
     const sz = desiredCameraSize();
-    if (sz.w <= camRequestedSize.w && sz.h <= camRequestedSize.h) return;
-    camRequestedSize = sz;
+    const fps = desiredCameraFps();
+    if (sz.w <= camRequestedSize.w && sz.h <= camRequestedSize.h && fps <= camRequestedFps) return;
+    camRequestedSize = {w: Math.max(sz.w, camRequestedSize.w), h: Math.max(sz.h, camRequestedSize.h)};
+    camRequestedFps = Math.max(fps, camRequestedFps);
     const tr = camStream.getVideoTracks && camStream.getVideoTracks()[0];
     if (tr && typeof tr.applyConstraints === 'function') {
-      tr.applyConstraints({width: {ideal: sz.w}, height: {ideal: sz.h}, frameRate: {ideal: 15}}).catch(() => {});
+      tr.applyConstraints({width: {ideal: camRequestedSize.w}, height: {ideal: camRequestedSize.h}, frameRate: {ideal: camRequestedFps}}).catch(() => {});
     }
   }
 
@@ -621,7 +635,8 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       captureTimer = null;
       if (!camStream || ended) return;
       const vs = st && st.videoSend;
-      const fps = Math.max(5, Math.min((vs && vs.maxFps) || 15, 15));
+      const maxFpsCap = (vs && vs.codec === 'h264' && !(st && st.group)) ? 24 : 15;
+      const fps = Math.max(5, Math.min((vs && vs.maxFps) || 15, maxFpsCap));
       const vid = $('selfVideo');
       if (st && st.mine && st.phase === 'active' && isCameraOn() && vs && vs.active && vid && vid.readyState >= 2 && vid.videoWidth > 0 && !captureBusy) {
         const vw = vid.videoWidth, vh = vid.videoHeight;

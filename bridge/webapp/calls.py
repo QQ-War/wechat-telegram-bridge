@@ -65,14 +65,16 @@ _WXV1_ALLOWED_CODECS = ("h264", "jpeg")
 _WXV1_HEVC_RECEIVE_CODECS = ("h265", "h264", "jpeg")
 _SD_VIDEO_WIDTH = 640
 _SD_VIDEO_HEIGHT = 480
+_SD_VIDEO_FPS = 15
 _MAX_VIDEO_WIDTH = 1920
 _MAX_VIDEO_HEIGHT = 1080
+_MAX_VIDEO_FPS = 24
 _DEFAULT_VIDEO_CAPS = {
     "sendCodecs": ["jpeg"],
     "receiveCodecs": ["jpeg"],
     "maxWidth": _SD_VIDEO_WIDTH,
     "maxHeight": _SD_VIDEO_HEIGHT,
-    "maxFps": 15,
+    "maxFps": _SD_VIDEO_FPS,
 }
 # How long after the media socket attaches to check that audio is flowing both ways (logged, not enforced).
 AUDIO_CHECK_SECONDS = 8
@@ -155,6 +157,19 @@ def _host_video_ceiling(host_caps: dict | None, *, allow_hd: bool = True) -> tup
     return w, h
 
 
+def _host_video_fps_ceiling(host_caps: dict | None, *, allow_hd: bool = True) -> int:
+    """Return the maxFps ceiling allowed for video given daemon hello caps (up to 24 fps for direct HD)."""
+    if not allow_hd or not isinstance(host_caps, dict):
+        return _SD_VIDEO_FPS
+    raw_fps = host_caps.get("maxFps")
+    if raw_fps is None:
+        return _SD_VIDEO_FPS
+    try:
+        return max(1, min(_MAX_VIDEO_FPS, int(raw_fps)))
+    except (TypeError, ValueError):
+        return _SD_VIDEO_FPS
+
+
 def _sanitize_video_caps(
     raw: dict | None,
     *,
@@ -183,19 +198,19 @@ def _sanitize_video_caps(
     send_codecs = clean_codecs(raw.get("sendCodecs"), _WXV1_ALLOWED_CODECS)
     rx_allowed = _WXV1_HEVC_RECEIVE_CODECS if allow_hevc_receive else _WXV1_ALLOWED_CODECS
     receive_codecs = clean_codecs(raw.get("receiveCodecs"), rx_allowed)
+    has_compressed = "h264" in send_codecs or "h264" in receive_codecs or "h265" in receive_codecs
     has_both_dims = raw.get("maxWidth") is not None and raw.get("maxHeight") is not None
-    # agent-wechat v4.12.1 (#1346): direct compressed (h264/h265) receive tracks also negotiate up to 1080p
-    # when both dimensions are requested; jpeg tracks and conference calls remain capped at 640x480.
-    hd_ok = allow_hd and (
-        "h264" in send_codecs or "h264" in receive_codecs or "h265" in receive_codecs
-    ) and has_both_dims
+    # agent-wechat v4.12.1 (#1346) & v4.13.0 (#1353): direct compressed (h264/h265) tracks negotiate
+    # up to 1080p @ 24 fps when host supports HD; jpeg tracks and conference calls remain capped at 640x480 @ 15 fps.
+    hd_ok = allow_hd and has_compressed and has_both_dims
     ceil_w, ceil_h = _host_video_ceiling(host_caps, allow_hd=hd_ok)
+    ceil_fps = _host_video_fps_ceiling(host_caps, allow_hd=allow_hd and has_compressed)
     return {
         "sendCodecs": send_codecs,
         "receiveCodecs": receive_codecs,
         "maxWidth": clamp(raw.get("maxWidth"), 64, ceil_w, min(_SD_VIDEO_WIDTH, ceil_w)),
         "maxHeight": clamp(raw.get("maxHeight"), 64, ceil_h, min(_SD_VIDEO_HEIGHT, ceil_h)),
-        "maxFps": clamp(raw.get("maxFps"), 1, 15, 15),
+        "maxFps": clamp(raw.get("maxFps"), 1, ceil_fps, min(_SD_VIDEO_FPS, ceil_fps)),
     }
 
 CALL_ERRORS = {
@@ -1612,7 +1627,7 @@ class CallsWebMixin:
             "mine": False, "muted": False, "camera": False, "watching": False, "elapsed": None, "rate": 16000, "frame": 320,
             "answerable": False, "joinable": False, "dialable": False, "group": False,
             "videoCall": False, "videoEnabled": False, "videoSend": None, "videoTracks": [],
-            "videoMaxWidth": _SD_VIDEO_WIDTH, "videoMaxHeight": _SD_VIDEO_HEIGHT,
+            "videoMaxWidth": _SD_VIDEO_WIDTH, "videoMaxHeight": _SD_VIDEO_HEIGHT, "videoMaxFps": _SD_VIDEO_FPS,
             "remoteCamera": None, "remoteMuted": None, "participants": [],
         }
         if kind in ("dial", "vdial"):
@@ -1625,10 +1640,11 @@ class CallsWebMixin:
                     else ("微信视频通话" if is_video else "微信语音通话")
                 )
                 vw, vh = _host_video_ceiling(self.bridge._calls_video_caps, allow_hd=not conf)
+                vfps = _host_video_fps_ceiling(self.bridge._calls_video_caps, allow_hd=not conf)
                 st.update(title=title, name=req.get("name") or "", status=req.get("status_text") or "",
                           direction="outgoing",
                           group=conf, videoCall=is_video, videoEnabled=self.can_video(conf),
-                          videoMaxWidth=vw, videoMaxHeight=vh)
+                          videoMaxWidth=vw, videoMaxHeight=vh, videoMaxFps=vfps)
                 if req.get("live"):
                     # The request's own status is the Telegram card's instruction; the page says it its own way.
                     st["phase"] = "dial"
@@ -1672,11 +1688,12 @@ class CallsWebMixin:
         else:
             title = "微信视频来电" if is_video else "微信语音来电"
         vw, vh = _host_video_ceiling(self.bridge._calls_video_caps, allow_hd=not conf)
+        vfps = _host_video_fps_ceiling(self.bridge._calls_video_caps, allow_hd=not conf)
         st.update(
             title=title, name=entry.get("caller_name") or "", status=entry.get("status_text") or "",
             direction=entry.get("direction") or "",
             group=conf, videoCall=is_video, videoEnabled=self.can_video(conf),
-            videoMaxWidth=vw, videoMaxHeight=vh,
+            videoMaxWidth=vw, videoMaxHeight=vh, videoMaxFps=vfps,
             remoteCamera=entry.get("remote_camera"), remoteMuted=entry.get("remote_muted"),
         )
         if conf and entry.get("participants"):
