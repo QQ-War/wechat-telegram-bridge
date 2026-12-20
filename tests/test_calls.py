@@ -427,8 +427,9 @@ class CallBridgeTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(len(self.b.bot.sent), sent_before)
 
-        # 4) Call answered on phone later finishes with duration -> NOT swallowed by unconnected TG card;
-        # forwarded cleanly as a silent duration message
+        # 4) Call answered on phone later finishes with duration -> merged into card1 when elapsed matches duration;
+        # a subsequent unassociated duration record is forwarded cleanly as a silent duration message
+        self.b._active_calls["call-m1"]["terminal_at"] -= 125.0
         self.daemon.add_message(
             "cr_phone_dur", "wxid_alice", "[Voice Call]", type_=50, server="7004",
             summary={"kind": "call", "media": "voice", "outcome": "connected", "durationSeconds": 125},
@@ -436,6 +437,23 @@ class CallBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.handle_event({
             "cursor": "13", "kind": "message.committed",
             "data": {"messageId": "cr_phone_dur", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+        self.assertIn("⚪ 已在其他设备接听 · 通话时长 2:05", card1.text)
+        # Replaying the duration record stays deduplicated, and a second distinct record is not swallowed
+        await self.b.handle_event({
+            "cursor": "13", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_dur", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+
+        self.daemon.add_message(
+            "cr_phone_dur_extra", "wxid_alice", "[Voice Call]", type_=50, server="7004b",
+            summary={"kind": "call", "media": "voice", "outcome": "connected", "durationSeconds": 125},
+        )
+        await self.b.handle_event({
+            "cursor": "13b", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_dur_extra", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
         })
         self.assertEqual(len(self.b.bot.sent), sent_before + 1)
         m_dur = self.b.bot.sent[-1]
@@ -641,6 +659,170 @@ class CallBridgeTests(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(len(self.b.bot.sent), sent_before + 2)
         self.assertIn("通话时长 02:05", self.b.bot.sent[-1].text)
+
+    async def test_phone_answered_call_merges_duration_into_incoming_card(self):
+        self.daemon.add_thread("wxid_alice", "宝子")
+        self.b.store.link("wxid_alice", -600, "宝子")
+
+        # 1) Incoming video call answered on phone (call.pending -> None), then 7m35s later
+        # WeChat commits a type-50 VoIP bubble with outcome=None and displayText="通话时长 07:35".
+        await self.b.handle_call_event({
+            "type": "call.pending",
+            "offer": {"callId": "call-phone-1", "revision": 1, "kind": "direct", "callType": "video", "callerId": "wxid_alice"},
+        })
+        card1 = self.b.bot.sent[-1]
+        await self.b.handle_call_event({"type": "call.pending", "offer": None})
+        self.assertIn("来电已取消或已在其他设备处理", card1.text)
+        self.b._active_calls["call-phone-1"]["terminal_at"] -= 455.0
+
+        sent_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_phone_vid1", "wxid_alice", "[Video call]\n通话时长 07:35", type_=50, server="7201",
+            summary={"kind": "call", "media": "video", "outcome": None, "displayText": "通话时长 07:35", "durationSeconds": 455},
+        )
+        await self.b.handle_event({
+            "cursor": "30", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_vid1", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+        self.assertIn("⚪ 已在其他设备接听 · 通话时长 07:35", card1.text)
+        self.assertNotIn("来电已取消或已在其他设备处理", card1.text)
+        # Replaying the same event stays deduplicated
+        await self.b.handle_event({
+            "cursor": "30", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_vid1", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+
+        # 2) Long call (>1h) where summary omits durationSeconds and only carries displayText,
+        # and video offer was switched to voice on phone -> still merges cleanly
+        await self.b.handle_call_event({
+            "type": "call.pending",
+            "offer": {"callId": "call-phone-2", "revision": 1, "kind": "direct", "callType": "video", "callerId": "wxid_alice"},
+        })
+        card2 = self.b.bot.sent[-1]
+        await self.b.handle_call_event({"type": "call.pending", "offer": None})
+        self.b._active_calls["call-phone-2"]["terminal_at"] -= 3915.0  # 1:05:10 + 5s sync latency
+
+        sent_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_phone_long", "wxid_alice", "[Voice call]\n通话时长 01:05:10", type_=50, server="7202",
+            summary={"kind": "call", "media": "voice", "outcome": None, "displayText": "通话时长 01:05:10", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "31", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_long", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+        self.assertIn("⚪ 已在其他设备接听 · 通话时长 01:05:10", card2.text)
+
+        # 3) Mismatched elapsed time (stale card from 10 minutes ago vs 30s call) -> NOT absorbed
+        await self.b.handle_call_event({
+            "type": "call.pending",
+            "offer": {"callId": "call-phone-stale", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+        })
+        card_stale = self.b.bot.sent[-1]
+        await self.b.handle_call_event({"type": "call.pending", "offer": None})
+        self.b._active_calls["call-phone-stale"]["terminal_at"] -= 600.0
+
+        sent_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_phone_mismatch", "wxid_alice", "[Voice call]\n通话时长 00:30", type_=50, server="7203",
+            summary={"kind": "call", "media": "voice", "outcome": None, "displayText": "通话时长 00:30", "durationSeconds": 30},
+        )
+        await self.b.handle_event({
+            "cursor": "32", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_mismatch", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before + 1)
+        self.assertIn("通话时长 00:30", self.b.bot.sent[-1].text)
+        self.assertIn("来电已取消或已在其他设备处理", card_stale.text)
+
+        # 4) Peer-canceled incoming card (peer_status="left") -> NOT overwritten by a duration bubble
+        await self.b.handle_call_event({
+            "type": "call.pending",
+            "offer": {"callId": "call-phone-peerleft", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+        })
+        card_left = self.b.bot.sent[-1]
+        await self.b.handle_call_event({
+            "type": "call.peer_status",
+            "callId": "call-phone-peerleft",
+            "participantId": "wxid_alice",
+            "status": {"kind": "left"},
+        })
+        await self.b.handle_call_event({"type": "call.pending", "offer": None})
+        self.assertIn("对方已取消", card_left.text)
+        self.b._active_calls["call-phone-peerleft"]["terminal_at"] -= 25.0
+
+        sent_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_phone_after_left", "wxid_alice", "[Voice call]\n通话时长 00:25", type_=50, server="7204",
+            summary={"kind": "call", "media": "voice", "outcome": None, "displayText": "通话时长 00:25", "durationSeconds": 25},
+        )
+        await self.b.handle_event({
+            "cursor": "33", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_after_left", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before + 1)
+        self.assertIn("对方已取消", card_left.text)
+        self.assertNotIn("已在其他设备接听", card_left.text)
+
+        # 5) Card explicitly rejected on Telegram -> NOT overwritten by a duration bubble
+        sock = _FakeCallsSocket()
+        sock.responses = [{"type": "command.result", "requestId": "r-rej", "status": "accepted"}]
+        self.b._calls_sock = sock
+        await self.b.handle_call_event({
+            "type": "call.offered",
+            "offer": {"callId": "call-phone-rej", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+        })
+        card_rej = self.b.bot.sent[-1]
+        btn = card_rej.kwargs["buttons"][0][0]
+        cb = _CallbackEvent(999, btn.type.data if hasattr(btn, "type") and hasattr(btn.type, "data") else btn.data)
+        await self.b.on_bot_callback(cb)
+        self.assertIn("已在 Telegram 拒接", card_rej.text)
+        self.b._active_calls["call-phone-rej"]["terminal_at"] -= 20.0
+
+        sent_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_phone_after_rej", "wxid_alice", "[Voice call]\n通话时长 00:20", type_=50, server="7205",
+            summary={"kind": "call", "media": "voice", "outcome": None, "displayText": "通话时长 00:20", "durationSeconds": 20},
+        )
+        await self.b.handle_event({
+            "cursor": "34", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_after_rej", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before + 1)
+        self.assertIn("已在 Telegram 拒接", card_rej.text)
+
+        # 6) Card that already absorbed a non-answered_elsewhere outcome (canceled_by_peer) -> NOT overwritten
+        await self.b.handle_call_event({
+            "type": "call.pending",
+            "offer": {"callId": "call-phone-canceled", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+        })
+        card_can = self.b.bot.sent[-1]
+        await self.b.handle_call_event({"type": "call.pending", "offer": None})
+        self.daemon.add_message(
+            "cr_can_first", "wxid_alice", "[Voice call]", type_=50, server="7206",
+            summary={"kind": "call", "media": "voice", "outcome": "canceled_by_peer", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "35", "kind": "message.committed",
+            "data": {"messageId": "cr_can_first", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertIn("对方已取消", card_can.text)
+        self.b._active_calls["call-phone-canceled"]["terminal_at"] -= 15.0
+
+        sent_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_phone_after_can", "wxid_alice", "[Voice call]\n通话时长 00:15", type_=50, server="7207",
+            summary={"kind": "call", "media": "voice", "outcome": None, "displayText": "通话时长 00:15", "durationSeconds": 15},
+        )
+        await self.b.handle_event({
+            "cursor": "36", "kind": "message.committed",
+            "data": {"messageId": "cr_phone_after_can", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before + 1)
+        self.assertIn("对方已取消", card_can.text)
 
     async def test_calls_websocket_handshake_ping_pong_and_commands(self):
         import base64

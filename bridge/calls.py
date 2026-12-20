@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import re
 import secrets
 import time
 from contextvars import ContextVar
@@ -20,6 +21,7 @@ from .formatting import (
     _call_time_line,
     _card,
     _esc,
+    _format_duration,
     _member_name,
     _short,
 )
@@ -59,9 +61,31 @@ _UNCONNECTED_CALL_OUTCOMES = _OUTGOING_ONLY_CALL_OUTCOMES | _INCOMING_ONLY_CALL_
 # ("unknown"), e.g. WeChat's "通话中断" bubble after hanging up via agent-wechat; a recently ended
 # connected call card should absorb those instead of forwarding a duplicate message.
 _CONNECTED_CALL_OUTCOMES = frozenset({"connected", "ended", "unknown", ""})
+_CALL_DURATION_RE = re.compile(
+    r"(?:(?:通话时长|通話時長|duration)\s*[:：]?\s*|^)(\d{1,3}):(\d{2})(?::(\d{2}))?\b",
+    re.IGNORECASE,
+)
 _CALL_BACKOFF_RESET_UPTIME = 5.0
 _UNSET = object()
 _DEFER_CALL_CARD: ContextVar[bool] = ContextVar("bridge_defer_call_card", default=False)
+
+
+def _call_record_duration_seconds(summary: dict) -> int | None:
+    """Return positive call duration in seconds from summary.durationSeconds or displayText."""
+    raw = summary.get("durationSeconds")
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        sec = int(raw)
+        if sec > 0:
+            return sec
+    display = summary.get("displayText")
+    if isinstance(display, str):
+        m = _CALL_DURATION_RE.search(display.strip())
+        if m:
+            a, b, c = int(m.group(1)), int(m.group(2)), m.group(3)
+            sec = a * 3600 + b * 60 + int(c) if c is not None else a * 60 + b
+            if sec > 0:
+                return sec
+    return None
 
 
 def _call_event_key(event: dict) -> str | None:
@@ -647,8 +671,8 @@ class CallsMixin:
         """Absorb a live type-50 call record into a recently ended direct call card for the same chat.
 
         Returns True when the record was merged into an existing card (preventing a duplicate message).
-        Calls answered on another device that later report a connected duration are NOT absorbed by an
-        unconnected Telegram card, so the final duration record is still delivered to Telegram.
+        Incoming calls answered on another device (e.g. phone) that later emit a duration record are
+        matched by elapsed time ~= call duration and updated in place on the incoming call card.
         """
         thread_id = str(msg.get("threadId") or "")
         if not thread_id or is_group_id(thread_id):
@@ -658,22 +682,51 @@ class CallsMixin:
         is_outgoing = msg.get("direction") == "outgoing"
         now = time.monotonic()
 
+        duration_seconds = _call_record_duration_seconds(summary)
+        is_elsewhere_duration = (
+            not is_outgoing
+            and outcome not in _UNCONNECTED_CALL_OUTCOMES
+            and (duration_seconds is not None or outcome == "connected")
+        )
+
         ambiguous_outcome = outcome in ("", "unknown")
         match: dict | None = None
+        merged_elsewhere_duration = False
         for entry in reversed(list(self._active_calls.values())):
             if (
                 entry.get("kind") != "direct"
                 or entry.get("thread_id") != thread_id
                 or not entry.get("terminal")
-                or entry.get("_record_merged")
                 or not entry.get("chat_id")
                 or not entry.get("msg_id")
             ):
                 continue
             terminal_at = entry.get("terminal_at")
-            if terminal_at is None or (now - terminal_at) > _CALL_RECORD_MERGE_WINDOW_SECONDS:
+            if terminal_at is None:
                 continue
+            elapsed = now - terminal_at
             entry_outgoing = entry.get("direction") == "outgoing"
+
+            if entry.get("_record_merged"):
+                can_upgrade_elsewhere = (
+                    is_elsewhere_duration
+                    and not entry_outgoing
+                    and not entry.get("was_connected")
+                    and bool(entry.get("_answered_elsewhere"))
+                    and not entry.get("_duration_merged")
+                    and not self._call_status_final(entry)
+                )
+                if not can_upgrade_elsewhere:
+                    continue
+                if duration_seconds is not None:
+                    if elapsed < 0 or abs(elapsed - duration_seconds) > _CALL_RECORD_MERGE_WINDOW_SECONDS:
+                        continue
+                elif elapsed > _CALL_RECORD_MERGE_WINDOW_SECONDS:
+                    continue
+                match = entry
+                merged_elsewhere_duration = True
+                break
+
             if outcome in _OUTGOING_ONLY_CALL_OUTCOMES:
                 if not entry_outgoing:
                     continue
@@ -682,11 +735,35 @@ class CallsMixin:
                     continue
             elif entry_outgoing != is_outgoing:
                 continue
+
             if entry.get("was_connected"):
+                if elapsed > _CALL_RECORD_MERGE_WINDOW_SECONDS:
+                    continue
                 if outcome not in _CONNECTED_CALL_OUTCOMES:
                     continue
-            elif outcome not in _UNCONNECTED_CALL_OUTCOMES:
-                if ambiguous_outcome:
+            elif outcome in _UNCONNECTED_CALL_OUTCOMES:
+                if elapsed > _CALL_RECORD_MERGE_WINDOW_SECONDS:
+                    continue
+            elif (
+                is_elsewhere_duration
+                and not entry_outgoing
+                and not self._call_status_final(entry)
+                and entry.get("peer_status") != "left"
+            ):
+                in_window = (
+                    elapsed >= 0 and abs(elapsed - duration_seconds) <= _CALL_RECORD_MERGE_WINDOW_SECONDS
+                    if duration_seconds is not None
+                    else elapsed <= _CALL_RECORD_MERGE_WINDOW_SECONDS
+                )
+                if not in_window:
+                    if ambiguous_outcome and elapsed <= _CALL_RECORD_MERGE_WINDOW_SECONDS:
+                        # A newer unmerged unconnected call exists for this chat and direction;
+                        # don't let an older connected card steal an outcome-less bubble from it.
+                        break
+                    continue
+                merged_elsewhere_duration = True
+            else:
+                if ambiguous_outcome and elapsed <= _CALL_RECORD_MERGE_WINDOW_SECONDS:
                     # A newer unmerged unconnected call exists for this chat and direction;
                     # don't let an older connected card steal an outcome-less bubble from it.
                     break
@@ -698,9 +775,21 @@ class CallsMixin:
             return False
 
         match["_record_merged"] = True
-        if not self._call_status_final(match) and not match.get("was_connected"):
+        if outcome == "answered_elsewhere":
+            match["_answered_elsewhere"] = True
+        if merged_elsewhere_duration:
+            match["_duration_merged"] = True
+            match["_answered_elsewhere"] = True
+            detail = _call_summary_detail(summary)
+            if outcome == "ended" and (dur := _format_duration(duration_seconds)):
+                detail = f"通话时长 {dur}"
+            match["status_text"] = (
+                f"⚪ 已在其他设备接听 · {_esc(detail)}" if detail else "⚪ 已在其他设备接听"
+            )
+            await self._sync_call_msg(match)
+        elif not self._call_status_final(match) and not match.get("was_connected"):
             if detail := _call_summary_detail(summary):
-                match["status_text"] = f"⚪ {detail}"
+                match["status_text"] = f"⚪ {_esc(detail)}"
                 await self._sync_call_msg(match)
         if msg.get("id"):
             self.store.map_message(
