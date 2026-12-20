@@ -313,6 +313,17 @@ class GroupSystemNoticesBridgeTests(unittest.IsolatedAsyncioTestCase):
                 b2.store.db.close()
             tmp2.cleanup()
 
+    async def test_seed_group_snapshots_in_groups_mode_reads_linked_threads(self):
+        # Also include a non-group DM in threads to ensure only @chatroom threads are seeded.
+        self.b.store.link("wxid_alice", -5002, "爱丽丝")
+        seeded = await self.b.seed_group_snapshots()
+        self.assertEqual(seeded, 1)
+        snap = self.b._load_group_snapshot(self.room)
+        self.assertIsNotNone(snap)
+        self.assertEqual(snap["name"], "研发讨论群")
+        self.assertEqual(set(snap["members"].keys()), {"wxid_me", "wxid_alice"})
+        self.assertIsNone(self.b._load_group_snapshot("wxid_alice"))
+
 
 if __name__ == "__main__":
     unittest.main()

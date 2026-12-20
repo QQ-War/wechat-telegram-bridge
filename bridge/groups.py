@@ -1300,7 +1300,7 @@ class GroupsMixin:
             return 0
         rooms: list[str] = []
         seen: set[str] = set()
-        for wx_id, _, _ in self.store.list_threads():
+        for wx_id, _, _, _ in self.store.list_threads():
             if is_group_id(wx_id) and wx_id not in seen:
                 seen.add(wx_id)
                 rooms.append(wx_id)
