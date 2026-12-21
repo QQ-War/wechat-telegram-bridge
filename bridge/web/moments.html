@@ -1951,7 +1951,7 @@
   .sheet-mask {
     position: fixed;
     inset: 0;
-    z-index: 98;
+    z-index: 118;
     background: rgba(0, 0, 0, 0.52);
     display: flex;
     flex-direction: column;
@@ -2425,6 +2425,24 @@
     font-size: 12px;
     line-height: 1.35;
     color: var(--time);
+  }
+  .post-photo-tile.clickable {
+    cursor: pointer;
+  }
+  .post-media-edited {
+    position: absolute;
+    left: 5px;
+    bottom: 5px;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background: rgba(14, 15, 20, 0.78);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: 0.01em;
+    pointer-events: none;
+    z-index: 2;
   }
   .post-media-del {
     position: absolute;
@@ -2952,6 +2970,432 @@
     white-space: nowrap;
   }
   .lb-spin[hidden] { display: none; }
+  .lightbox.lb-draft .lb-img {
+    max-height: calc(100vh - 148px - var(--safe-top) - var(--safe-bottom));
+  }
+  .lb-draft-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 5;
+    padding: 12px 18px calc(12px + var(--safe-bottom));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: rgba(12, 13, 18, 0.92);
+    border-top: 0.5px solid rgba(255, 255, 255, 0.12);
+  }
+  .lb-draft-bar[hidden] { display: none; }
+  .lb-draft-btn {
+    height: 36px;
+    padding: 0 16px;
+    border-radius: 999px;
+    border: 0.5px solid rgba(255, 255, 255, 0.18);
+    background: rgba(34, 37, 46, 0.94);
+    color: #ffffff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.12s ease;
+  }
+  .lb-draft-btn:active { transform: scale(0.95); }
+  .lb-draft-btn.danger {
+    border-color: rgba(255, 98, 98, 0.36);
+    background: rgba(224, 62, 62, 0.18);
+    color: #ff7b7b;
+  }
+
+  /* Fullscreen darkroom photo editor */
+  .pe-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 110;
+    background: #000000;
+    color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .pe-overlay[hidden] { display: none; }
+  .pe-topbar {
+    flex: 0 0 auto;
+    height: calc(50px + var(--safe-top));
+    padding: var(--safe-top) 12px 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    background: rgba(12, 13, 18, 0.96);
+    border-bottom: 0.5px solid rgba(255, 255, 255, 0.08);
+    z-index: 4;
+  }
+  .pe-topbar[hidden] { display: none; }
+  .pe-top-left,
+  .pe-top-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .pe-text-btn {
+    border: 0;
+    background: transparent;
+    color: #ffffff;
+    font: inherit;
+    font-size: 15px;
+    font-weight: 500;
+    padding: 6px 8px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .pe-text-btn:active { opacity: 0.65; }
+  .pe-icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 0.5px solid rgba(255, 255, 255, 0.16);
+    background: rgba(34, 36, 44, 0.92);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+    flex: 0 0 auto;
+  }
+  .pe-icon-btn:disabled {
+    opacity: 0.34;
+    cursor: default;
+  }
+  .pe-icon-btn:active:not(:disabled) { transform: scale(0.93); }
+  .pe-pill-btn {
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 0.5px solid rgba(255, 255, 255, 0.16);
+    background: rgba(34, 36, 44, 0.92);
+    color: #ffffff;
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+  .pe-pill-btn:disabled {
+    opacity: 0.36;
+    cursor: default;
+  }
+  .pe-pill-btn:active:not(:disabled) { transform: scale(0.95); }
+  .pe-done-btn {
+    height: 32px;
+    padding: 0 14px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--accent);
+    color: #ffffff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+  .pe-done-btn:disabled { opacity: 0.5; cursor: default; }
+  .pe-done-btn:active:not(:disabled) { transform: scale(0.95); }
+  @media (max-width: 360px) {
+    .pe-topbar { padding: var(--safe-top) 8px 0; }
+    .pe-top-right { gap: 5px; }
+    .pe-pill-btn { padding: 0 9px; font-size: 12px; }
+    .pe-done-btn { padding: 0 12px; font-size: 13.5px; }
+  }
+  .pe-stage {
+    flex: 1 1 auto;
+    min-height: 0;
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    overflow: hidden;
+  }
+  .pe-canvas {
+    display: block;
+    flex: 0 0 auto;
+    max-width: 100%;
+    max-height: 100%;
+    touch-action: none;
+    cursor: crosshair;
+    background: #141418;
+    border-radius: 2px;
+  }
+  .pe-canvas.mode-text { cursor: default; }
+  .pe-canvas.mode-crop { cursor: move; }
+  .pe-controls {
+    flex: 0 0 auto;
+    background: rgba(12, 13, 18, 0.96);
+    border-top: 0.5px solid rgba(255, 255, 255, 0.1);
+    padding: 8px 14px calc(10px + var(--safe-bottom));
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    z-index: 4;
+  }
+  .pe-subbar {
+    min-height: 38px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    column-gap: 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .pe-subbar.crop-scroll {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+  }
+  .pe-subrow {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+  }
+  .pe-subbar::-webkit-scrollbar { display: none; }
+  .pe-colors {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex: 0 0 auto;
+  }
+  .pe-swatch {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    border: 2px solid rgba(255, 255, 255, 0.35);
+    padding: 0;
+    cursor: pointer;
+    flex: 0 0 auto;
+    transition: transform 0.12s ease;
+  }
+  .pe-swatch.active {
+    border-color: #ffffff;
+    transform: scale(1.16);
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+  .pe-sizes {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-left: 8px;
+    border-left: 0.5px solid rgba(255, 255, 255, 0.14);
+    flex: 0 0 auto;
+  }
+  .pe-size-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: 0.5px solid transparent;
+    background: transparent;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    cursor: pointer;
+  }
+  .pe-size-btn.active {
+    background: rgba(255, 255, 255, 0.15);
+    border-color: rgba(255, 255, 255, 0.28);
+  }
+  .pe-size-dot {
+    border-radius: 50%;
+    background: #ffffff;
+    display: block;
+  }
+  .pe-seg-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.09);
+    flex: 0 0 auto;
+  }
+  .pe-seg {
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    border: 0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.74);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .pe-seg.active {
+    background: var(--accent);
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .pe-ratio-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: max-content;
+    margin: 0 auto;
+    justify-content: flex-start;
+    flex-wrap: nowrap;
+  }
+  .pe-ratio-pill {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 999px;
+    border: 0.5px solid rgba(255, 255, 255, 0.16);
+    background: rgba(255, 255, 255, 0.07);
+    color: rgba(255, 255, 255, 0.82);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+    flex: 0 0 auto;
+  }
+  .pe-ratio-pill.active {
+    border-color: var(--accent);
+    background: rgba(7, 193, 96, 0.22);
+    color: #6df0a8;
+    font-weight: 600;
+  }
+  .pe-dock {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 4px;
+    max-width: 480px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .pe-dock[hidden] { display: none; }
+  .pe-tool {
+    border: 0;
+    background: transparent;
+    color: rgba(255, 255, 255, 0.72);
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px 0 4px;
+    border-radius: 10px;
+    cursor: pointer;
+  }
+  .pe-tool.active {
+    color: var(--accent);
+    background: rgba(7, 193, 96, 0.14);
+  }
+  .pe-crop-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    max-width: 480px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .pe-crop-bar[hidden] { display: none; }
+  .pe-crop-btn {
+    height: 36px;
+    padding: 0 13px;
+    border-radius: 999px;
+    border: 0.5px solid rgba(255, 255, 255, 0.16);
+    background: rgba(34, 36, 44, 0.92);
+    color: #ffffff;
+    font: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .pe-crop-btn.primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    font-weight: 600;
+  }
+  .pe-crop-btn:active { transform: scale(0.95); }
+
+  /* Fullscreen text input modal above photo editor */
+  .pe-text-modal {
+    position: fixed;
+    inset: 0;
+    z-index: 115;
+    background: rgba(0, 0, 0, 0.88);
+    color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .pe-text-modal[hidden] { display: none; }
+  .pe-text-stage {
+    flex: 1 1 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    min-height: 0;
+  }
+  .pe-text-input {
+    width: min(88vw, 420px);
+    min-height: 52px;
+    max-height: 45vh;
+    padding: 10px 14px;
+    border: 0;
+    border-radius: 10px;
+    outline: none;
+    resize: none;
+    background: rgba(20, 22, 28, 0.78);
+    color: #ffffff;
+    font: inherit;
+    font-size: 22px;
+    font-weight: 700;
+    line-height: 1.38;
+    text-align: center;
+    caret-color: var(--accent);
+  }
+  .pe-text-input::placeholder {
+    color: rgba(255, 255, 255, 0.45);
+    font-weight: 500;
+  }
+  .pe-text-bar {
+    flex: 0 0 auto;
+    padding: 10px 14px calc(12px + var(--safe-bottom));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: rgba(18, 20, 26, 0.96);
+    border-top: 0.5px solid rgba(255, 255, 255, 0.1);
+    overflow-x: auto;
+  }
 </style>
 </head>
 <body>
@@ -3219,6 +3663,79 @@
   </button>
   <div class="lb-spin" id="lbSpin" hidden>原图加载中…</div>
   <img class="lb-img" id="lbImg" alt="朋友圈图片">
+  <div class="lb-draft-bar" id="lbDraftBar" hidden>
+    <button class="lb-draft-btn" id="lbDraftEditBtn" type="button">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+      <span>编辑</span>
+    </button>
+    <button class="lb-draft-btn danger" id="lbDraftDelBtn" type="button">
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>
+      <span>删除</span>
+    </button>
+  </div>
+</div>
+
+<div class="pe-overlay" id="photoEditorOverlay" hidden>
+  <div class="pe-topbar" id="peTopBar">
+    <div class="pe-top-left">
+      <button class="pe-text-btn" id="peCancelBtn" type="button">取消</button>
+    </div>
+    <div class="pe-top-right">
+      <button class="pe-icon-btn" id="peUndoBtn" type="button" aria-label="撤销" disabled>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
+      </button>
+      <button class="pe-pill-btn" id="peResetBtn" type="button" disabled>还原原图</button>
+      <button class="pe-done-btn" id="peDoneBtn" type="button">完成</button>
+    </div>
+  </div>
+  <div class="pe-stage" id="peStage">
+    <canvas class="pe-canvas" id="peCanvas"></canvas>
+  </div>
+  <div class="pe-controls" id="peControls">
+    <div class="pe-subbar" id="peSubbar"></div>
+    <div class="pe-dock" id="peDock">
+      <button class="pe-tool active" type="button" data-tool="brush">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+        <span>画笔</span>
+      </button>
+      <button class="pe-tool" type="button" data-tool="mosaic">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><rect x="15" y="15" width="6" height="6"/></svg>
+        <span>马赛克</span>
+      </button>
+      <button class="pe-tool" type="button" data-tool="shape">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="19" x2="18" y2="6"/><polyline points="10 6 18 6 18 14"/><rect x="3" y="3" width="7" height="7" rx="1.5" opacity="0.6"/></svg>
+        <span>标注</span>
+      </button>
+      <button class="pe-tool" type="button" data-tool="text">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 7 4 4 20 4 20 7"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="8" y1="20" x2="16" y2="20"/></svg>
+        <span>文字</span>
+      </button>
+      <button class="pe-tool" type="button" data-tool="crop">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+        <span>裁剪</span>
+      </button>
+    </div>
+    <div class="pe-crop-bar" id="peCropBar" hidden>
+      <button class="pe-crop-btn" id="peCropCancelBtn" type="button">取消</button>
+      <button class="pe-crop-btn" id="peCropRotateBtn" type="button">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><polyline points="21 3 21 8 16 8"/></svg>
+        <span>旋转 90°</span>
+      </button>
+      <button class="pe-crop-btn" id="peCropResetBtn" type="button">还原</button>
+      <button class="pe-crop-btn primary" id="peCropApplyBtn" type="button">应用裁剪</button>
+    </div>
+  </div>
+</div>
+
+<div class="pe-text-modal" id="photoEditorTextModal" hidden>
+  <div class="pe-topbar">
+    <button class="pe-text-btn" id="peTextCancelBtn" type="button">取消</button>
+    <button class="pe-done-btn" id="peTextDoneBtn" type="button">完成</button>
+  </div>
+  <div class="pe-text-stage">
+    <textarea class="pe-text-input" id="peTextInput" rows="2" maxlength="160" placeholder="输入文字内容…"></textarea>
+  </div>
+  <div class="pe-text-bar" id="peTextBar"></div>
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -3436,8 +3953,33 @@
   var lbPrev = document.getElementById('lbPrev');
   var lbNext = document.getElementById('lbNext');
   var lbClose = document.getElementById('lbClose');
+  var lbDraftBar = document.getElementById('lbDraftBar');
+  var lbDraftEditBtn = document.getElementById('lbDraftEditBtn');
+  var lbDraftDelBtn = document.getElementById('lbDraftDelBtn');
   var lbItems = [];
   var lbIdx = 0;
+  var lbDraftMode = false;
+
+  var peOverlay = document.getElementById('photoEditorOverlay');
+  var peTopBar = document.getElementById('peTopBar');
+  var peCancelBtn = document.getElementById('peCancelBtn');
+  var peUndoBtn = document.getElementById('peUndoBtn');
+  var peResetBtn = document.getElementById('peResetBtn');
+  var peDoneBtn = document.getElementById('peDoneBtn');
+  var peStage = document.getElementById('peStage');
+  var peCanvas = document.getElementById('peCanvas');
+  var peSubbar = document.getElementById('peSubbar');
+  var peDock = document.getElementById('peDock');
+  var peCropBar = document.getElementById('peCropBar');
+  var peCropCancelBtn = document.getElementById('peCropCancelBtn');
+  var peCropRotateBtn = document.getElementById('peCropRotateBtn');
+  var peCropResetBtn = document.getElementById('peCropResetBtn');
+  var peCropApplyBtn = document.getElementById('peCropApplyBtn');
+  var peTextModal = document.getElementById('photoEditorTextModal');
+  var peTextCancelBtn = document.getElementById('peTextCancelBtn');
+  var peTextDoneBtn = document.getElementById('peTextDoneBtn');
+  var peTextInput = document.getElementById('peTextInput');
+  var peTextBar = document.getElementById('peTextBar');
 
   var toastEl = document.getElementById('toast');
   var toastTimer = null;
@@ -3746,7 +4288,7 @@
   }
 
   function isLbControlTarget(target) {
-    return !!(target && target.closest && target.closest('.lb-bar, .lb-nav'));
+    return !!(target && target.closest && target.closest('.lb-bar, .lb-nav, .lb-draft-bar'));
   }
 
   function showLbItem(idx) {
@@ -3849,12 +4391,15 @@
     loader.src = fullSrc;
     prefetchAdjacentLb(lbIdx);
   }
-  function openLightbox(items, idx) {
+  function openLightbox(items, idx, opts) {
     lbItems = items || [];
     if (!lbItems.length) return;
     if (activeVideo) {
       try { activeVideo.video.pause(); } catch (e) {}
     }
+    lbDraftMode = !!(opts && opts.draftMode);
+    if (lbDraftBar) lbDraftBar.hidden = !lbDraftMode;
+    lb.classList.toggle('lb-draft', lbDraftMode);
     lbSpin.textContent = '原图加载中…';
     lb.hidden = false;
     syncOverlayBackButton();
@@ -3866,6 +4411,9 @@
     clearLbPreviewBox();
     resetLbZoom(false);
     lbLastTapAt = 0;
+    lbDraftMode = false;
+    if (lbDraftBar) lbDraftBar.hidden = true;
+    lb.classList.remove('lb-draft');
     lb.hidden = true;
     lbSpin.hidden = true;
     lbImg.onload = null;
@@ -3873,6 +4421,45 @@
     lbImg.removeAttribute('src');
     lbItems = [];
     syncOverlayBackButton();
+  }
+  function openDraftPhotoLightbox(idx) {
+    if (!postDraft || postDraft.submitting || postDraft.mode !== 'images' || !postDraft.media.length) return;
+    var safeIdx = Math.max(0, Math.min(postDraft.media.length - 1, idx || 0));
+    var items = postDraft.media.map(function (it) {
+      return {fullUrl: it.url, thumbUrl: it.url, _draftItem: it};
+    });
+    openLightbox(items, safeIdx, {draftMode: true});
+  }
+  if (lbDraftEditBtn) {
+    lbDraftEditBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (!lbDraftMode || !postDraft || postDraft.submitting) return;
+      openPhotoEditor(lbIdx);
+    });
+  }
+  if (lbDraftDelBtn) {
+    lbDraftDelBtn.addEventListener('click', function (e) {
+      e.stopPropagation();
+      if (!lbDraftMode || !postDraft || postDraft.submitting) return;
+      var cur = postDraft.media[lbIdx];
+      if (!cur) return;
+      if (cur.abortCtrl) { try { cur.abortCtrl.abort(); } catch (er) {} cur.abortCtrl = null; }
+      cur.uploadSeq = (cur.uploadSeq || 0) + 1;
+      if (cur.url) { try { URL.revokeObjectURL(cur.url); } catch (er) {} }
+      postDraft.media.splice(lbIdx, 1);
+      if (!postDraft.media.length) postDraft.mode = 'text';
+      resetPostKey();
+      renderPostComposer();
+      if (!postDraft.media.length) {
+        closeLightbox();
+      } else {
+        var nextIdx = Math.min(lbIdx, postDraft.media.length - 1);
+        lbItems = postDraft.media.map(function (it) {
+          return {fullUrl: it.url, thumbUrl: it.url, _draftItem: it};
+        });
+        showLbItem(nextIdx);
+      }
+    });
   }
   lbClose.addEventListener('click', function (e) { e.stopPropagation(); closeLightbox(); });
   lbPrev.addEventListener('click', function (e) { e.stopPropagation(); showLbItem(lbIdx - 1); });
@@ -4091,9 +4678,10 @@
 
   window.addEventListener('resize', function () {
     if (!lb.hidden && lbScale > 1.02) clampCurrentLbZoom(false);
+    if (photoEditor && peOverlay && !peOverlay.hidden) fitPeCanvasDisplay();
   });
   window.addEventListener('keydown', function (e) {
-    if (lb.hidden) return;
+    if (lb.hidden || (peTextModal && !peTextModal.hidden) || (peOverlay && !peOverlay.hidden) || !sheetMask.hidden) return;
     if (e.key === 'Escape') closeLightbox();
     else if (e.key === 'ArrowLeft' && lbItems.length > 1) showLbItem(lbIdx - 1);
     else if (e.key === 'ArrowRight' && lbItems.length > 1) showLbItem(lbIdx + 1);
@@ -4743,13 +5331,31 @@
     }
   }
 
-  // Desktop keyboard shortcuts (Esc collapses video/lightbox/modals; Space/Arrows/M control active video)
+  // Desktop keyboard shortcuts (Esc collapses modals/editor/lightbox/video; Ctrl+Z undoes in editor; Space/Arrows/M control active video)
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
-      if (!lb.hidden) { closeLightbox(); return; }
-      if (!sheetMask.hidden) { closeDeleteSheet(); return; }
-      if (!composerMask.hidden) { closeComposer(); return; }
-      if (activeVideo) { stopActiveVideo(); return; }
+      if (!sheetMask.hidden) { e.stopPropagation(); closeDeleteSheet(); return; }
+      if (peTextModal && !peTextModal.hidden) { e.stopPropagation(); closePeTextModal(); return; }
+      if (peOverlay && !peOverlay.hidden) { e.stopPropagation(); requestClosePhotoEditor(); return; }
+      if (!lb.hidden) { e.stopPropagation(); closeLightbox(); return; }
+      if (!composerMask.hidden) { e.stopPropagation(); closeComposer(); return; }
+      if (activeVideo) { e.stopPropagation(); stopActiveVideo(); return; }
+      return;
+    }
+    if (peTextModal && !peTextModal.hidden) {
+      if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+        e.preventDefault();
+        commitPeTextModal();
+      }
+      return;
+    }
+    if (peOverlay && !peOverlay.hidden) {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && String(e.key || '').toLowerCase() === 'z') {
+        if (photoEditor && !photoEditor.crop) {
+          e.preventDefault();
+          peUndo();
+        }
+      }
       return;
     }
     if (!lb.hidden && lbItems.length > 1) {
@@ -5031,10 +5637,12 @@
 
   function handleMomentsBack() {
     if (cancelPendingEdgeSwipe) cancelPendingEdgeSwipe();
-    if (!lb.hidden) { closeLightbox(); return; }
+    if (!sheetMask.hidden) { closeDeleteSheet(); return; }
     if (coverCropMask && !coverCropMask.hidden) { closeCoverCrop(); return; }
     if (coverSheetMask && !coverSheetMask.hidden) { closeCoverSheet(); return; }
-    if (!sheetMask.hidden) { closeDeleteSheet(); return; }
+    if (peTextModal && !peTextModal.hidden) { closePeTextModal(); return; }
+    if (peOverlay && !peOverlay.hidden) { requestClosePhotoEditor(); return; }
+    if (!lb.hidden) { closeLightbox(); return; }
     if (!audOverlay.hidden) { closeAudiencePicker(); return; }
     if (!postOverlay.hidden) { requestClosePostComposer(); return; }
     if (!cameraSheetMask.hidden) { closeCameraSheet(); return; }
@@ -5110,7 +5718,7 @@
   backBtn.addEventListener('click', handleMomentsBack);
 
   function canNavigateBack() {
-    return !lb.hidden || !audOverlay.hidden || !postOverlay.hidden || !cameraSheetMask.hidden || (coverSheetMask && !coverSheetMask.hidden) || (coverCropMask && !coverCropMask.hidden) || navStack.length > 0 || state.mode !== 'feed' || backToPrev;
+    return (peTextModal && !peTextModal.hidden) || (peOverlay && !peOverlay.hidden) || !lb.hidden || !audOverlay.hidden || !postOverlay.hidden || !cameraSheetMask.hidden || (coverSheetMask && !coverSheetMask.hidden) || (coverCropMask && !coverCropMask.hidden) || navStack.length > 0 || state.mode !== 'feed' || backToPrev;
   }
 
   (function bindTgBackButton(handler) {
@@ -5175,7 +5783,7 @@
     }
     cancelPendingEdgeSwipe = clearSwipeTimer;
     document.addEventListener('touchstart', function (ev) {
-      if (backLeaving || !canNavigateBack() || !lb.hidden || !composerMask.hidden || !sheetMask.hidden || !postOverlay.hidden || !audOverlay.hidden || !cameraSheetMask.hidden || ev.touches.length !== 1) return;
+      if (backLeaving || !canNavigateBack() || (peTextModal && !peTextModal.hidden) || (peOverlay && !peOverlay.hidden) || !lb.hidden || !composerMask.hidden || !sheetMask.hidden || !postOverlay.hidden || !audOverlay.hidden || !cameraSheetMask.hidden || ev.touches.length !== 1) return;
       var t = ev.touches[0];
       if (t.clientX > EDGE_ZONE) return;
       clearSwipeTimer();
@@ -5307,7 +5915,7 @@
 
   function canStartPull(target, isMouse) {
     if (loading || ptrRefreshing) return false;
-    if (!lb.hidden || !composerMask.hidden || !sheetMask.hidden || !postOverlay.hidden || !audOverlay.hidden || !cameraSheetMask.hidden) return false;
+    if ((peTextModal && !peTextModal.hidden) || (peOverlay && !peOverlay.hidden) || !lb.hidden || !composerMask.hidden || !sheetMask.hidden || !postOverlay.hidden || !audOverlay.hidden || !cameraSheetMask.hidden) return false;
     if (scrollTopNow() > 0) return false;
     if (target && target.closest && target.closest('button, a, input, textarea, video, .dots-pop, .video-card.playing')) return false;
     if (isMouse && target && target.closest &&
@@ -5981,6 +6589,14 @@
     sheetMask.hidden = false;
   }
 
+  function openDiscardPhotoEditSheet() {
+    sheetCtx = {kind: 'discard_photo_edit', busy: false};
+    sheetTitle.textContent = '放弃本次图片修改？';
+    sheetConfirm.disabled = false;
+    sheetConfirm.textContent = '放弃';
+    sheetMask.hidden = false;
+  }
+
   function closeDeleteSheet() {
     sheetMask.hidden = true;
     sheetCtx = null;
@@ -6002,6 +6618,11 @@
     if (sheetCtx.kind === 'discard') {
       closeDeleteSheet();
       closePostComposer();
+      return;
+    }
+    if (sheetCtx.kind === 'discard_photo_edit') {
+      closeDeleteSheet();
+      closePhotoEditor();
       return;
     }
     sheetCtx.busy = true;
@@ -6209,9 +6830,13 @@
   }
 
   function closePostComposer() {
+    closePhotoEditor();
+    if (!lb.hidden && lbDraftMode) closeLightbox();
     cancelPhotoDrag(true);
     if (postDraft && postDraft.media) {
       postDraft.media.forEach(function (it) {
+        if (it.abortCtrl) { try { it.abortCtrl.abort(); } catch (e) {} it.abortCtrl = null; }
+        it.uploadSeq = (it.uploadSeq || 0) + 1;
         if (it.url) { try { URL.revokeObjectURL(it.url); } catch (e) {} }
       });
     }
@@ -6332,11 +6957,20 @@
 
   async function uploadMediaItem(item) {
     if (!item || !item.file) return;
+    if (item.abortCtrl) {
+      try { item.abortCtrl.abort(); } catch (e) {}
+      item.abortCtrl = null;
+    }
+    var seq = (item.uploadSeq = (item.uploadSeq || 0) + 1);
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    item.abortCtrl = ctrl;
     item.status = 'uploading';
+    item.sourceId = '';
     item.error = '';
     renderPostComposer();
     if (item.kind === 'video') {
       var dur = await probeVideoDuration(item.url);
+      if (seq !== item.uploadSeq || !postDraft || postDraft.media.indexOf(item) === -1) return;
       if (dur !== null) {
         item.duration = dur;
         if (dur <= 1.0 || dur > 30.0) {
@@ -6354,26 +6988,31 @@
       if (ticket) hdrs['X-Moments-Ticket'] = ticket;
       if (initData) hdrs['X-Moments-Init-Data'] = initData;
       if (sig) hdrs['X-Moments-Sig'] = sig;
-      var res = await fetch(base + '/moments/' + encodeURIComponent(eid) + '/upload?' + q, {
+      var fetchOpts = {
         method: 'POST',
         headers: hdrs,
         body: item.file,
         cache: 'no-store'
-      });
+      };
+      if (ctrl) fetchOpts.signal = ctrl.signal;
+      var res = await fetch(base + '/moments/' + encodeURIComponent(eid) + '/upload?' + q, fetchOpts);
       var data = {};
       try { data = await res.json(); } catch (e) {}
+      if (seq !== item.uploadSeq || !postDraft || postDraft.media.indexOf(item) === -1) return;
       if (!res.ok || !data.sourceId) {
         throw new Error(data.error || ('上传失败（' + res.status + '）'));
       }
       if (data.ticket) ticket = data.ticket;
-      if (!postDraft || postDraft.media.indexOf(item) === -1) return;
+      if (item.abortCtrl === ctrl) item.abortCtrl = null;
       item.sourceId = data.sourceId;
       item.status = 'done';
       item.error = '';
       resetPostKey();
       renderPostComposer();
     } catch (e) {
-      if (!postDraft || postDraft.media.indexOf(item) === -1) return;
+      if (seq !== item.uploadSeq || !postDraft || postDraft.media.indexOf(item) === -1) return;
+      if (item.abortCtrl === ctrl) item.abortCtrl = null;
+      if (e && e.name === 'AbortError') return;
       item.status = 'error';
       item.error = (e && e.message) ? e.message : '上传失败';
       showToast(item.error);
@@ -6419,7 +7058,8 @@
     }
     var added = imgs.map(function (f) {
       return {
-        lid: ++mediaSeq, kind: 'image', file: f, url: URL.createObjectURL(f),
+        lid: ++mediaSeq, kind: 'image', file: f, origFile: f, url: URL.createObjectURL(f),
+        edited: false, uploadSeq: 0, abortCtrl: null,
         status: 'uploading', sourceId: '', error: '', duration: null
       };
     });
@@ -6630,8 +7270,19 @@
     }
   }
 
+  var photoDragSuppressClickUntil = 0;
+
   function onPhotoDragEnd(e) {
     if (!photoDrag || (e && e.pointerId !== undefined && e.pointerId !== photoDrag.pointerId)) return;
+    if (e && isFinite(e.clientX) && isFinite(e.clientY)) {
+      photoDrag.lastX = e.clientX;
+      photoDrag.lastY = e.clientY;
+    }
+    var dist = Math.hypot(photoDrag.lastX - photoDrag.startX, photoDrag.lastY - photoDrag.startY);
+    var tapLimit = photoDrag.isTouch ? 8 : 6;
+    if (photoDrag.active || photoDrag.moved || dist >= tapLimit) {
+      photoDragSuppressClickUntil = Date.now() + 450;
+    }
     cancelPhotoDrag(false);
   }
 
@@ -6642,7 +7293,7 @@
       if (!postDraft || postDraft.submitting || postDraft.media.length < 2) return;
       if (photoDrag) return;
       if (e.button && e.button !== 0) return;
-      if (e.target && e.target.closest && e.target.closest('.post-media-del, .post-media-status')) return;
+      if (e.target && e.target.closest && e.target.closest('.post-media-del, .post-media-status.err')) return;
       var isTouch = e.pointerType === 'touch';
       if (!isTouch) e.preventDefault();
       photoDrag = {
@@ -6671,6 +7322,1427 @@
       }
     });
   }
+
+  /* Fullscreen Darkroom Photo Editor (Brush, Mosaic, Arrow/Rect, Text, Crop & 90° Rotate) */
+  var PE_MAX_DIM = 2048;
+  var PE_MAX_UNDO = 20;
+  var PE_MAX_BITMAP_UNDO = 5;
+  var PE_COLORS = ['#ffffff', '#141517', '#fa5151', '#ffc300', '#07c160', '#10aeff', '#9c6bff'];
+  var PE_RATIOS = [
+    {label: '自由', val: 0},
+    {label: '1:1', val: 1},
+    {label: '3:4', val: 3 / 4},
+    {label: '4:3', val: 4 / 3},
+    {label: '9:16', val: 9 / 16},
+    {label: '16:9', val: 16 / 9}
+  ];
+  var PE_TOOL_DEFS = [
+    {id: 'brush', label: '画笔', svg: '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'},
+    {id: 'mosaic', label: '马赛克', svg: '<rect x="3" y="3" width="6" height="6"/><rect x="9" y="9" width="6" height="6"/><rect x="15" y="3" width="6" height="6"/><rect x="3" y="15" width="6" height="6"/><rect x="15" y="15" width="6" height="6"/>'},
+    {id: 'shape', label: '标注', svg: '<line x1="5" y1="19" x2="18" y2="6"/><polyline points="10 6 18 6 18 14"/><rect x="3" y="3" width="7" height="7" rx="1.5" opacity="0.6"/>'},
+    {id: 'text', label: '文字', svg: '<polyline points="4 7 4 4 20 4 20 7"/><line x1="12" y1="4" x2="12" y2="20"/><line x1="8" y1="20" x2="16" y2="20"/>'},
+    {id: 'crop', label: '裁剪', svg: '<path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/>'}
+  ];
+  var photoEditor = null;
+  var peTextModalCtx = null;
+  var peTextIdSeq = 0;
+  var peOpenSeq = 0;
+
+  function releaseCanvas(c) {
+    if (!c) return;
+    try { c.width = 0; c.height = 0; } catch (e) {}
+  }
+
+  function fitPeCanvasDisplay() {
+    if (!photoEditor || !peCanvas || !peStage) return;
+    var w = peCanvas.width || 0;
+    var h = peCanvas.height || 0;
+    if (!w || !h) return;
+    var availW = Math.max(0, (peStage.clientWidth || 0) - 24);
+    var availH = Math.max(0, (peStage.clientHeight || 0) - 24);
+    if (availW > 0 && availH > 0) {
+      var scale = Math.min(availW / w, availH / h);
+      peCanvas.style.width = Math.max(1, Math.round(w * scale)) + 'px';
+      peCanvas.style.height = Math.max(1, Math.round(h * scale)) + 'px';
+    }
+  }
+
+  function makeOffscreenCanvas(w, h) {
+    var c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w));
+    c.height = Math.max(1, Math.round(h));
+    return c;
+  }
+
+  function decodeFileToBaseCanvas(file, hintUrl) {
+    return new Promise(function (resolve, reject) {
+      var tempUrl = '';
+      var srcUrl = hintUrl || '';
+      if (!srcUrl) {
+        try { tempUrl = URL.createObjectURL(file); srcUrl = tempUrl; } catch (e) { reject(e); return; }
+      }
+      var img = new Image();
+      img.onload = function () {
+        if (tempUrl) { try { URL.revokeObjectURL(tempUrl); } catch (e) {} }
+        var nw = img.naturalWidth || img.width || 800;
+        var nh = img.naturalHeight || img.height || 600;
+        var scale = Math.min(1, PE_MAX_DIM / Math.max(nw, nh));
+        var w = Math.max(1, Math.round(nw * scale));
+        var h = Math.max(1, Math.round(nh * scale));
+        var c = makeOffscreenCanvas(w, h);
+        var ctx = c.getContext('2d');
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(c);
+      };
+      img.onerror = function () {
+        if (tempUrl) { try { URL.revokeObjectURL(tempUrl); } catch (e) {} }
+        reject(new Error('图片加载失败'));
+      };
+      img.src = srcUrl;
+    });
+  }
+
+  function clonePeOps(ops) {
+    return (ops || []).map(function (op) {
+      var copy = Object.assign({}, op);
+      if (op.points) {
+        copy.points = op.points.map(function (pt) { return {x: pt.x, y: pt.y}; });
+      }
+      return copy;
+    });
+  }
+
+  function pushPeUndo(entry) {
+    if (!photoEditor) return;
+    photoEditor.undoStack.push(entry);
+    while (photoEditor.undoStack.length > PE_MAX_UNDO) {
+      var shifted = photoEditor.undoStack.shift();
+      if (shifted && shifted.prevBase) releaseCanvas(shifted.prevBase);
+      photoEditor.hasEvictedHistory = true;
+    }
+    var bmpCount = 0;
+    for (var i = photoEditor.undoStack.length - 1; i >= 0; i--) {
+      if (photoEditor.undoStack[i].prevBase) {
+        bmpCount += 1;
+        if (bmpCount > PE_MAX_BITMAP_UNDO) {
+          var dropped = photoEditor.undoStack.splice(0, i + 1);
+          for (var j = 0; j < dropped.length; j++) {
+            if (dropped[j] && dropped[j].prevBase) releaseCanvas(dropped[j].prevBase);
+          }
+          photoEditor.hasEvictedHistory = true;
+          break;
+        }
+      }
+    }
+    photoEditor.dirty = true;
+    photoEditor.restoredToOrig = !!entry.isReset;
+    syncPeTopbar();
+  }
+
+  function getPeShortSide(canvas) {
+    return Math.max(120, Math.min(canvas.width || 800, canvas.height || 600));
+  }
+
+  function getPeBrushWidth(sizeIdx, canvas) {
+    var base = getPeShortSide(canvas);
+    var mults = [0.008, 0.015, 0.026];
+    return Math.max(3, Math.round(base * (mults[sizeIdx] || mults[1])));
+  }
+
+  function getPeMosaicBrushWidth(sizeIdx, canvas) {
+    var base = getPeShortSide(canvas);
+    var mults = [0.032, 0.056, 0.088];
+    return Math.max(14, Math.round(base * (mults[sizeIdx] || mults[1])));
+  }
+
+  function getPeMosaicPattern(ctx, gran) {
+    if (!photoEditor || !photoEditor.baseCanvas) return null;
+    var key = gran === 'fine' ? 'fine' : 'coarse';
+    if (photoEditor.mosaicCache[key]) return photoEditor.mosaicCache[key];
+    var src = photoEditor.baseCanvas;
+    var w = src.width;
+    var h = src.height;
+    var shortSide = getPeShortSide(src);
+    var block = Math.max(6, Math.round(shortSide / (key === 'fine' ? 60 : 36)));
+    var sw = Math.max(1, Math.round(w / block));
+    var sh = Math.max(1, Math.round(h / block));
+    var tiny = makeOffscreenCanvas(sw, sh);
+    var tctx = tiny.getContext('2d');
+    tctx.drawImage(src, 0, 0, sw, sh);
+    var full = makeOffscreenCanvas(w, h);
+    var fctx = full.getContext('2d');
+    fctx.imageSmoothingEnabled = false;
+    fctx.drawImage(tiny, 0, 0, sw, sh, 0, 0, w, h);
+    var pat = ctx.createPattern(full, 'no-repeat');
+    photoEditor.mosaicCache[key] = pat;
+    return pat;
+  }
+
+  function drawRoundedRectPath(ctx, x, y, w, h, r) {
+    var rr = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+    ctx.lineTo(x + w, y + h - rr);
+    ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    ctx.lineTo(x + rr, y + h);
+    ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+    ctx.lineTo(x, y + rr);
+    ctx.quadraticCurveTo(x, y, x + rr, y);
+    ctx.closePath();
+  }
+
+  function measurePeTextLayout(ctx, op) {
+    var fontPx = Math.max(14, Math.round((op.fontSize || 32) * (op.scale || 1)));
+    ctx.font = '700 ' + fontPx + 'px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+    var lines = String(op.text || '').split('\n');
+    var maxW = 0;
+    for (var i = 0; i < lines.length; i++) {
+      var m = ctx.measureText(lines[i] || ' ');
+      if (m && m.width > maxW) maxW = m.width;
+    }
+    var lineH = Math.round(fontPx * 1.32);
+    var padX = Math.round(fontPx * 0.45);
+    var padY = Math.round(fontPx * 0.28);
+    var boxW = Math.max(fontPx * 1.4, maxW + padX * 2);
+    var boxH = lines.length * lineH + padY * 2;
+    return {
+      fontPx: fontPx,
+      lines: lines,
+      lineH: lineH,
+      padX: padX,
+      padY: padY,
+      boxW: boxW,
+      boxH: boxH,
+      left: op.x - boxW / 2,
+      top: op.y - boxH / 2
+    };
+  }
+
+  function drawPeStrokePoints(ctx, pts) {
+    if (!pts || !pts.length) return;
+    ctx.beginPath();
+    if (pts.length === 1) {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      ctx.lineTo(pts[0].x + 0.1, pts[0].y + 0.1);
+    } else {
+      ctx.moveTo(pts[0].x, pts[0].y);
+      for (var i = 1; i < pts.length - 1; i++) {
+        var mx = (pts[i].x + pts[i + 1].x) / 2;
+        var my = (pts[i].y + pts[i + 1].y) / 2;
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my);
+      }
+      var last = pts[pts.length - 1];
+      ctx.lineTo(last.x, last.y);
+    }
+    ctx.stroke();
+  }
+
+  function drawPeOp(ctx, op, showSelection) {
+    ctx.save();
+    if (op.type === 'brush') {
+      ctx.strokeStyle = op.color || '#fa5151';
+      ctx.lineWidth = op.width || 8;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      drawPeStrokePoints(ctx, op.points);
+    } else if (op.type === 'mosaic') {
+      var pat = getPeMosaicPattern(ctx, op.granularity);
+      ctx.strokeStyle = pat || 'rgba(180,180,180,0.85)';
+      ctx.lineWidth = op.width || 28;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      drawPeStrokePoints(ctx, op.points);
+    } else if (op.type === 'arrow') {
+      var dx = op.x2 - op.x1;
+      var dy = op.y2 - op.y1;
+      var len = Math.hypot(dx, dy);
+      if (len >= 4) {
+        var lw = op.width || 8;
+        var headLen = Math.min(len * 0.48, Math.max(lw * 3.2, 22));
+        var angle = Math.atan2(dy, dx);
+        var wing = 0.48;
+        var shaftEndX = op.x2 - Math.cos(angle) * (headLen * 0.72);
+        var shaftEndY = op.y2 - Math.sin(angle) * (headLen * 0.72);
+        ctx.strokeStyle = op.color || '#fa5151';
+        ctx.fillStyle = op.color || '#fa5151';
+        ctx.lineWidth = lw;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(op.x1, op.y1);
+        ctx.lineTo(shaftEndX, shaftEndY);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(op.x2, op.y2);
+        ctx.lineTo(op.x2 - headLen * Math.cos(angle - wing), op.y2 - headLen * Math.sin(angle - wing));
+        ctx.lineTo(op.x2 - headLen * Math.cos(angle + wing), op.y2 - headLen * Math.sin(angle + wing));
+        ctx.closePath();
+        ctx.fill();
+      }
+    } else if (op.type === 'rect') {
+      var rx = Math.min(op.x1, op.x2);
+      var ry = Math.min(op.y1, op.y2);
+      var rw = Math.abs(op.x2 - op.x1);
+      var rh = Math.abs(op.y2 - op.y1);
+      if (rw >= 4 && rh >= 4) {
+        ctx.strokeStyle = op.color || '#fa5151';
+        ctx.lineWidth = op.width || 8;
+        ctx.lineJoin = 'round';
+        drawRoundedRectPath(ctx, rx, ry, rw, rh, Math.max(6, (op.width || 8) * 1.2));
+        ctx.stroke();
+      }
+    } else if (op.type === 'text') {
+      var lay = measurePeTextLayout(ctx, op);
+      var radius = Math.max(6, Math.round(lay.fontPx * 0.28));
+      var fg = op.color || '#ffffff';
+      if (op.bgMode === 'solid') {
+        ctx.fillStyle = fg;
+        drawRoundedRectPath(ctx, lay.left, lay.top, lay.boxW, lay.boxH, radius);
+        ctx.fill();
+        fg = (fg.toLowerCase() === '#ffffff' || fg.toLowerCase() === '#ffc300') ? '#141517' : '#ffffff';
+      } else if (op.bgMode === 'translucent') {
+        ctx.fillStyle = (fg.toLowerCase() === '#141517') ? 'rgba(255, 255, 255, 0.84)' : 'rgba(20, 22, 28, 0.74)';
+        drawRoundedRectPath(ctx, lay.left, lay.top, lay.boxW, lay.boxH, radius);
+        ctx.fill();
+      }
+      ctx.font = '700 ' + lay.fontPx + 'px -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (var li = 0; li < lay.lines.length; li++) {
+        var ly = lay.top + lay.padY + lay.lineH * (li + 0.5);
+        if (op.bgMode === 'none') {
+          ctx.lineWidth = Math.max(3, Math.round(lay.fontPx * 0.14));
+          ctx.strokeStyle = (fg.toLowerCase() === '#141517') ? 'rgba(255,255,255,0.86)' : 'rgba(0,0,0,0.72)';
+          ctx.lineJoin = 'round';
+          ctx.strokeText(lay.lines[li], op.x, ly);
+        }
+        ctx.fillStyle = fg;
+        ctx.fillText(lay.lines[li], op.x, ly);
+      }
+      if (showSelection && photoEditor && photoEditor.selectedTextId === op.id && photoEditor.tool === 'text') {
+        var hr = Math.max(12, Math.round(getPeShortSide(photoEditor.baseCanvas) * 0.028));
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.lineWidth = Math.max(2, Math.round(hr * 0.14));
+        ctx.setLineDash([Math.round(hr * 0.55), Math.round(hr * 0.4)]);
+        ctx.strokeRect(lay.left, lay.top, lay.boxW, lay.boxH);
+        ctx.setLineDash([]);
+        // Top-left delete handle
+        ctx.fillStyle = '#e03e3e';
+        ctx.beginPath();
+        ctx.arc(lay.left, lay.top, hr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = Math.max(2, Math.round(hr * 0.18));
+        ctx.lineCap = 'round';
+        var cr = hr * 0.36;
+        ctx.beginPath();
+        ctx.moveTo(lay.left - cr, lay.top - cr);
+        ctx.lineTo(lay.left + cr, lay.top + cr);
+        ctx.moveTo(lay.left + cr, lay.top - cr);
+        ctx.lineTo(lay.left - cr, lay.top + cr);
+        ctx.stroke();
+        // Bottom-right scale handle
+        var sx = lay.left + lay.boxW;
+        var sy = lay.top + lay.boxH;
+        ctx.fillStyle = '#07c160';
+        ctx.beginPath();
+        ctx.arc(sx, sy, hr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.moveTo(sx - cr, sy - cr);
+        ctx.lineTo(sx + cr, sy + cr);
+        ctx.moveTo(sx + cr * 0.15, sy + cr);
+        ctx.lineTo(sx + cr, sy + cr);
+        ctx.lineTo(sx + cr, sy + cr * 0.15);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function renderPeCropOverlay(ctx, workCanvas, rect) {
+    var W = workCanvas.width;
+    var H = workCanvas.height;
+    var x = rect.x, y = rect.y, w = rect.w, h = rect.h;
+    ctx.save();
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.62)';
+    ctx.fillRect(0, 0, W, y);
+    ctx.fillRect(0, y + h, W, Math.max(0, H - (y + h)));
+    ctx.fillRect(0, y, x, h);
+    ctx.fillRect(x + w, y, Math.max(0, W - (x + w)), h);
+
+    var shortSide = getPeShortSide(workCanvas);
+    var borderW = Math.max(2, Math.round(shortSide * 0.004));
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = borderW;
+    ctx.strokeRect(x, y, w, h);
+
+    // Rule of thirds
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.38)';
+    ctx.lineWidth = Math.max(1, Math.round(borderW * 0.6));
+    ctx.beginPath();
+    ctx.moveTo(x + w / 3, y); ctx.lineTo(x + w / 3, y + h);
+    ctx.moveTo(x + (w * 2) / 3, y); ctx.lineTo(x + (w * 2) / 3, y + h);
+    ctx.moveTo(x, y + h / 3); ctx.lineTo(x + w, y + h / 3);
+    ctx.moveTo(x, y + (h * 2) / 3); ctx.lineTo(x + w, y + (h * 2) / 3);
+    ctx.stroke();
+
+    // Corner L-handles & mid-edge bars
+    var arm = Math.max(16, Math.round(shortSide * 0.055));
+    var thick = Math.max(4, Math.round(shortSide * 0.011));
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = thick;
+    ctx.lineCap = 'square';
+    ctx.beginPath();
+    ctx.moveTo(x, y + arm); ctx.lineTo(x, y); ctx.lineTo(x + arm, y);
+    ctx.moveTo(x + w - arm, y); ctx.lineTo(x + w, y); ctx.lineTo(x + w, y + arm);
+    ctx.moveTo(x, y + h - arm); ctx.lineTo(x, y + h); ctx.lineTo(x + arm, y + h);
+    ctx.moveTo(x + w - arm, y + h); ctx.lineTo(x + w, y + h); ctx.lineTo(x + w, y + h - arm);
+    ctx.stroke();
+    var mid = Math.max(14, Math.round(arm * 0.55));
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(x + w / 2 - mid / 2, y); ctx.lineTo(x + w / 2 + mid / 2, y);
+    ctx.moveTo(x + w / 2 - mid / 2, y + h); ctx.lineTo(x + w / 2 + mid / 2, y + h);
+    ctx.moveTo(x, y + h / 2 - mid / 2); ctx.lineTo(x, y + h / 2 + mid / 2);
+    ctx.moveTo(x + w, y + h / 2 - mid / 2); ctx.lineTo(x + w, y + h / 2 + mid / 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function renderPeCanvas() {
+    if (!photoEditor || !peCanvas) return;
+    var activeBase = photoEditor.crop ? photoEditor.crop.workCanvas : photoEditor.baseCanvas;
+    if (!activeBase) return;
+    if (peCanvas.width !== activeBase.width) peCanvas.width = activeBase.width;
+    if (peCanvas.height !== activeBase.height) peCanvas.height = activeBase.height;
+    fitPeCanvasDisplay();
+    var ctx = peCanvas.getContext('2d');
+    ctx.clearRect(0, 0, peCanvas.width, peCanvas.height);
+    ctx.drawImage(activeBase, 0, 0);
+    if (photoEditor.crop) {
+      renderPeCropOverlay(ctx, activeBase, photoEditor.crop.rect);
+      return;
+    }
+    for (var i = 0; i < photoEditor.ops.length; i++) {
+      drawPeOp(ctx, photoEditor.ops[i], true);
+    }
+    if (photoEditor.liveOp) {
+      drawPeOp(ctx, photoEditor.liveOp, false);
+    }
+  }
+
+  function syncPeTopbar() {
+    if (!photoEditor) return;
+    var inCrop = !!photoEditor.crop;
+    if (peTopBar) peTopBar.hidden = inCrop;
+    if (peDock) peDock.hidden = inCrop;
+    if (peCropBar) peCropBar.hidden = !inCrop;
+    if (peUndoBtn) peUndoBtn.disabled = !photoEditor.undoStack.length || !!photoEditor.resetting;
+    if (peResetBtn) {
+      var canReset = !!(photoEditor.dirty || (photoEditor.mediaItem && photoEditor.mediaItem.edited)) && !photoEditor.restoredToOrig && !photoEditor.resetting;
+      peResetBtn.disabled = !canReset;
+    }
+    if (peDoneBtn) peDoneBtn.disabled = !!(photoEditor.saving || photoEditor.resetting);
+    if (peCanvas) {
+      peCanvas.classList.toggle('mode-text', photoEditor.tool === 'text' && !inCrop);
+      peCanvas.classList.toggle('mode-crop', inCrop);
+    }
+  }
+
+  function bakePeToCanvas(withWhiteBg) {
+    var src = photoEditor.baseCanvas;
+    var out = makeOffscreenCanvas(src.width, src.height);
+    var ctx = out.getContext('2d');
+    if (withWhiteBg) {
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, out.width, out.height);
+    }
+    ctx.drawImage(src, 0, 0);
+    for (var i = 0; i < photoEditor.ops.length; i++) {
+      drawPeOp(ctx, photoEditor.ops[i], false);
+    }
+    return out;
+  }
+
+  function fitCropRectToRatio(W, H, ratio) {
+    if (!ratio || ratio <= 0) return {x: 0, y: 0, w: W, h: H};
+    var w = W;
+    var h = Math.round(W / ratio);
+    if (h > H) {
+      h = H;
+      w = Math.round(H * ratio);
+    }
+    w = Math.max(1, Math.min(W, w));
+    h = Math.max(1, Math.min(H, h));
+    return {x: Math.round((W - w) / 2), y: Math.round((H - h) / 2), w: w, h: h};
+  }
+
+  function enterPeCropMode() {
+    if (!photoEditor || photoEditor.crop) return;
+    var baked = bakePeToCanvas(false);
+    photoEditor.prevTool = photoEditor.tool === 'crop' ? 'brush' : photoEditor.tool;
+    photoEditor.tool = 'crop';
+    photoEditor.selectedTextId = null;
+    photoEditor.crop = {
+      origBaked: baked,
+      workCanvas: baked,
+      ratio: 0,
+      rect: {x: 0, y: 0, w: baked.width, h: baked.height}
+    };
+    syncPeTopbar();
+    renderPeSubbar();
+    renderPeCanvas();
+  }
+
+  function exitPeCropMode(apply) {
+    if (!photoEditor || !photoEditor.crop) return;
+    var cr = photoEditor.crop;
+    if (apply) {
+      var r = cr.rect;
+      var rx = Math.max(0, Math.round(r.x));
+      var ry = Math.max(0, Math.round(r.y));
+      var rw = Math.max(16, Math.min(cr.workCanvas.width - rx, Math.round(r.w)));
+      var rh = Math.max(16, Math.min(cr.workCanvas.height - ry, Math.round(r.h)));
+      var nextBase = makeOffscreenCanvas(rw, rh);
+      var nctx = nextBase.getContext('2d');
+      nctx.drawImage(cr.workCanvas, rx, ry, rw, rh, 0, 0, rw, rh);
+      pushPeUndo({
+        kind: 'bitmap',
+        prevBase: photoEditor.baseCanvas,
+        prevOps: clonePeOps(photoEditor.ops),
+        prevRestored: photoEditor.restoredToOrig
+      });
+      photoEditor.baseCanvas = nextBase;
+      photoEditor.ops = [];
+      photoEditor.mosaicCache = {coarse: null, fine: null};
+    }
+    photoEditor.crop = null;
+    photoEditor.tool = photoEditor.prevTool || 'brush';
+    syncPeTopbar();
+    renderPeDock();
+    renderPeSubbar();
+    renderPeCanvas();
+  }
+
+  function rotatePeCrop90() {
+    if (!photoEditor || !photoEditor.crop) return;
+    var src = photoEditor.crop.workCanvas;
+    var rot = makeOffscreenCanvas(src.height, src.width);
+    var rctx = rot.getContext('2d');
+    rctx.translate(rot.width / 2, rot.height / 2);
+    rctx.rotate(Math.PI / 2);
+    rctx.drawImage(src, -src.width / 2, -src.height / 2);
+    photoEditor.crop.workCanvas = rot;
+    photoEditor.crop.rect = fitCropRectToRatio(rot.width, rot.height, photoEditor.crop.ratio);
+    renderPeCanvas();
+  }
+
+  function buildPeColorRow(activeColor, onPick) {
+    var row = document.createElement('div');
+    row.className = 'pe-colors';
+    PE_COLORS.forEach(function (hex) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pe-swatch' + (hex.toLowerCase() === String(activeColor || '').toLowerCase() ? ' active' : '');
+      btn.style.background = hex;
+      btn.setAttribute('aria-label', hex);
+      btn.addEventListener('click', function () { onPick(hex); });
+      row.appendChild(btn);
+    });
+    return row;
+  }
+
+  function buildPeSizeRow(activeIdx, onPick) {
+    var wrap = document.createElement('div');
+    wrap.className = 'pe-sizes';
+    [6, 10, 15].forEach(function (px, idx) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pe-size-btn' + (idx === activeIdx ? ' active' : '');
+      btn.setAttribute('aria-label', idx === 0 ? '细' : (idx === 1 ? '中' : '粗'));
+      var dot = document.createElement('span');
+      dot.className = 'pe-size-dot';
+      dot.style.width = px + 'px';
+      dot.style.height = px + 'px';
+      btn.appendChild(dot);
+      btn.addEventListener('click', function () { onPick(idx); });
+      wrap.appendChild(btn);
+    });
+    return wrap;
+  }
+
+  function buildPeSegGroup(items, activeVal, onPick) {
+    var grp = document.createElement('div');
+    grp.className = 'pe-seg-group';
+    items.forEach(function (it) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pe-seg' + (it.val === activeVal ? ' active' : '');
+      btn.textContent = it.label;
+      btn.addEventListener('click', function () { onPick(it.val); });
+      grp.appendChild(btn);
+    });
+    return grp;
+  }
+
+  function findSelectedPeText() {
+    if (!photoEditor || !photoEditor.selectedTextId) return null;
+    for (var i = 0; i < photoEditor.ops.length; i++) {
+      if (photoEditor.ops[i].type === 'text' && photoEditor.ops[i].id === photoEditor.selectedTextId) {
+        return photoEditor.ops[i];
+      }
+    }
+    return null;
+  }
+
+  function renderPeSubbar() {
+    if (!photoEditor || !peSubbar) return;
+    peSubbar.innerHTML = '';
+    peSubbar.classList.toggle('crop-scroll', !!photoEditor.crop);
+    if (photoEditor.crop) {
+      var rrow = document.createElement('div');
+      rrow.className = 'pe-ratio-row';
+      PE_RATIOS.forEach(function (item) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pe-ratio-pill' + (Math.abs(photoEditor.crop.ratio - item.val) < 0.001 ? ' active' : '');
+        btn.textContent = item.label;
+        btn.addEventListener('click', function () {
+          if (!photoEditor || !photoEditor.crop) return;
+          photoEditor.crop.ratio = item.val;
+          photoEditor.crop.rect = fitCropRectToRatio(photoEditor.crop.workCanvas.width, photoEditor.crop.workCanvas.height, item.val);
+          renderPeSubbar();
+          renderPeCanvas();
+        });
+        rrow.appendChild(btn);
+      });
+      peSubbar.appendChild(rrow);
+      return;
+    }
+    if (photoEditor.tool === 'brush') {
+      peSubbar.appendChild(buildPeColorRow(photoEditor.color, function (hex) {
+        photoEditor.color = hex;
+        renderPeSubbar();
+      }));
+      peSubbar.appendChild(buildPeSizeRow(photoEditor.brushSizeIdx, function (idx) {
+        photoEditor.brushSizeIdx = idx;
+        renderPeSubbar();
+      }));
+    } else if (photoEditor.tool === 'mosaic') {
+      peSubbar.appendChild(buildPeSegGroup([
+        {val: 'coarse', label: '像素块'},
+        {val: 'fine', label: '细粒度'}
+      ], photoEditor.mosaicGranularity, function (v) {
+        photoEditor.mosaicGranularity = v;
+        renderPeSubbar();
+      }));
+      peSubbar.appendChild(buildPeSizeRow(photoEditor.mosaicSizeIdx, function (idx) {
+        photoEditor.mosaicSizeIdx = idx;
+        renderPeSubbar();
+      }));
+    } else if (photoEditor.tool === 'shape') {
+      var sRow1 = document.createElement('div');
+      sRow1.className = 'pe-subrow';
+      sRow1.appendChild(buildPeSegGroup([
+        {val: 'arrow', label: '箭头'},
+        {val: 'rect', label: '矩形框'}
+      ], photoEditor.shapeKind, function (v) {
+        photoEditor.shapeKind = v;
+        renderPeSubbar();
+      }));
+      sRow1.appendChild(buildPeSizeRow(photoEditor.shapeSizeIdx, function (idx) {
+        photoEditor.shapeSizeIdx = idx;
+        renderPeSubbar();
+      }));
+      var sRow2 = document.createElement('div');
+      sRow2.className = 'pe-subrow';
+      sRow2.appendChild(buildPeColorRow(photoEditor.color, function (hex) {
+        photoEditor.color = hex;
+        renderPeSubbar();
+      }));
+      peSubbar.appendChild(sRow1);
+      peSubbar.appendChild(sRow2);
+    } else if (photoEditor.tool === 'text') {
+      var tRow1 = document.createElement('div');
+      tRow1.className = 'pe-subrow';
+      var addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'pe-pill-btn';
+      addBtn.textContent = '＋ 添加文字';
+      addBtn.addEventListener('click', function () { openPeTextModal(null); });
+      tRow1.appendChild(addBtn);
+      var sel = findSelectedPeText();
+      var activeBg = sel ? sel.bgMode : photoEditor.textBgMode;
+      tRow1.appendChild(buildPeSegGroup([
+        {val: 'none', label: '无底'},
+        {val: 'translucent', label: '半透底'},
+        {val: 'solid', label: '实心'}
+      ], activeBg, function (v) {
+        photoEditor.textBgMode = v;
+        var curSel = findSelectedPeText();
+        if (curSel) {
+          pushPeUndo({kind: 'ops-snapshot', prevOps: clonePeOps(photoEditor.ops), prevRestored: photoEditor.restoredToOrig});
+          curSel.bgMode = v;
+          renderPeCanvas();
+        }
+        renderPeSubbar();
+      }));
+      var tRow2 = document.createElement('div');
+      tRow2.className = 'pe-subrow';
+      var activeCol = sel ? sel.color : photoEditor.textColor;
+      tRow2.appendChild(buildPeColorRow(activeCol, function (hex) {
+        photoEditor.textColor = hex;
+        var curSel = findSelectedPeText();
+        if (curSel) {
+          pushPeUndo({kind: 'ops-snapshot', prevOps: clonePeOps(photoEditor.ops), prevRestored: photoEditor.restoredToOrig});
+          curSel.color = hex;
+          renderPeCanvas();
+        }
+        renderPeSubbar();
+      }));
+      peSubbar.appendChild(tRow1);
+      peSubbar.appendChild(tRow2);
+    }
+  }
+
+  function selectPeTool(toolId) {
+    if (!photoEditor) return;
+    if (toolId === 'crop') {
+      enterPeCropMode();
+      return;
+    }
+    if (photoEditor.crop) exitPeCropMode(false);
+    photoEditor.tool = toolId;
+    if (toolId !== 'text') {
+      photoEditor.selectedTextId = null;
+    } else {
+      var texts = photoEditor.ops.filter(function (op) { return op.type === 'text'; });
+      if (!texts.length) {
+        renderPeDock();
+        renderPeSubbar();
+        syncPeTopbar();
+        renderPeCanvas();
+        openPeTextModal(null);
+        return;
+      }
+      if (!findSelectedPeText()) photoEditor.selectedTextId = texts[texts.length - 1].id;
+    }
+    renderPeDock();
+    renderPeSubbar();
+    syncPeTopbar();
+    renderPeCanvas();
+  }
+
+  function renderPeDock() {
+    if (!photoEditor || !peDock) return;
+    peDock.innerHTML = '';
+    PE_TOOL_DEFS.forEach(function (def) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'pe-tool' + (photoEditor.tool === def.id ? ' active' : '');
+      btn.setAttribute('data-tool', def.id);
+      btn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + def.svg + '</svg><span>' + def.label + '</span>';
+      btn.addEventListener('click', function () { selectPeTool(def.id); });
+      peDock.appendChild(btn);
+    });
+  }
+
+  function syncPeTextInputStyle() {
+    if (!peTextModalCtx || !peTextInput) return;
+    var c = peTextModalCtx.color || '#ffffff';
+    var m = peTextModalCtx.bgMode || 'translucent';
+    if (m === 'solid') {
+      peTextInput.style.background = c;
+      peTextInput.style.color = (c.toLowerCase() === '#ffffff' || c.toLowerCase() === '#ffc300') ? '#141517' : '#ffffff';
+      peTextInput.style.textShadow = 'none';
+    } else if (m === 'translucent') {
+      peTextInput.style.background = (c.toLowerCase() === '#141517') ? 'rgba(255, 255, 255, 0.84)' : 'rgba(20, 22, 28, 0.78)';
+      peTextInput.style.color = c;
+      peTextInput.style.textShadow = 'none';
+    } else {
+      peTextInput.style.background = 'transparent';
+      peTextInput.style.color = c;
+      peTextInput.style.textShadow = (c.toLowerCase() === '#141517') ? '0 0 4px rgba(255,255,255,0.9)' : '0 1px 6px rgba(0,0,0,0.85)';
+    }
+  }
+
+  function renderPeTextModalBar() {
+    if (!peTextModalCtx || !peTextBar) return;
+    peTextBar.innerHTML = '';
+    peTextBar.appendChild(buildPeSegGroup([
+      {val: 'none', label: '无底'},
+      {val: 'translucent', label: '半透底'},
+      {val: 'solid', label: '实心底'}
+    ], peTextModalCtx.bgMode, function (v) {
+      peTextModalCtx.bgMode = v;
+      syncPeTextInputStyle();
+      renderPeTextModalBar();
+    }));
+    peTextBar.appendChild(buildPeColorRow(peTextModalCtx.color, function (hex) {
+      peTextModalCtx.color = hex;
+      syncPeTextInputStyle();
+      renderPeTextModalBar();
+    }));
+  }
+
+  function openPeTextModal(editOp) {
+    if (!photoEditor || !peTextModal) return;
+    peTextModalCtx = {
+      editId: editOp ? editOp.id : null,
+      color: editOp ? editOp.color : photoEditor.textColor,
+      bgMode: editOp ? editOp.bgMode : photoEditor.textBgMode
+    };
+    if (peTextInput) peTextInput.value = editOp ? String(editOp.text || '') : '';
+    syncPeTextInputStyle();
+    renderPeTextModalBar();
+    peTextModal.hidden = false;
+    syncOverlayBackButton();
+    setTimeout(function () { try { if (peTextInput) peTextInput.focus(); } catch (e) {} }, 40);
+  }
+
+  function closePeTextModal() {
+    if (!peTextModal) return;
+    peTextModal.hidden = true;
+    peTextModalCtx = null;
+    try { if (peTextInput) peTextInput.blur(); } catch (e) {}
+    syncOverlayBackButton();
+  }
+
+  function commitPeTextModal() {
+    if (!photoEditor || !peTextModalCtx) { closePeTextModal(); return; }
+    var raw = peTextInput ? String(peTextInput.value || '').trim() : '';
+    var editId = peTextModalCtx.editId;
+    var col = peTextModalCtx.color;
+    var bgm = peTextModalCtx.bgMode;
+    photoEditor.textColor = col;
+    photoEditor.textBgMode = bgm;
+    closePeTextModal();
+    if (!raw) {
+      if (editId) {
+        var rmIdx = photoEditor.ops.findIndex(function (op) { return op.type === 'text' && op.id === editId; });
+        if (rmIdx >= 0) {
+          pushPeUndo({kind: 'ops-snapshot', prevOps: clonePeOps(photoEditor.ops), prevRestored: photoEditor.restoredToOrig});
+          photoEditor.ops.splice(rmIdx, 1);
+          photoEditor.selectedTextId = null;
+        }
+      }
+    } else if (editId) {
+      var target = photoEditor.ops.find(function (op) { return op.type === 'text' && op.id === editId; });
+      if (target) {
+        pushPeUndo({kind: 'ops-snapshot', prevOps: clonePeOps(photoEditor.ops), prevRestored: photoEditor.restoredToOrig});
+        target.text = raw;
+        target.color = col;
+        target.bgMode = bgm;
+        photoEditor.selectedTextId = target.id;
+      }
+    } else {
+      var baseFs = Math.max(22, Math.round(getPeShortSide(photoEditor.baseCanvas) * 0.058));
+      var newOp = {
+        id: 'txt_' + (++peTextIdSeq),
+        type: 'text',
+        text: raw,
+        color: col,
+        bgMode: bgm,
+        x: Math.round(photoEditor.baseCanvas.width / 2),
+        y: Math.round(photoEditor.baseCanvas.height / 2),
+        fontSize: baseFs,
+        scale: 1
+      };
+      photoEditor.ops.push(newOp);
+      photoEditor.selectedTextId = newOp.id;
+      pushPeUndo({kind: 'op-add', prevRestored: photoEditor.restoredToOrig});
+    }
+    renderPeSubbar();
+    renderPeCanvas();
+  }
+
+  function peUndo() {
+    if (!photoEditor || !photoEditor.undoStack.length || photoEditor.resetting) return;
+    var entry = photoEditor.undoStack.pop();
+    if (entry.kind === 'op-add') {
+      photoEditor.ops.pop();
+    } else if (entry.kind === 'ops-snapshot') {
+      photoEditor.ops = entry.prevOps || [];
+    } else if (entry.kind === 'bitmap') {
+      releaseCanvas(photoEditor.baseCanvas);
+      photoEditor.baseCanvas = entry.prevBase;
+      photoEditor.ops = entry.prevOps || [];
+      photoEditor.mosaicCache = {coarse: null, fine: null};
+    }
+    photoEditor.selectedTextId = null;
+    photoEditor.dirty = photoEditor.undoStack.length > 0 || !!photoEditor.hasEvictedHistory;
+    photoEditor.restoredToOrig = !!entry.prevRestored;
+    syncPeTopbar();
+    renderPeSubbar();
+    renderPeCanvas();
+  }
+
+  async function peResetToOriginal() {
+    if (!photoEditor || !photoEditor.mediaItem || photoEditor.resetting || photoEditor.saving) return;
+    var session = photoEditor;
+    var origFile = session.mediaItem.origFile || session.mediaItem.file;
+    if (!origFile) return;
+    session.resetting = true;
+    syncPeTopbar();
+    try {
+      var freshBase = await decodeFileToBaseCanvas(origFile, session.mediaItem.edited ? '' : session.mediaItem.url);
+      if (photoEditor !== session) {
+        releaseCanvas(freshBase);
+        return;
+      }
+      session.resetting = false;
+      pushPeUndo({
+        kind: 'bitmap',
+        isReset: true,
+        prevBase: session.baseCanvas,
+        prevOps: clonePeOps(session.ops),
+        prevRestored: session.restoredToOrig
+      });
+      session.baseCanvas = freshBase;
+      session.ops = [];
+      session.mosaicCache = {coarse: null, fine: null};
+      session.selectedTextId = null;
+      syncPeTopbar();
+      renderPeSubbar();
+      renderPeCanvas();
+    } catch (e) {
+      if (photoEditor === session) {
+        session.resetting = false;
+        syncPeTopbar();
+        showToast('无法加载原图');
+      }
+    }
+  }
+
+  function pePointFromEvent(e) {
+    var rect = peCanvas.getBoundingClientRect();
+    var w = Math.max(1, rect.width || peCanvas.width);
+    var h = Math.max(1, rect.height || peCanvas.height);
+    var scaleX = peCanvas.width / w;
+    var scaleY = peCanvas.height / h;
+    return {
+      x: Math.max(0, Math.min(peCanvas.width, (e.clientX - rect.left) * scaleX)),
+      y: Math.max(0, Math.min(peCanvas.height, (e.clientY - rect.top) * scaleY)),
+      scale: Math.max(scaleX, scaleY)
+    };
+  }
+
+  function hitTestPeCrop(pt, r, tol) {
+    var x1 = r.x, y1 = r.y, x2 = r.x + r.w, y2 = r.y + r.h;
+    if (Math.hypot(pt.x - x1, pt.y - y1) <= tol) return 'nw';
+    if (Math.hypot(pt.x - x2, pt.y - y1) <= tol) return 'ne';
+    if (Math.hypot(pt.x - x1, pt.y - y2) <= tol) return 'sw';
+    if (Math.hypot(pt.x - x2, pt.y - y2) <= tol) return 'se';
+    if (Math.abs(pt.y - y1) <= tol && pt.x >= x1 && pt.x <= x2) return 'n';
+    if (Math.abs(pt.y - y2) <= tol && pt.x >= x1 && pt.x <= x2) return 's';
+    if (Math.abs(pt.x - x1) <= tol && pt.y >= y1 && pt.y <= y2) return 'w';
+    if (Math.abs(pt.x - x2) <= tol && pt.y >= y1 && pt.y <= y2) return 'e';
+    if (pt.x >= x1 && pt.x <= x2 && pt.y >= y1 && pt.y <= y2) return 'move';
+    return '';
+  }
+
+  function updatePeCropRect(drag, pt) {
+    var cr = photoEditor.crop;
+    var W = cr.workCanvas.width;
+    var H = cr.workCanvas.height;
+    var minS = Math.min(Math.max(48, Math.round(Math.min(W, H) * 0.12)), W, H);
+    var s = drag.startRect;
+    var dx = pt.x - drag.startPt.x;
+    var dy = pt.y - drag.startPt.y;
+    if (drag.handle === 'move') {
+      var nx = Math.max(0, Math.min(W - s.w, s.x + dx));
+      var ny = Math.max(0, Math.min(H - s.h, s.y + dy));
+      cr.rect = {x: nx, y: ny, w: s.w, h: s.h};
+      return;
+    }
+    var hnd = drag.handle;
+    if (cr.ratio > 0) {
+      var ratio = cr.ratio;
+      var maxWAll = Math.min(W, H * ratio);
+      var minW = ratio >= 1 ? Math.min(maxWAll, minS * ratio) : Math.min(maxWAll, minS);
+      var x1 = s.x, y1 = s.y, x2 = s.x + s.w, y2 = s.y + s.h;
+      var nw, nh, availW, availH, maxW;
+      if (hnd === 'n' || hnd === 's') {
+        var cx = s.x + s.w / 2;
+        availH = (hnd === 'n') ? y2 : (H - y1);
+        availW = Math.min(cx, W - cx) * 2;
+        maxW = Math.max(minW, Math.min(availW, availH * ratio));
+        var candH = (hnd === 'n') ? (s.h - dy) : (s.h + dy);
+        nw = Math.max(minW, Math.min(maxW, candH * ratio));
+        nh = nw / ratio;
+        x1 = cx - nw / 2;
+        y1 = (hnd === 'n') ? (y2 - nh) : y1;
+      } else if (hnd === 'e' || hnd === 'w') {
+        var cy = s.y + s.h / 2;
+        availW = (hnd === 'w') ? x2 : (W - x1);
+        availH = Math.min(cy, H - cy) * 2;
+        maxW = Math.max(minW, Math.min(availW, availH * ratio));
+        var candW = (hnd === 'w') ? (s.w - dx) : (s.w + dx);
+        nw = Math.max(minW, Math.min(maxW, candW));
+        nh = nw / ratio;
+        x1 = (hnd === 'w') ? (x2 - nw) : x1;
+        y1 = cy - nh / 2;
+      } else {
+        var isW = hnd.indexOf('w') >= 0;
+        var isN = hnd.indexOf('n') >= 0;
+        var anchorX = isW ? x2 : x1;
+        var anchorY = isN ? y2 : y1;
+        availW = isW ? anchorX : (W - anchorX);
+        availH = isN ? anchorY : (H - anchorY);
+        maxW = Math.max(minW, Math.min(availW, availH * ratio));
+        var wFromX = isW ? (s.w - dx) : (s.w + dx);
+        var hFromY = isN ? (s.h - dy) : (s.h + dy);
+        var wFromY = hFromY * ratio;
+        var chosenW = (Math.abs(dx) >= Math.abs(dy) * ratio) ? wFromX : wFromY;
+        nw = Math.max(minW, Math.min(maxW, chosenW));
+        nh = nw / ratio;
+        x1 = isW ? (anchorX - nw) : anchorX;
+        y1 = isN ? (anchorY - nh) : anchorY;
+      }
+      cr.rect = {
+        x: Math.max(0, Math.min(W - nw, x1)),
+        y: Math.max(0, Math.min(H - nh, y1)),
+        w: nw,
+        h: nh
+      };
+      return;
+    }
+    var fx1 = s.x, fy1 = s.y, fx2 = s.x + s.w, fy2 = s.y + s.h;
+    if (hnd.indexOf('w') >= 0) fx1 = Math.max(0, Math.min(fx2 - minS, s.x + dx));
+    if (hnd.indexOf('e') >= 0) fx2 = Math.min(W, Math.max(fx1 + minS, s.x + s.w + dx));
+    if (hnd.indexOf('n') >= 0) fy1 = Math.max(0, Math.min(fy2 - minS, s.y + dy));
+    if (hnd.indexOf('s') >= 0) fy2 = Math.min(H, Math.max(fy1 + minS, s.y + s.h + dy));
+    cr.rect = {
+      x: Math.max(0, Math.min(W - minS, fx1)),
+      y: Math.max(0, Math.min(H - minS, fy1)),
+      w: Math.max(minS, Math.min(W, fx2 - fx1)),
+      h: Math.max(minS, Math.min(H, fy2 - fy1))
+    };
+  }
+
+  function hitTestPeText(pt) {
+    if (!photoEditor || !peCanvas) return null;
+    var ctx = peCanvas.getContext('2d');
+    var baseTol = Math.max(22 * pt.scale, getPeShortSide(photoEditor.baseCanvas) * 0.042);
+    for (var i = photoEditor.ops.length - 1; i >= 0; i--) {
+      var op = photoEditor.ops[i];
+      if (op.type !== 'text') continue;
+      var lay = measurePeTextLayout(ctx, op);
+      if (photoEditor.selectedTextId === op.id) {
+        var handleTol = Math.min(baseTol, Math.max(14 * pt.scale, Math.min(lay.boxW, lay.boxH) * 0.38));
+        var dCenter = Math.hypot(pt.x - op.x, pt.y - op.y);
+        var dDel = Math.hypot(pt.x - lay.left, pt.y - lay.top);
+        var dScale = Math.hypot(pt.x - (lay.left + lay.boxW), pt.y - (lay.top + lay.boxH));
+        if (dDel <= handleTol && dDel <= dCenter) {
+          return {op: op, part: 'delete', lay: lay};
+        }
+        if (dScale <= handleTol && dScale <= dCenter) {
+          return {op: op, part: 'scale', lay: lay};
+        }
+      }
+      if (pt.x >= lay.left - 8 && pt.x <= lay.left + lay.boxW + 8 && pt.y >= lay.top - 8 && pt.y <= lay.top + lay.boxH + 8) {
+        return {op: op, part: 'body', lay: lay};
+      }
+    }
+    return null;
+  }
+
+  function onPePointerMove(e) {
+    if (!photoEditor || !photoEditor.drag || e.pointerId !== photoEditor.drag.pointerId) return;
+    var d = photoEditor.drag;
+    var pt = pePointFromEvent(e);
+    if (d.mode === 'crop') {
+      updatePeCropRect(d, pt);
+      renderPeCanvas();
+      return;
+    }
+    if (d.mode === 'brush' || d.mode === 'mosaic') {
+      var pts = photoEditor.liveOp.points;
+      var prev = pts[pts.length - 1];
+      if (!prev || Math.hypot(pt.x - prev.x, pt.y - prev.y) >= 2) {
+        pts.push({x: pt.x, y: pt.y});
+        renderPeCanvas();
+      }
+      return;
+    }
+    if (d.mode === 'shape') {
+      photoEditor.liveOp.x2 = pt.x;
+      photoEditor.liveOp.y2 = pt.y;
+      renderPeCanvas();
+      return;
+    }
+    if (d.mode === 'text-move') {
+      var dx = pt.x - d.startPt.x;
+      var dy = pt.y - d.startPt.y;
+      if (!d.moved && Math.hypot(dx, dy) >= 4) {
+        d.moved = true;
+        d.snapshotOps = clonePeOps(photoEditor.ops);
+      }
+      if (d.moved) {
+        var lay = measurePeTextLayout(peCanvas.getContext('2d'), d.targetOp);
+        var halfW = Math.min(photoEditor.baseCanvas.width * 0.45, lay.boxW / 2);
+        var halfH = Math.min(photoEditor.baseCanvas.height * 0.45, lay.boxH / 2);
+        d.targetOp.x = Math.max(halfW, Math.min(photoEditor.baseCanvas.width - halfW, d.origX + dx));
+        d.targetOp.y = Math.max(halfH, Math.min(photoEditor.baseCanvas.height - halfH, d.origY + dy));
+        renderPeCanvas();
+      }
+      return;
+    }
+    if (d.mode === 'text-scale') {
+      var curDist = Math.max(12, Math.hypot(pt.x - d.targetOp.x, pt.y - d.targetOp.y));
+      if (!d.moved && Math.abs(curDist - d.startDist) >= 3) {
+        d.moved = true;
+        d.snapshotOps = clonePeOps(photoEditor.ops);
+      }
+      if (d.moved) {
+        var nextScale = Math.max(0.5, Math.min(3.0, d.origScale * (curDist / d.startDist)));
+        d.targetOp.scale = nextScale;
+        renderPeCanvas();
+      }
+    }
+  }
+
+  function onPePointerUp(e) {
+    if (!photoEditor || !photoEditor.drag || (e && e.pointerId !== undefined && e.pointerId !== photoEditor.drag.pointerId)) return;
+    var isCancel = !!(e && e.type === 'pointercancel');
+    var d = photoEditor.drag;
+    photoEditor.drag = null;
+    window.removeEventListener('pointermove', onPePointerMove);
+    window.removeEventListener('pointerup', onPePointerUp);
+    window.removeEventListener('pointercancel', onPePointerUp);
+    try { peCanvas.releasePointerCapture(d.pointerId); } catch (er) {}
+
+    if (isCancel) {
+      photoEditor.liveOp = null;
+      if ((d.mode === 'text-move' || d.mode === 'text-scale') && d.moved && d.snapshotOps) {
+        photoEditor.ops = d.snapshotOps;
+      } else if (d.mode === 'crop' && photoEditor.crop && d.startRect) {
+        photoEditor.crop.rect = d.startRect;
+      }
+      renderPeCanvas();
+      return;
+    }
+
+    if (d.mode === 'brush' || d.mode === 'mosaic') {
+      if (photoEditor.liveOp && photoEditor.liveOp.points.length) {
+        photoEditor.ops.push(photoEditor.liveOp);
+        photoEditor.liveOp = null;
+        pushPeUndo({kind: 'op-add', prevRestored: photoEditor.restoredToOrig});
+        renderPeCanvas();
+      }
+    } else if (d.mode === 'shape') {
+      var sop = photoEditor.liveOp;
+      photoEditor.liveOp = null;
+      if (sop && Math.hypot(sop.x2 - sop.x1, sop.y2 - sop.y1) >= 8) {
+        photoEditor.ops.push(sop);
+        pushPeUndo({kind: 'op-add', prevRestored: photoEditor.restoredToOrig});
+      }
+      renderPeCanvas();
+    } else if (d.mode === 'text-move' || d.mode === 'text-scale') {
+      if (d.moved && d.snapshotOps) {
+        pushPeUndo({kind: 'ops-snapshot', prevOps: d.snapshotOps, prevRestored: photoEditor.restoredToOrig});
+      } else if (d.mode === 'text-move') {
+        var now = Date.now();
+        if (photoEditor.lastTextTapId === d.targetOp.id && (now - photoEditor.lastTextTapAt) <= 340) {
+          photoEditor.lastTextTapId = '';
+          photoEditor.lastTextTapAt = 0;
+          openPeTextModal(d.targetOp);
+        } else {
+          photoEditor.lastTextTapId = d.targetOp.id;
+          photoEditor.lastTextTapAt = now;
+        }
+      }
+      renderPeSubbar();
+      renderPeCanvas();
+    }
+  }
+
+  if (peCanvas) {
+    peCanvas.addEventListener('pointerdown', function (e) {
+      if (!photoEditor || photoEditor.drag) return;
+      if (e.button && e.button !== 0) return;
+      e.preventDefault();
+      var pt = pePointFromEvent(e);
+      if (photoEditor.crop) {
+        var tol = Math.max(24 * pt.scale, getPeShortSide(photoEditor.crop.workCanvas) * 0.055);
+        var hnd = hitTestPeCrop(pt, photoEditor.crop.rect, tol);
+        if (!hnd) return;
+        photoEditor.drag = {
+          pointerId: e.pointerId,
+          mode: 'crop',
+          handle: hnd,
+          startPt: pt,
+          startRect: Object.assign({}, photoEditor.crop.rect)
+        };
+      } else if (photoEditor.tool === 'brush') {
+        photoEditor.liveOp = {
+          type: 'brush',
+          color: photoEditor.color,
+          width: getPeBrushWidth(photoEditor.brushSizeIdx, photoEditor.baseCanvas),
+          points: [{x: pt.x, y: pt.y}]
+        };
+        photoEditor.drag = {pointerId: e.pointerId, mode: 'brush'};
+        renderPeCanvas();
+      } else if (photoEditor.tool === 'mosaic') {
+        photoEditor.liveOp = {
+          type: 'mosaic',
+          granularity: photoEditor.mosaicGranularity,
+          width: getPeMosaicBrushWidth(photoEditor.mosaicSizeIdx, photoEditor.baseCanvas),
+          points: [{x: pt.x, y: pt.y}]
+        };
+        photoEditor.drag = {pointerId: e.pointerId, mode: 'mosaic'};
+        renderPeCanvas();
+      } else if (photoEditor.tool === 'shape') {
+        photoEditor.liveOp = {
+          type: photoEditor.shapeKind === 'rect' ? 'rect' : 'arrow',
+          color: photoEditor.color,
+          width: getPeBrushWidth(photoEditor.shapeSizeIdx, photoEditor.baseCanvas),
+          x1: pt.x, y1: pt.y, x2: pt.x, y2: pt.y
+        };
+        photoEditor.drag = {pointerId: e.pointerId, mode: 'shape'};
+        renderPeCanvas();
+      } else if (photoEditor.tool === 'text') {
+        var hit = hitTestPeText(pt);
+        if (!hit) {
+          if (photoEditor.selectedTextId) {
+            photoEditor.selectedTextId = null;
+            renderPeSubbar();
+            renderPeCanvas();
+          }
+          return;
+        }
+        if (hit.part === 'delete') {
+          var idx = photoEditor.ops.indexOf(hit.op);
+          if (idx >= 0) {
+            pushPeUndo({kind: 'ops-snapshot', prevOps: clonePeOps(photoEditor.ops), prevRestored: photoEditor.restoredToOrig});
+            photoEditor.ops.splice(idx, 1);
+            photoEditor.selectedTextId = null;
+            renderPeSubbar();
+            renderPeCanvas();
+          }
+          return;
+        }
+        photoEditor.selectedTextId = hit.op.id;
+        renderPeSubbar();
+        renderPeCanvas();
+        if (hit.part === 'scale') {
+          photoEditor.drag = {
+            pointerId: e.pointerId,
+            mode: 'text-scale',
+            targetOp: hit.op,
+            startDist: Math.max(12, Math.hypot(pt.x - hit.op.x, pt.y - hit.op.y)),
+            origScale: hit.op.scale || 1,
+            moved: false,
+            snapshotOps: null
+          };
+        } else {
+          photoEditor.drag = {
+            pointerId: e.pointerId,
+            mode: 'text-move',
+            targetOp: hit.op,
+            startPt: pt,
+            origX: hit.op.x,
+            origY: hit.op.y,
+            moved: false,
+            snapshotOps: null
+          };
+        }
+      }
+      if (photoEditor.drag) {
+        try { peCanvas.setPointerCapture(e.pointerId); } catch (er) {}
+        window.addEventListener('pointermove', onPePointerMove);
+        window.addEventListener('pointerup', onPePointerUp);
+        window.addEventListener('pointercancel', onPePointerUp);
+      }
+    });
+  }
+
+  async function openPhotoEditor(mediaIdx) {
+    if (!postDraft || postDraft.submitting || !peOverlay) return;
+    var item = postDraft.media[mediaIdx];
+    if (!item || item.kind !== 'image' || !item.file) return;
+    var openSeq = ++peOpenSeq;
+    try {
+      var baseCanvas = await decodeFileToBaseCanvas(item.file, item.url);
+      if (openSeq !== peOpenSeq || !postDraft || postDraft.media.indexOf(item) === -1) {
+        releaseCanvas(baseCanvas);
+        return;
+      }
+      if (photoEditor) closePhotoEditor();
+      photoEditor = {
+        mediaItem: item,
+        baseCanvas: baseCanvas,
+        mosaicCache: {coarse: null, fine: null},
+        ops: [],
+        liveOp: null,
+        undoStack: [],
+        hasEvictedHistory: false,
+        dirty: false,
+        restoredToOrig: false,
+        resetting: false,
+        tool: 'brush',
+        prevTool: 'brush',
+        color: '#fa5151',
+        brushSizeIdx: 1,
+        mosaicGranularity: 'coarse',
+        mosaicSizeIdx: 1,
+        shapeKind: 'arrow',
+        shapeSizeIdx: 1,
+        selectedTextId: null,
+        textBgMode: 'translucent',
+        textColor: '#ffffff',
+        lastTextTapId: '',
+        lastTextTapAt: 0,
+        crop: null,
+        drag: null,
+        saving: false
+      };
+      peOverlay.hidden = false;
+      syncPeTopbar();
+      renderPeDock();
+      renderPeSubbar();
+      renderPeCanvas();
+      syncOverlayBackButton();
+    } catch (e) {
+      if (openSeq === peOpenSeq) showToast('图片无法打开编辑');
+    }
+  }
+
+  function closePhotoEditor() {
+    ++peOpenSeq;
+    if (peTextModal && !peTextModal.hidden) closePeTextModal();
+    if (photoEditor) {
+      if (photoEditor.drag) {
+        window.removeEventListener('pointermove', onPePointerMove);
+        window.removeEventListener('pointerup', onPePointerUp);
+        window.removeEventListener('pointercancel', onPePointerUp);
+      }
+      releaseCanvas(photoEditor.baseCanvas);
+      if (photoEditor.crop) {
+        releaseCanvas(photoEditor.crop.origBaked);
+        if (photoEditor.crop.workCanvas !== photoEditor.crop.origBaked) {
+          releaseCanvas(photoEditor.crop.workCanvas);
+        }
+      }
+      for (var i = 0; i < photoEditor.undoStack.length; i++) {
+        if (photoEditor.undoStack[i] && photoEditor.undoStack[i].prevBase) {
+          releaseCanvas(photoEditor.undoStack[i].prevBase);
+        }
+      }
+    }
+    photoEditor = null;
+    if (peCanvas) {
+      releaseCanvas(peCanvas);
+      peCanvas.style.width = '';
+      peCanvas.style.height = '';
+    }
+    if (peDoneBtn) peDoneBtn.disabled = false;
+    if (peOverlay) peOverlay.hidden = true;
+    syncOverlayBackButton();
+  }
+
+  function requestClosePhotoEditor() {
+    if (!photoEditor || photoEditor.saving) return;
+    if (photoEditor.crop) {
+      exitPeCropMode(false);
+      return;
+    }
+    if (photoEditor.dirty) {
+      openDiscardPhotoEditSheet();
+    } else {
+      closePhotoEditor();
+    }
+  }
+
+  function finishPhotoEditor() {
+    if (!photoEditor || photoEditor.saving || photoEditor.resetting) return;
+    if (photoEditor.crop) exitPeCropMode(true);
+    var item = photoEditor.mediaItem;
+    if (!photoEditor.dirty) {
+      closePhotoEditor();
+      return;
+    }
+    if (!postDraft || postDraft.media.indexOf(item) === -1) {
+      closePhotoEditor();
+      return;
+    }
+    if (photoEditor.restoredToOrig && item.origFile) {
+      if (!item.edited && item.file === item.origFile && (item.status === 'done' || item.status === 'uploading')) {
+        closePhotoEditor();
+        if (!lb.hidden && lbDraftMode) closeLightbox();
+        return;
+      }
+      var oldUrl0 = item.url;
+      item.file = item.origFile;
+      item.edited = false;
+      item.url = URL.createObjectURL(item.origFile);
+      closePhotoEditor();
+      if (!lb.hidden && lbDraftMode) closeLightbox();
+      resetPostKey();
+      renderPostComposer();
+      if (oldUrl0) { try { URL.revokeObjectURL(oldUrl0); } catch (e) {} }
+      uploadMediaItem(item);
+      return;
+    }
+    var session = photoEditor;
+    session.saving = true;
+    syncPeTopbar();
+    var outCanvas = bakePeToCanvas(true);
+    var origName = (item.origFile && item.origFile.name) || (item.file && item.file.name) || 'photo.jpg';
+    var stem = String(origName).replace(/\.[^.]+$/, '') || 'photo';
+    var outName = stem + '_edited.jpg';
+    outCanvas.toBlob(function (blob) {
+      releaseCanvas(outCanvas);
+      if (photoEditor !== session) return;
+      session.saving = false;
+      syncPeTopbar();
+      if (!blob) {
+        showToast('图片导出失败');
+        return;
+      }
+      var nextFile = blob;
+      try {
+        if (typeof File === 'function') {
+          nextFile = new File([blob], outName, {type: 'image/jpeg'});
+        } else {
+          nextFile.name = outName;
+        }
+      } catch (e) {
+        try { nextFile.name = outName; } catch (er) {}
+      }
+      var oldUrl = item.url;
+      item.file = nextFile;
+      item.edited = true;
+      item.url = URL.createObjectURL(nextFile);
+      closePhotoEditor();
+      if (!lb.hidden && lbDraftMode) closeLightbox();
+      resetPostKey();
+      renderPostComposer();
+      if (oldUrl) { try { URL.revokeObjectURL(oldUrl); } catch (e) {} }
+      uploadMediaItem(item);
+    }, 'image/jpeg', 0.92);
+  }
+
+  if (peCancelBtn) peCancelBtn.addEventListener('click', requestClosePhotoEditor);
+  if (peUndoBtn) peUndoBtn.addEventListener('click', peUndo);
+  if (peResetBtn) peResetBtn.addEventListener('click', peResetToOriginal);
+  if (peDoneBtn) peDoneBtn.addEventListener('click', finishPhotoEditor);
+  if (peCropCancelBtn) peCropCancelBtn.addEventListener('click', function () { exitPeCropMode(false); });
+  if (peCropRotateBtn) peCropRotateBtn.addEventListener('click', rotatePeCrop90);
+  if (peCropResetBtn) peCropResetBtn.addEventListener('click', function () {
+    if (!photoEditor || !photoEditor.crop) return;
+    photoEditor.crop.workCanvas = photoEditor.crop.origBaked;
+    photoEditor.crop.ratio = 0;
+    photoEditor.crop.rect = {x: 0, y: 0, w: photoEditor.crop.origBaked.width, h: photoEditor.crop.origBaked.height};
+    renderPeSubbar();
+    renderPeCanvas();
+  });
+  if (peCropApplyBtn) peCropApplyBtn.addEventListener('click', function () { exitPeCropMode(true); });
+  if (peTextCancelBtn) peTextCancelBtn.addEventListener('click', closePeTextModal);
+  if (peTextDoneBtn) peTextDoneBtn.addEventListener('click', commitPeTextModal);
 
   function renderPostComposer() {
     if (!postDraft) return;
@@ -6879,19 +8951,25 @@
         var canReorder = !postDraft.submitting && postDraft.media.length > 1;
         postDraft.media.forEach(function (it, idx) {
           var tile = document.createElement('div');
-          tile.className = 'post-photo-tile';
+          tile.className = 'post-photo-tile clickable';
           tile.setAttribute('data-idx', String(idx));
           var img = document.createElement('img');
           img.src = it.url;
           img.draggable = false;
           img.alt = '待发表图片 ' + (idx + 1);
           tile.appendChild(img);
+          if (it.edited) {
+            var eb = document.createElement('span');
+            eb.className = 'post-media-edited';
+            eb.textContent = '已编辑';
+            tile.appendChild(eb);
+          }
           if (it.status !== 'done') {
             var st = document.createElement('div');
             st.className = 'post-media-status' + (it.status === 'error' ? ' err' : '');
             st.textContent = it.status === 'error' ? '点此重试' : '上传中…';
             if (it.status === 'error') {
-              st.addEventListener('click', function () { uploadMediaItem(it); });
+              st.addEventListener('click', function (ev) { ev.stopPropagation(); uploadMediaItem(it); });
             }
             tile.appendChild(st);
           }
@@ -6900,8 +8978,11 @@
           del.className = 'post-media-del';
           del.setAttribute('aria-label', '移除图片');
           del.textContent = '×';
-          del.addEventListener('click', function () {
+          del.addEventListener('click', function (ev) {
+            ev.stopPropagation();
             if (postDraft.submitting) return;
+            if (it.abortCtrl) { try { it.abortCtrl.abort(); } catch (er) {} it.abortCtrl = null; }
+            it.uploadSeq = (it.uploadSeq || 0) + 1;
             if (it.url) { try { URL.revokeObjectURL(it.url); } catch (e) {} }
             var curIdx = postDraft.media.indexOf(it);
             if (curIdx >= 0) postDraft.media.splice(curIdx, 1);
@@ -6911,6 +8992,13 @@
           });
           tile.appendChild(del);
           if (canReorder) bindPhotoTileReorder(tile, grid, it);
+          tile.addEventListener('click', function (ev) {
+            if (postDraft.submitting) return;
+            if (Date.now() < photoDragSuppressClickUntil) return;
+            if (ev.target && ev.target.closest && ev.target.closest('.post-media-del, .post-media-status.err')) return;
+            var curIdx = postDraft.media.indexOf(it);
+            if (curIdx >= 0) openDraftPhotoLightbox(curIdx);
+          });
           grid.appendChild(tile);
         });
         if (postDraft.media.length < 9) {
@@ -6927,10 +9015,12 @@
           grid.appendChild(addBtn);
         }
         postMediaArea.appendChild(grid);
-        if (postDraft.media.length > 1) {
+        if (postDraft.media.length > 0) {
           var hint = document.createElement('div');
           hint.className = 'post-photo-hint';
-          hint.textContent = '长按或拖动图片可调整顺序';
+          hint.textContent = postDraft.media.length > 1
+            ? '点击图片可预览或编辑，长按或拖动图片可调整顺序'
+            : '点击图片可预览或编辑';
           postMediaArea.appendChild(hint);
         }
       }

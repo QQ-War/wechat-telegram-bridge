@@ -2881,6 +2881,7 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
         import re
         import shutil
         import subprocess
+        from bridge.web import load_text
         from bridge.core import _event_session_key
         from bridge.web import load_text
 
@@ -3192,7 +3193,8 @@ function bootMoments(momentsJs, prevUrl) {
     removeItem(k) { storageMap.delete(k); },
   };
   const hiddenMasks = new Set([
-    'lightbox', 'composerMask', 'sheetMask', 'postOverlay', 'audOverlay',
+    'lightbox', 'lbDraftBar', 'photoEditorOverlay', 'photoEditorTextModal',
+    'composerMask', 'sheetMask', 'postOverlay', 'audOverlay',
     'cameraSheetMask', 'coverSheetMask', 'coverCropMask', 'backBtn',
     'noticesBtn', 'postBtn', 'feedPillWrap', 'noticePillWrap', 'toast',
   ]);
@@ -3316,6 +3318,574 @@ console.log('OK');
         )
         self.assertEqual(res.returncode, 0, f"Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
         self.assertIn("OK", res.stdout)
+
+    def test_moments_draft_photo_preview_and_editor_in_node(self):
+        """TDD behavioral suite: composer tap-to-preview, drag separation, 5 editor tools, undo/reset, uploadSeq race guard, back-stack."""
+        import re
+        import shutil
+        import subprocess
+        from bridge.web import load_text
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        html_src = load_text("moments.html")
+        # Template invariants
+        self.assertNotIn("backdrop-filter", html_src)
+        self.assertNotIn(".src !== ", html_src)
+        for needle in (
+            'id="lbDraftBar"',
+            'id="lbDraftEditBtn"',
+            'id="lbDraftDelBtn"',
+            'id="photoEditorOverlay"',
+            'id="photoEditorTextModal"',
+            'id="peCanvas"',
+            "长按或拖动图片可调整顺序",
+        ):
+            self.assertIn(needle, html_src)
+
+        scripts = re.findall(r'<script nonce="__NONCE__">([\s\S]*?)</script>', html_src)
+        self.assertGreaterEqual(len(scripts), 2)
+        moments_js = scripts[-1].replace("__CFG__", json.dumps({
+            "base": "/wxcall",
+            "eid": "feed",
+            "sig": "sig1",
+            "initialAuthor": "",
+            "initialMomentId": "",
+            "initialShareDraft": "",
+            "maxUploadMb": 25,
+        }))
+
+        harness = r"""
+const assert = require('assert');
+const vm = require('vm');
+
+function makeClassList(el) {
+  const s = new Set();
+  const api = {
+    add(...xs) { xs.forEach(x => { if (x) s.add(x); }); el._syncClassName(); },
+    remove(...xs) { xs.forEach(x => s.delete(x)); el._syncClassName(); },
+    contains(x) { return s.has(x); },
+    toggle(x, f) {
+      if (f === undefined) {
+        if (s.has(x)) { s.delete(x); el._syncClassName(); return false; }
+        s.add(x); el._syncClassName(); return true;
+      }
+      if (f) s.add(x); else s.delete(x);
+      el._syncClassName();
+      return !!f;
+    },
+    _setFromStr(str) {
+      s.clear();
+      String(str || '').split(/\s+/).filter(Boolean).forEach(x => s.add(x));
+    },
+    _toStr() { return Array.from(s).join(' '); },
+  };
+  return api;
+}
+
+function makeCanvasCtx() {
+  const ops = [];
+  return {
+    ops,
+    imageSmoothingEnabled: true,
+    fillStyle: '',
+    strokeStyle: '',
+    lineWidth: 1,
+    lineCap: 'butt',
+    lineJoin: 'miter',
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    save() { ops.push('save'); },
+    restore() { ops.push('restore'); },
+    beginPath() { ops.push('beginPath'); },
+    closePath() { ops.push('closePath'); },
+    moveTo(x, y) { ops.push(['moveTo', x, y]); },
+    lineTo(x, y) { ops.push(['lineTo', x, y]); },
+    quadraticCurveTo(cx, cy, x, y) { ops.push(['q', cx, cy, x, y]); },
+    arc() {},
+    rect() {},
+    roundRect() {},
+    fill() { ops.push('fill'); },
+    stroke() { ops.push('stroke'); },
+    fillRect(x, y, w, h) { ops.push(['fillRect', x, y, w, h]); },
+    strokeRect(x, y, w, h) { ops.push(['strokeRect', x, y, w, h]); },
+    clearRect() {},
+    drawImage() { ops.push('drawImage'); },
+    translate() {},
+    rotate() {},
+    scale() {},
+    clip() {},
+    setLineDash() {},
+    fillText(t) { ops.push(['fillText', t]); },
+    strokeText(t) { ops.push(['strokeText', t]); },
+    measureText(t) { return {width: String(t || '').length * 16}; },
+    createPattern() { return {__pattern: true}; },
+  };
+}
+
+function matchSelector(el, sel) {
+  if (!el || !sel) return false;
+  return sel.split(',').some(part => {
+    const p = part.trim();
+    if (!p) return false;
+    if (p.startsWith('#')) return el.id === p.slice(1);
+    const attrM = p.match(/^\[([a-zA-Z0-9_-]+)="([^"]*)"\]$/);
+    if (attrM) return el.getAttribute(attrM[1]) === attrM[2];
+    if (p.startsWith('.')) {
+      const classes = p.slice(1).split('.');
+      return classes.every(c => el.classList.contains(c));
+    }
+    return el.tagName === p.toUpperCase();
+  });
+}
+
+function makeEl(tag, id) {
+  const listeners = {};
+  const attrs = {};
+  let _className = '';
+  let _innerHTML = '';
+  let _src = '';
+  const el = {
+    tagName: (tag || 'div').toUpperCase(),
+    id: id || '',
+    hidden: false,
+    disabled: false,
+    value: '',
+    style: {},
+    dataset: {},
+    children: [],
+    parentNode: null,
+    textContent: '',
+    files: [],
+    width: 400,
+    height: 300,
+    naturalWidth: 800,
+    naturalHeight: 600,
+    offsetWidth: 360,
+    offsetHeight: 270,
+    offsetLeft: 0,
+    offsetTop: 0,
+    complete: true,
+    _syncClassName() { _className = el.classList._toStr(); },
+    get className() { return _className; },
+    set className(v) { _className = String(v || ''); el.classList._setFromStr(_className); },
+    get innerHTML() { return _innerHTML; },
+    set innerHTML(v) { _innerHTML = String(v || ''); if (!_innerHTML) el.children = []; },
+    get src() { return _src; },
+    set src(v) {
+      _src = String(v || '');
+      if (_src && typeof el.onload === 'function') {
+        const cb = el.onload;
+        Promise.resolve().then(() => cb());
+      }
+    },
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] !== undefined ? attrs[k] : null; },
+    removeAttribute(k) { delete attrs[k]; if (k === 'src') _src = ''; },
+    addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+    removeEventListener(type, fn) {
+      if (!listeners[type]) return;
+      listeners[type] = listeners[type].filter(f => f !== fn);
+    },
+    appendChild(c) { if (c) { c.parentNode = this; this.children.push(c); } return c; },
+    removeChild(c) { const i = this.children.indexOf(c); if (i >= 0) { this.children.splice(i, 1); c.parentNode = null; } return c; },
+    insertBefore(c, ref) {
+      if (!c) return c;
+      if (c.parentNode) c.parentNode.removeChild(c);
+      const idx = ref ? this.children.indexOf(ref) : -1;
+      c.parentNode = this;
+      if (idx >= 0) this.children.splice(idx, 0, c);
+      else this.children.push(c);
+      return c;
+    },
+    querySelector(sel) {
+      const all = this.querySelectorAll(sel);
+      return all.length ? all[0] : null;
+    },
+    querySelectorAll(sel) {
+      const out = [];
+      function walk(node) {
+        for (const ch of (node.children || [])) {
+          if (matchSelector(ch, sel)) out.push(ch);
+          walk(ch);
+        }
+      }
+      walk(this);
+      return out;
+    },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchSelector(cur, sel)) return cur;
+        cur = cur.parentNode;
+      }
+      return null;
+    },
+    setPointerCapture() {},
+    releasePointerCapture() {},
+    focus() {},
+    blur() {},
+    click() { el.dispatchEvent('click', {target: el, preventDefault() {}, stopPropagation() {}}); },
+    getBoundingClientRect() { return {top: 100, left: 20, width: 360, height: 270, bottom: 370, right: 380}; },
+    getContext() { if (!el._ctx) el._ctx = makeCanvasCtx(); return el._ctx; },
+    toBlob(cb, mime) {
+      const blob = {type: mime || 'image/jpeg', size: 1234, name: 'edited.jpg', _editedBlob: true};
+      cb(blob);
+    },
+    dispatchEvent(type, ev) {
+      const e = Object.assign({type, target: el, preventDefault() {}, stopPropagation() {}}, ev || {});
+      (listeners[type] || []).slice().forEach(fn => fn(e));
+    },
+  };
+  el.classList = makeClassList(el);
+  return el;
+}
+
+class MockImage {
+  constructor() {
+    this.naturalWidth = 800;
+    this.naturalHeight = 600;
+    this.width = 800;
+    this.height = 600;
+    this.complete = true;
+    this._src = '';
+  }
+  get src() { return this._src; }
+  set src(v) {
+    this._src = String(v || '');
+    if (this._src && typeof this.onload === 'function') {
+      const cb = this.onload;
+      Promise.resolve().then(() => cb());
+    }
+  }
+  decode() { return Promise.resolve(); }
+}
+
+class MockAbortController {
+  constructor() { this.signal = {aborted: false}; }
+  abort() { this.signal.aborted = true; }
+}
+
+class MockFile {
+  constructor(parts, name, opts) {
+    this.parts = parts;
+    this.name = name || 'photo.jpg';
+    this.type = (opts && opts.type) || 'image/jpeg';
+    this.size = 1024;
+  }
+}
+
+async function runTests() {
+  const byId = new Map();
+  const winListeners = {};
+  const docListeners = {};
+  const uploadCalls = [];
+  const createdUrls = [];
+  const revokedUrls = [];
+  let urlSeq = 0;
+
+  const hiddenMasks = new Set([
+    'lightbox', 'lbDraftBar', 'photoEditorOverlay', 'photoEditorTextModal',
+    'composerMask', 'sheetMask', 'postOverlay', 'audOverlay',
+    'cameraSheetMask', 'coverSheetMask', 'coverCropMask', 'backBtn',
+    'noticesBtn', 'postBtn', 'feedPillWrap', 'noticePillWrap', 'toast',
+  ]);
+  function getEl(id) {
+    if (!byId.has(id)) {
+      const tag = id === 'peCanvas' ? 'canvas' : (id === 'lbImg' ? 'img' : 'div');
+      const el = makeEl(tag, id);
+      if (hiddenMasks.has(id)) el.hidden = true;
+      byId.set(id, el);
+    }
+    return byId.get(id);
+  }
+  const appShell = makeEl('div', 'appShell');
+  const body = makeEl('body');
+  const doc = {
+    documentElement: makeEl('html'),
+    body,
+    hidden: false,
+    activeElement: null,
+    getElementById: getEl,
+    createElement(tag) { return makeEl(tag); },
+    createTextNode(t) { return {tagName: '#TEXT', textContent: String(t)}; },
+    createDocumentFragment() { return makeEl('fragment'); },
+    querySelector(sel) { return sel === '.app-shell' ? appShell : null; },
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) { (docListeners[type] = docListeners[type] || []).push(fn); },
+    removeEventListener() {},
+  };
+  const MockURL = {
+    createObjectURL(obj) {
+      const u = 'blob:mock/' + (++urlSeq);
+      createdUrls.push({url: u, obj});
+      return u;
+    },
+    revokeObjectURL(u) { revokedUrls.push(u); },
+  };
+  const ctx = {
+    console, URL: MockURL, URLSearchParams, Date, Math, JSON, Promise, Set, Map, Array, Object, RegExp, Error,
+    Number, String, Boolean, parseInt, parseFloat, decodeURIComponent, encodeURIComponent, isFinite,
+    Image: MockImage,
+    File: MockFile,
+    AbortController: MockAbortController,
+    setTimeout(fn) { return 1; },
+    clearTimeout() {},
+    setInterval() { return 1; },
+    clearInterval() {},
+    requestAnimationFrame(fn) { fn(); return 1; },
+    cancelAnimationFrame() {},
+    document: doc,
+    location: {origin: 'https://example.com', href: 'https://example.com/wxcall/moments/feed?sig=sig1', search: '?sig=sig1', hash: ''},
+    sessionStorage: {getItem() { return null; }, setItem() {}, removeItem() {}},
+    history: {length: 1, back() {}},
+    innerWidth: 390,
+    innerHeight: 844,
+    scrollY: 0,
+    scrollTo() {},
+    matchMedia() { return {matches: false}; },
+    navigator: {clipboard: null, userAgent: 'iPhone'},
+    parent: {postMessage() {}},
+    open() {},
+    addEventListener(type, fn) { (winListeners[type] = winListeners[type] || []).push(fn); },
+    removeEventListener(type, fn) {
+      if (!winListeners[type]) return;
+      winListeners[type] = winListeners[type].filter(f => f !== fn);
+    },
+    fetch: (url, opts) => {
+      if (String(url).includes('/upload?')) {
+        let resolveReq, rejectReq;
+        const p = new Promise((res, rej) => { resolveReq = res; rejectReq = rej; });
+        uploadCalls.push({url: String(url), opts: opts || {}, resolve: resolveReq, reject: rejectReq});
+        return p;
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ticket: 'mt1', posts: [], profile: {id: 'wxid_me', name: 'Me'}, next: null}),
+      });
+    },
+  };
+  ctx.window = ctx;
+  vm.createContext(ctx);
+  vm.runInContext(__MOMENTS_JS__, ctx);
+
+  // 1) Pick 2 photos via album input -> opens post composer & starts 2 uploads
+  const f1 = new MockFile(['img1'], 'cafe.jpg', {type: 'image/jpeg'});
+  const f2 = new MockFile(['img2'], 'sunset.png', {type: 'image/png'});
+  const fileAlbumInput = getEl('fileAlbumInput');
+  fileAlbumInput.files = [f1, f2];
+  fileAlbumInput.dispatchEvent('change');
+
+  assert.strictEqual(getEl('postOverlay').hidden, false, 'Composer should open after selecting photos');
+  assert.strictEqual(uploadCalls.length, 2, 'Two initial uploads should start');
+
+  const grid = getEl('postMediaArea').querySelector('.post-photo-grid');
+  assert(grid, 'Photo grid should exist');
+  const tiles = grid.querySelectorAll('.post-photo-tile');
+  assert.strictEqual(tiles.length, 2, 'Two photo tiles should render');
+
+  // 2) Multi-photo drag suppresses click (no Lightbox), whereas short tap + click opens Lightbox without pointerup ghost-click
+  tiles[0].offsetLeft = 0; tiles[0].offsetWidth = 100;
+  tiles[1].offsetLeft = 110; tiles[1].offsetWidth = 100;
+  tiles[0].dispatchEvent('pointerdown', {pointerId: 9, pointerType: 'touch', button: 0, clientX: 50, clientY: 120});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 9, clientX: 70, clientY: 120}));
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 9, clientX: 70, clientY: 120}));
+  tiles[0].click();
+  assert.strictEqual(getEl('lightbox').hidden, true, 'Drag-reorder must suppress synthetic click and NOT open Lightbox');
+
+  // Advance clock past 450ms suppression window for a real tap
+  const origNow = Date.now;
+  let fakeNow = origNow() + 1000;
+  Date.now = () => fakeNow;
+
+  const tilesAfterDrag = getEl('postMediaArea').querySelectorAll('.post-photo-tile');
+  tilesAfterDrag[0].dispatchEvent('pointerdown', {pointerId: 1, pointerType: 'touch', button: 0, clientX: 50, clientY: 120});
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 1, clientX: 52, clientY: 121}));
+  assert.strictEqual(getEl('lightbox').hidden, true, 'Lightbox must not open synchronously during pointerup (prevents iOS ghost-click)');
+  tilesAfterDrag[0].click();
+
+  assert.strictEqual(getEl('lightbox').hidden, false, 'Tap + click on photo tile should open Lightbox');
+  assert.strictEqual(getEl('lbDraftBar').hidden, false, 'Draft bar should be visible in Lightbox');
+  assert.strictEqual(getEl('lbCounter').textContent, '1 / 2');
+
+  // 3) Click Edit button -> opens photo editor
+  getEl('lbDraftEditBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(getEl('photoEditorOverlay').hidden, false, 'Photo editor should open');
+
+  // 3a) pointercancel mid-stroke must NOT commit stroke or mark dirty
+  const peCanvas = getEl('peCanvas');
+  peCanvas.dispatchEvent('pointerdown', {pointerId: 99, pointerType: 'touch', button: 0, clientX: 60, clientY: 140});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 99, clientX: 120, clientY: 180}));
+  (winListeners.pointercancel || []).slice().forEach(fn => fn({type: 'pointercancel', pointerId: 99}));
+  assert.strictEqual(getEl('peUndoBtn').disabled, true, 'pointercancel must not commit brush stroke');
+
+  // 3b) Zero-change Done closes editor without starting a new upload
+  const uploadsBeforeNoop = uploadCalls.length;
+  getEl('peDoneBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(getEl('photoEditorOverlay').hidden, true, 'Zero-change Done closes editor');
+  assert.strictEqual(uploadCalls.length, uploadsBeforeNoop, 'Zero-change Done must NOT trigger re-upload');
+
+  // 4) Re-open editor on photo 1 while first upload is STILL in-flight
+  getEl('lbDraftEditBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  // Draw 22 strokes to exceed PE_MAX_UNDO (20), then undo all 20 -> dirty MUST remain true (hasEvictedHistory)
+  for (let s = 0; s < 22; s++) {
+    peCanvas.dispatchEvent('pointerdown', {pointerId: 100 + s, pointerType: 'mouse', button: 0, clientX: 50 + s, clientY: 140});
+    (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 100 + s, clientX: 80 + s, clientY: 160}));
+    (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 100 + s, clientX: 80 + s, clientY: 160}));
+  }
+  for (let u = 0; u < 20; u++) getEl('peUndoBtn').click();
+  assert.strictEqual(getEl('peUndoBtn').disabled, true, 'Undo stack empty after 20 undos');
+  assert.strictEqual(getEl('peResetBtn').disabled, false, 'Reset must stay enabled when evicted strokes remain on canvas');
+
+  // Draw one fresh stroke on top
+  peCanvas.dispatchEvent('pointerdown', {pointerId: 10, pointerType: 'mouse', button: 0, clientX: 60, clientY: 140});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 10, clientX: 160, clientY: 200}));
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 10, clientX: 160, clientY: 200}));
+
+  // Undo button should now be enabled
+  assert.strictEqual(getEl('peUndoBtn').disabled, false, 'Undo should be enabled after drawing stroke');
+
+  // 4b) Also exercise mosaic, shape (arrow + rect), text add, crop (1:1 + rotate 90° + apply), undo & reset-to-original
+  // Switch to mosaic and stroke
+  getEl('peDock').querySelector('[data-tool="mosaic"]').click();
+  peCanvas.dispatchEvent('pointerdown', {pointerId: 11, pointerType: 'mouse', button: 0, clientX: 70, clientY: 150});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 11, clientX: 150, clientY: 190}));
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 11, clientX: 150, clientY: 190}));
+
+  // Switch to shape (arrow) and drag
+  getEl('peDock').querySelector('[data-tool="shape"]').click();
+  peCanvas.dispatchEvent('pointerdown', {pointerId: 12, pointerType: 'mouse', button: 0, clientX: 80, clientY: 130});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 12, clientX: 190, clientY: 220}));
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 12, clientX: 190, clientY: 220}));
+
+  // Add text via modal
+  getEl('peDock').querySelector('[data-tool="text"]').click();
+  assert.strictEqual(getEl('photoEditorTextModal').hidden, false, 'Clicking text tool with no texts opens text modal');
+  getEl('peTextInput').value = '周末咖啡 ☕';
+  getEl('peTextDoneBtn').click();
+  assert.strictEqual(getEl('photoEditorTextModal').hidden, true, 'Committing text closes text modal');
+
+  // Enter crop mode -> select 1:1 -> rotate 90° -> apply crop -> verify canvas dimensions changed -> Undo restores 800x600
+  getEl('peDock').querySelector('[data-tool="crop"]').click();
+  assert.strictEqual(getEl('peTopBar').hidden, true, 'Main topbar hidden in crop mode');
+  assert.strictEqual(getEl('peCropBar').hidden, false, 'Crop action bar visible in crop mode');
+  const ratioButtons = getEl('peSubbar').querySelectorAll('.pe-ratio-pill');
+  const oneToOne = ratioButtons.find(b => b.textContent === '1:1');
+  assert(oneToOne, '1:1 ratio pill should exist');
+  oneToOne.click();
+  getEl('peCropRotateBtn').click();
+  getEl('peCropApplyBtn').click();
+  assert.strictEqual(getEl('peCropBar').hidden, true, 'Crop bar hidden after applying crop');
+  assert.strictEqual(peCanvas.width, peCanvas.height, '1:1 crop must produce square canvas');
+  assert.strictEqual(peCanvas.width, 600, '1:1 crop of 800x600 rotated to 600x800 should be 600x600');
+
+  // Undo crop restores 800x600 canvas
+  getEl('peUndoBtn').click();
+  assert.strictEqual(peCanvas.width, 800, 'Undo after crop restores original 800 width');
+  assert.strictEqual(peCanvas.height, 600, 'Undo after crop restores original 600 height');
+
+  // Verify 16:9 locked crop preserves 16:9 ratio even when shrunk to minimum via SE corner
+  getEl('peDock').querySelector('[data-tool="crop"]').click();
+  const ratio169 = getEl('peSubbar').querySelectorAll('.pe-ratio-pill').find(b => b.textContent === '16:9');
+  assert(ratio169, '16:9 ratio pill should exist');
+  ratio169.click();
+  // Drag SE corner way towards NW to hit minimum size
+  peCanvas.dispatchEvent('pointerdown', {pointerId: 50, pointerType: 'mouse', button: 0, clientX: 380, clientY: 336});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 50, clientX: 25, clientY: 110}));
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 50, clientX: 25, clientY: 110}));
+  getEl('peCropApplyBtn').click();
+  const ratioOut = peCanvas.width / peCanvas.height;
+  assert(Math.abs(ratioOut - (16 / 9)) < 0.08, 'Shrunk 16:9 crop must keep ~16:9 aspect ratio, got ' + ratioOut);
+  getEl('peUndoBtn').click();
+  assert.strictEqual(peCanvas.width, 800);
+
+  // Test Back/Esc priority AND window keydown guard: window Escape/ArrowRight must NOT close/switch Lightbox under editor/modal/sheet
+  getEl('peDock').querySelector('[data-tool="text"]').click();
+  const addTextPill = getEl('peSubbar').querySelector('.pe-pill-btn');
+  assert(addTextPill, 'Add text pill should exist in text subbar');
+  addTextPill.click();
+  assert.strictEqual(getEl('photoEditorTextModal').hidden, false, 'Add text pill opens text modal');
+  (docListeners.keydown || []).forEach(fn => fn({key: 'Escape', preventDefault() {}, stopPropagation() {}}));
+  (winListeners.keydown || []).forEach(fn => fn({key: 'Escape', preventDefault() {}}));
+  (winListeners.keydown || []).forEach(fn => fn({key: 'ArrowRight', preventDefault() {}}));
+  assert.strictEqual(getEl('photoEditorTextModal').hidden, true, 'First Esc closes text modal');
+  assert.strictEqual(getEl('photoEditorOverlay').hidden, false, 'Editor stays open after closing text modal');
+  assert.strictEqual(getEl('lightbox').hidden, false, 'window keydown Escape must NOT close Lightbox underneath editor');
+  assert.strictEqual(getEl('lbCounter').textContent, '1 / 2', 'window keydown ArrowRight must NOT switch Lightbox underneath editor');
+
+  (docListeners.keydown || []).forEach(fn => fn({key: 'Escape', preventDefault() {}, stopPropagation() {}}));
+  assert.strictEqual(getEl('sheetMask').hidden, false, 'Esc on dirty editor opens discard confirmation sheet');
+  (docListeners.keydown || []).forEach(fn => fn({key: 'Escape', preventDefault() {}, stopPropagation() {}}));
+  (winListeners.keydown || []).forEach(fn => fn({key: 'Escape', preventDefault() {}}));
+  assert.strictEqual(getEl('sheetMask').hidden, true, 'Esc closes discard sheet without closing editor');
+  assert.strictEqual(getEl('photoEditorOverlay').hidden, false, 'Editor still open after cancelling discard sheet');
+  assert.strictEqual(getEl('lightbox').hidden, false, 'Lightbox still open underneath editor');
+
+  // Now click Done -> exports edited image, closes BOTH editor AND lightbox (per approved post-save-target=composer),
+  // aborts stale upload 0, starts upload 3, and ignores late stale upload 0 resolution!
+  getEl('peDoneBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(getEl('photoEditorOverlay').hidden, true, 'Editor closes after Done');
+  assert.strictEqual(getEl('lightbox').hidden, true, 'Lightbox closes after Done (composer target)');
+  assert.strictEqual(uploadCalls.length, 3, 'Edited photo must trigger re-upload');
+  assert.strictEqual(uploadCalls[0].opts.signal.aborted, true, 'In-flight stale upload must be aborted');
+  const editedBadge = getEl('postMediaArea').querySelector('.post-media-edited');
+  assert(editedBadge, 'Edited badge should appear on edited tile');
+
+  // Resolve NEW upload (uploadCalls[2]) first, then resolve STALE upload (uploadCalls[0]) late
+  uploadCalls[2].resolve({ok: true, status: 200, json: async () => ({sourceId: 'src_edited_new', ticket: 'mt2'})});
+  uploadCalls[1].resolve({ok: true, status: 200, json: async () => ({sourceId: 'src_photo_2', ticket: 'mt2'})});
+  await new Promise(r => setTimeout(r, 0));
+  uploadCalls[0].resolve({ok: true, status: 200, json: async () => ({sourceId: 'src_stale_old', ticket: 'mt1'})});
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(getEl('postSubmitBtn').disabled, false, 'Submit button enabled once both active uploads finish');
+
+  // Verify reset-to-original on an UNEDITED photo (photo 2) does not redundantly re-upload
+  const refreshedTiles = getEl('postMediaArea').querySelectorAll('.post-photo-tile');
+  fakeNow += 1000;
+  refreshedTiles[1].click();
+  assert.strictEqual(getEl('lightbox').hidden, false, 'Second photo opens in Lightbox');
+  getEl('lbDraftEditBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  peCanvas.dispatchEvent('pointerdown', {pointerId: 77, pointerType: 'mouse', button: 0, clientX: 60, clientY: 140});
+  (winListeners.pointermove || []).slice().forEach(fn => fn({pointerId: 77, clientX: 140, clientY: 180}));
+  (winListeners.pointerup || []).slice().forEach(fn => fn({pointerId: 77, clientX: 140, clientY: 180}));
+  getEl('peResetBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  const uploadsBeforeOrigDone = uploadCalls.length;
+  getEl('peDoneBtn').click();
+  await new Promise(r => setTimeout(r, 0));
+  assert.strictEqual(uploadCalls.length, uploadsBeforeOrigDone, 'Resetting an unedited photo and tapping Done must not redundantly re-upload');
+
+  // Verify deleted photo from Lightbox works & cleans up draft
+  fakeNow += 1000;
+  getEl('postMediaArea').querySelectorAll('.post-photo-tile')[1].click();
+  assert.strictEqual(getEl('lightbox').hidden, false, 'Second photo re-opens in Lightbox');
+  getEl('lbDraftDelBtn').click();
+  assert.strictEqual(getEl('postMediaArea').querySelectorAll('.post-photo-tile').length, 1, 'Deleting in Lightbox removes photo from composer');
+  assert.strictEqual(getEl('lightbox').hidden, false, 'Lightbox stays open showing remaining photo');
+  getEl('lbDraftDelBtn').click();
+  assert.strictEqual(getEl('lightbox').hidden, true, 'Deleting last photo closes Lightbox');
+  Date.now = origNow;
+
+  console.log('EDITOR_OK');
+}
+
+runTests().catch(err => { console.error(err); process.exit(1); });
+""".replace("__MOMENTS_JS__", json.dumps(moments_js))
+
+        res = subprocess.run(
+            [node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, f"Editor Node harness failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+        self.assertIn("EDITOR_OK", res.stdout)
 
 
 if __name__ == "__main__":
