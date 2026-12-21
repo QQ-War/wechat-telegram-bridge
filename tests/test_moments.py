@@ -2905,7 +2905,6 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
         import re
         import shutil
         import subprocess
-        from bridge.web import load_text
         from bridge.core import _event_session_key
         from bridge.web import load_text
 
