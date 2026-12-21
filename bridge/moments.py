@@ -110,14 +110,21 @@ def _moment_api_error(e: WeChatError) -> str:
     return MOMENT_ERRORS.get(e.code) or MEDIA_REASONS.get(e.code) or e.code
 
 
+_LOCATION_SEP_RE = re.compile(r"\s*[·・•]\s*")
+
+
 def _format_location(loc: dict | None) -> str:
     if not isinstance(loc, dict):
         return ""
     parts: list[str] = []
     for key in ("city", "name", "address"):
-        val = str(loc.get(key) or "").strip()
-        if val and all(val != p and val not in p for p in parts):
-            parts.append(val)
+        raw = str(loc.get(key) or "").strip()
+        if not raw:
+            continue
+        for seg in _LOCATION_SEP_RE.split(raw):
+            val = seg.strip()
+            if val and all(val != p and val not in p for p in parts):
+                parts.append(val)
     return " · ".join(parts)
 
 

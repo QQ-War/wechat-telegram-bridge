@@ -542,6 +542,30 @@ class MomentsHiddenWithoutWebAppTests(unittest.IsolatedAsyncioTestCase):
 
     def test_location_dedup(self):
         self.assertEqual(_format_location({"city": "上海", "name": "上海外滩", "address": "上海"}), "上海 · 上海外滩")
+        self.assertEqual(
+            _format_location({
+                "city": "包头市",
+                "name": "包头市 · 包头大剧院 · 包头国际会展中心附近",
+                "address": "",
+            }),
+            "包头市 · 包头大剧院 · 包头国际会展中心附近",
+        )
+        self.assertEqual(
+            _format_location({
+                "city": "包头市",
+                "name": "包头市·包头大剧院",
+                "address": "包头国际会展中心附近",
+            }),
+            "包头市 · 包头大剧院 · 包头国际会展中心附近",
+        )
+        self.assertEqual(
+            _format_location({
+                "city": "包头市",
+                "name": "包头大剧院",
+                "address": "包头市·包头大剧院·包头国际会展中心附近",
+            }),
+            "包头市 · 包头大剧院 · 包头国际会展中心附近",
+        )
         self.assertEqual(_format_location(None), "")
 
     async def test_v44_moment_notice_pushed_without_web_app_no_button(self):
