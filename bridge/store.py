@@ -129,6 +129,21 @@ CREATE TABLE IF NOT EXISTS moment_notices (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS moment_notices_comment ON moment_notices (moment_id, comment_id);
+-- Durable outbox of WeChat -> Telegram events waiting to be retried after transient Telegram failures.
+CREATE TABLE IF NOT EXISTS tg_outbox (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key   TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    dedupe_key    TEXT NOT NULL DEFAULT '',
+    payload_json  TEXT NOT NULL,
+    created_at    REAL NOT NULL,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    next_retry_at REAL NOT NULL,
+    last_error    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS tg_outbox_session ON tg_outbox (session_key, id);
+CREATE INDEX IF NOT EXISTS tg_outbox_retry ON tg_outbox (next_retry_at, id);
+CREATE INDEX IF NOT EXISTS tg_outbox_dedupe ON tg_outbox (dedupe_key) WHERE dedupe_key != '';
 """
 
 
@@ -1104,3 +1119,188 @@ class Store:
             (cutoff,),
         ).fetchall()
         return [rec for r in rows if (rec := self._moment_notice_row(r)) is not None]
+
+    # --- Telegram delivery outbox (Issue #6) --------------------------------
+    _OUTBOX_DROP_STATS_KEY = "tg_outbox_drop_stats"
+
+    @staticmethod
+    def _outbox_row(row) -> dict | None:
+        if not row:
+            return None
+        try:
+            payload = json.loads(row[4])
+        except (TypeError, ValueError):
+            payload = {}
+        return {
+            "id": int(row[0]),
+            "session_key": str(row[1]),
+            "kind": str(row[2]),
+            "dedupe_key": str(row[3] or ""),
+            "payload": payload if isinstance(payload, dict) else {},
+            "created_at": float(row[5]),
+            "attempts": int(row[6]),
+            "next_retry_at": float(row[7]),
+            "last_error": str(row[8] or ""),
+        }
+
+    def _add_outbox_drop_stats(self, *, expired: int = 0, overflow: int = 0, now: float | None = None) -> None:
+        exp = max(0, int(expired))
+        ovf = max(0, int(overflow))
+        if exp <= 0 and ovf <= 0:
+            return
+        cur = self.get_outbox_drop_stats() or {"expired": 0, "overflow": 0, "since": float(time.time() if now is None else now)}
+        cur["expired"] = int(cur.get("expired", 0)) + exp
+        cur["overflow"] = int(cur.get("overflow", 0)) + ovf
+        if not cur.get("since"):
+            cur["since"] = float(time.time() if now is None else now)
+        self.set(self._OUTBOX_DROP_STATS_KEY, json.dumps(cur, separators=(",", ":")))
+
+    def get_outbox_drop_stats(self) -> dict | None:
+        raw = self.get(self._OUTBOX_DROP_STATS_KEY)
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        exp = max(0, int(data.get("expired") or 0))
+        ovf = max(0, int(data.get("overflow") or 0))
+        if exp <= 0 and ovf <= 0:
+            return None
+        return {"expired": exp, "overflow": ovf, "since": float(data.get("since") or 0.0)}
+
+    def clear_outbox_drop_stats(self) -> None:
+        self.db.execute("DELETE FROM kv WHERE key=?", (self._OUTBOX_DROP_STATS_KEY,))
+
+    def enqueue_outbox(
+        self,
+        session_key: str,
+        kind: str,
+        payload: dict,
+        *,
+        dedupe_key: str = "",
+        replace_on_dedupe: bool = False,
+        created_at: float | None = None,
+        next_retry_at: float | None = None,
+        last_error: str = "",
+        max_items: int = 2000,
+    ) -> tuple[int, int]:
+        now = float(time.time()) if created_at is None else float(created_at)
+        retry_at = now if next_retry_at is None else float(next_retry_at)
+        skey = str(session_key or kind or "default")
+        dk = str(dedupe_key or "").strip()
+        pjson = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        err_s = str(last_error or "")[:500]
+        limit = max(0, int(max_items))
+        with self._tx():
+            if dk:
+                existing = self.db.execute(
+                    "SELECT id FROM tg_outbox WHERE dedupe_key=? ORDER BY id ASC LIMIT 1",
+                    (dk,),
+                ).fetchone()
+                if existing is not None:
+                    eid = int(existing[0])
+                    if replace_on_dedupe:
+                        if err_s:
+                            self.db.execute(
+                                "UPDATE tg_outbox SET kind=?, payload_json=?, last_error=? WHERE id=?",
+                                (str(kind), pjson, err_s, eid),
+                            )
+                        else:
+                            self.db.execute(
+                                "UPDATE tg_outbox SET kind=?, payload_json=? WHERE id=?",
+                                (str(kind), pjson, eid),
+                            )
+                    return eid, 0
+            cur = self.db.execute(
+                "INSERT INTO tg_outbox(session_key, kind, dedupe_key, payload_json, created_at, attempts, next_retry_at, last_error) "
+                "VALUES(?, ?, ?, ?, ?, 0, ?, ?)",
+                (skey, str(kind), dk, pjson, now, retry_at, err_s),
+            )
+            row_id = int(cur.lastrowid)
+            overflow_dropped = 0
+            if limit > 0:
+                cnt_row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
+                total = int(cnt_row[0]) if cnt_row else 0
+                excess = total - limit
+                if excess > 0:
+                    del_cur = self.db.execute(
+                        "DELETE FROM tg_outbox WHERE id IN (SELECT id FROM tg_outbox ORDER BY id ASC LIMIT ?)",
+                        (excess,),
+                    )
+                    overflow_dropped = max(0, del_cur.rowcount)
+                    if overflow_dropped > 0:
+                        self._add_outbox_drop_stats(overflow=overflow_dropped, now=now)
+            return row_id, overflow_dropped
+
+    def outbox_sessions(self) -> set[str]:
+        rows = self.db.execute("SELECT DISTINCT session_key FROM tg_outbox").fetchall()
+        return {str(r[0]) for r in rows}
+
+    def outbox_has_session(self, session_key: str) -> bool:
+        row = self.db.execute(
+            "SELECT 1 FROM tg_outbox WHERE session_key=? LIMIT 1",
+            (str(session_key),),
+        ).fetchone()
+        return row is not None
+
+    def outbox_count(self) -> int:
+        row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
+        return int(row[0]) if row else 0
+
+    def outbox_due_heads(self, now: float, limit: int = 32) -> list[dict]:
+        rows = self.db.execute(
+            "SELECT o.id, o.session_key, o.kind, o.dedupe_key, o.payload_json, "
+            "       o.created_at, o.attempts, o.next_retry_at, o.last_error "
+            "FROM tg_outbox o "
+            "JOIN (SELECT session_key, MIN(id) AS min_id FROM tg_outbox GROUP BY session_key) h "
+            "  ON o.id = h.min_id "
+            "WHERE o.next_retry_at <= ? "
+            "ORDER BY o.id ASC "
+            "LIMIT ?",
+            (float(now), max(1, int(limit))),
+        ).fetchall()
+        return [rec for r in rows if (rec := self._outbox_row(r)) is not None]
+
+    def outbox_next_retry_at(self) -> float | None:
+        row = self.db.execute(
+            "SELECT MIN(o.next_retry_at) "
+            "FROM tg_outbox o "
+            "JOIN (SELECT session_key, MIN(id) AS min_id FROM tg_outbox GROUP BY session_key) h "
+            "  ON o.id = h.min_id",
+        ).fetchone()
+        if not row or row[0] is None:
+            return None
+        return float(row[0])
+
+    def outbox_complete(self, row_id: int) -> None:
+        self.db.execute("DELETE FROM tg_outbox WHERE id=?", (int(row_id),))
+
+    def outbox_reschedule(self, row_id: int, *, next_retry_at: float, last_error: str = "") -> None:
+        self.db.execute(
+            "UPDATE tg_outbox SET attempts = attempts + 1, next_retry_at = ?, last_error = ? WHERE id = ?",
+            (float(next_retry_at), str(last_error or "")[:500], int(row_id)),
+        )
+
+    def prune_outbox(self, now: float, *, max_age_seconds: float, max_items: int) -> tuple[int, int]:
+        cutoff = float(now) - max(0.0, float(max_age_seconds))
+        limit = max(0, int(max_items))
+        with self._tx():
+            exp_cur = self.db.execute("DELETE FROM tg_outbox WHERE created_at < ?", (cutoff,))
+            expired = max(0, exp_cur.rowcount)
+            overflow = 0
+            if limit > 0:
+                cnt_row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
+                total = int(cnt_row[0]) if cnt_row else 0
+                excess = total - limit
+                if excess > 0:
+                    ovf_cur = self.db.execute(
+                        "DELETE FROM tg_outbox WHERE id IN (SELECT id FROM tg_outbox ORDER BY id ASC LIMIT ?)",
+                        (excess,),
+                    )
+                    overflow = max(0, ovf_cur.rowcount)
+            if expired > 0 or overflow > 0:
+                self._add_outbox_drop_stats(expired=expired, overflow=overflow, now=now)
+        return expired, overflow

@@ -20,6 +20,7 @@ from bridge.outbox import (
     is_transient_tg_error,
     outbox_dedupe_spec,
 )
+from bridge.store import Store
 from bridge.wechat import WeChatClient, WeChatError
 
 
@@ -226,6 +227,119 @@ class Task1OriginTaggingTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(is_transient_tg_error(cm_wx.exception))
         finally:
             await wx.close()
+
+
+class Task2StoreOutboxTests(unittest.TestCase):
+    def test_enqueue_dedupe_head_of_line_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "bridge.db"
+            st = Store(db_path)
+            try:
+                # Session A: two messages in FIFO order; duplicate dedupe_key ignored
+                id1, drop1 = st.enqueue_outbox(
+                    "wxid_a", "message.committed", {"kind": "message.committed", "data": {"messageId": "m1"}},
+                    dedupe_key="msg:m1", created_at=100.0, next_retry_at=100.0,
+                )
+                id1_dup, _ = st.enqueue_outbox(
+                    "wxid_a", "message.committed", {"kind": "message.committed", "data": {"messageId": "m1", "x": 2}},
+                    dedupe_key="msg:m1", replace_on_dedupe=False, created_at=101.0, next_retry_at=101.0,
+                )
+                self.assertEqual(id1, id1_dup)
+                self.assertEqual(drop1, 0)
+
+                id2, _ = st.enqueue_outbox(
+                    "wxid_a", "message.committed", {"kind": "message.committed", "data": {"messageId": "m2"}},
+                    dedupe_key="msg:m2", created_at=102.0, next_retry_at=102.0,
+                )
+                # Session B: replace_on_dedupe updates payload in place while preserving original id
+                id_b1, _ = st.enqueue_outbox(
+                    "wxid_b", "contact.updated", {"kind": "contact.updated", "data": {"contactId": "wxid_b", "v": 1}},
+                    dedupe_key="contact:wxid_b", replace_on_dedupe=True, created_at=103.0, next_retry_at=103.0,
+                )
+                id_b2, _ = st.enqueue_outbox(
+                    "wxid_b", "contact.updated", {"kind": "contact.updated", "data": {"contactId": "wxid_b", "v": 2}},
+                    dedupe_key="contact:wxid_b", replace_on_dedupe=True, created_at=104.0, next_retry_at=104.0,
+                )
+                self.assertEqual(id_b1, id_b2)
+                self.assertEqual(st.outbox_sessions(), {"wxid_a", "wxid_b"})
+                self.assertTrue(st.outbox_has_session("wxid_a"))
+
+                # Head-of-line: only id1 for wxid_a and id_b1 for wxid_b are returned
+                heads = st.outbox_due_heads(now=105.0)
+                self.assertEqual([h["id"] for h in heads], [id1, id_b1])
+                self.assertEqual(heads[1]["payload"]["data"]["v"], 2)
+
+                # Rescheduling id1 into the future MUST block id2 in the same session, but NOT wxid_b
+                st.outbox_reschedule(id1, next_retry_at=200.0, last_error="FloodWait 95s")
+                heads_after = st.outbox_due_heads(now=150.0)
+                self.assertEqual([h["id"] for h in heads_after], [id_b1])
+                self.assertEqual(st.outbox_next_retry_at(), 103.0)
+
+                st.outbox_complete(id_b1)
+                self.assertFalse(st.outbox_has_session("wxid_b"))
+                self.assertEqual(st.outbox_next_retry_at(), 200.0)
+            finally:
+                st.close()
+
+            # Reopen SQLite (simulated process restart): pending rows & attempts survive
+            st2 = Store(db_path)
+            try:
+                self.assertEqual(st2.outbox_sessions(), {"wxid_a"})
+                heads2 = st2.outbox_due_heads(now=200.0)
+                self.assertEqual(len(heads2), 1)
+                self.assertEqual(heads2[0]["id"], id1)
+                self.assertEqual(heads2[0]["attempts"], 1)
+                self.assertIn("FloodWait", heads2[0]["last_error"])
+
+                # Completing id1 unlocks id2
+                st2.outbox_complete(id1)
+                heads3 = st2.outbox_due_heads(now=200.0)
+                self.assertEqual([h["id"] for h in heads3], [id2])
+                st2.outbox_complete(id2)
+                self.assertEqual(st2.outbox_sessions(), set())
+                self.assertIsNone(st2.outbox_next_retry_at())
+            finally:
+                st2.close()
+
+    def test_prune_ttl_overflow_and_persistent_drop_stats(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "bridge.db"
+            st = Store(db_path)
+            try:
+                # Enqueue 4 items with max_items=3 -> oldest 1 evicted immediately
+                ids = []
+                for i in range(4):
+                    rid, dropped = st.enqueue_outbox(
+                        f"s{i}", "message.committed", {"kind": "message.committed", "data": {"messageId": f"m{i}"}},
+                        dedupe_key=f"msg:m{i}", created_at=1000.0 + i * 10.0, next_retry_at=1000.0, max_items=3,
+                    )
+                    ids.append((rid, dropped))
+                self.assertEqual([d for _, d in ids], [0, 0, 0, 1])
+                self.assertEqual(st.outbox_sessions(), {"s1", "s2", "s3"})
+
+                # Now prune by TTL: at now=2000, max_age=985 -> s1 (1010 < 1015) expires, s2 (1020) and s3 (1030) stay
+                exp, ovf = st.prune_outbox(now=2000.0, max_age_seconds=985.0, max_items=3)
+                self.assertEqual((exp, ovf), (1, 0))
+                self.assertEqual(st.outbox_sessions(), {"s2", "s3"})
+
+                # Prune by smaller max_items=1 -> s2 evicted
+                exp2, ovf2 = st.prune_outbox(now=2000.0, max_age_seconds=985.0, max_items=1)
+                self.assertEqual((exp2, ovf2), (0, 1))
+                self.assertEqual(st.outbox_sessions(), {"s3"})
+            finally:
+                st.close()
+
+            # Drop stats persist across reopen until explicitly cleared
+            st2 = Store(db_path)
+            try:
+                stats = st2.get_outbox_drop_stats()
+                self.assertIsNotNone(stats)
+                self.assertEqual(stats["expired"], 1)
+                self.assertEqual(stats["overflow"], 2)
+                st2.clear_outbox_drop_stats()
+                self.assertIsNone(st2.get_outbox_drop_stats())
+            finally:
+                st2.close()
 
 
 if __name__ == "__main__":
