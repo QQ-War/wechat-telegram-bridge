@@ -8,6 +8,7 @@ import re
 import secrets
 import time
 from contextvars import ContextVar
+from datetime import datetime
 
 import httpx
 from telethon import Button, errors
@@ -68,6 +69,17 @@ _CALL_DURATION_RE = re.compile(
 _CALL_BACKOFF_RESET_UPTIME = 5.0
 _UNSET = object()
 _DEFER_CALL_CARD: ContextVar[bool] = ContextVar("bridge_defer_call_card", default=False)
+
+
+def _parse_call_timestamp(raw: object) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw) if raw > 0 else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return datetime.fromisoformat(raw.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
 
 
 def _call_record_duration_seconds(summary: dict) -> int | None:
@@ -590,6 +602,9 @@ class CallsMixin:
         entry["msg_owner"] = "user"
         entry["msg_id"] = sent_id if isinstance(sent_id, int) else None
         entry["_last_render"] = render_key
+        if isinstance(sent_id, int):
+            for wx_id, wx_srv in entry.get("_merged_wx_msgs") or ():
+                self.store.map_message(chat_id, "user", sent_id, entry["thread_id"], wx_id, wx_srv)
 
         if isinstance(old_bot_msg_id, int):
             try:
@@ -693,18 +708,22 @@ class CallsMixin:
         match: dict | None = None
         merged_elsewhere_duration = False
         for entry in reversed(list(self._active_calls.values())):
+            is_closing_tg_call = bool(entry.get("hungup_by_tg"))
             if (
                 entry.get("kind") != "direct"
                 or entry.get("thread_id") != thread_id
-                or not entry.get("terminal")
+                or not (entry.get("terminal") or is_closing_tg_call)
                 or not entry.get("chat_id")
                 or not entry.get("msg_id")
             ):
                 continue
             terminal_at = entry.get("terminal_at")
             if terminal_at is None:
-                continue
-            elapsed = now - terminal_at
+                if not is_closing_tg_call:
+                    continue
+                elapsed = 0.0
+            else:
+                elapsed = now - terminal_at
             entry_outgoing = entry.get("direction") == "outgoing"
 
             if entry.get("_record_merged"):
@@ -744,6 +763,14 @@ class CallsMixin:
             elif outcome in _UNCONNECTED_CALL_OUTCOMES:
                 if elapsed > _CALL_RECORD_MERGE_WINDOW_SECONDS:
                     continue
+            elif (
+                entry_outgoing
+                and is_outgoing
+                and ambiguous_outcome
+                and duration_seconds is None
+                and elapsed <= _CALL_RECORD_MERGE_WINDOW_SECONDS
+            ):
+                pass
             elif (
                 is_elsewhere_duration
                 and not entry_outgoing
@@ -792,6 +819,7 @@ class CallsMixin:
                 match["status_text"] = f"⚪ {_esc(detail)}"
                 await self._sync_call_msg(match)
         if msg.get("id"):
+            match.setdefault("_merged_wx_msgs", []).append((msg["id"], msg.get("serverId")))
             self.store.map_message(
                 match["chat_id"],
                 match.get("msg_owner") or "bot",
@@ -801,6 +829,99 @@ class CallsMixin:
                 msg.get("serverId"),
             )
         return True
+
+    async def _render_outgoing_call_record_card(self, thread: dict, msg: dict) -> str:
+        """Render a standalone outgoing WeChat call record (e.g. dialed on phone) as a call card."""
+        summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+        media = str(summary.get("media") or "").strip().lower()
+        if media == "video":
+            title = "📹 <b>微信视频通话</b>"
+        elif media == "voice":
+            title = "📞 <b>微信语音通话</b>"
+        else:
+            body_low = str(msg.get("body") or "").lower()
+            if "video" in body_low or "视频" in body_low:
+                title = "📹 <b>微信视频通话</b>"
+            elif "voice" in body_low or "语音" in body_low:
+                title = "📞 <b>微信语音通话</b>"
+            else:
+                title = "📞 <b>微信通话</b>"
+
+        callee_name = (
+            (await self._named_thread(thread)).get("displayName")
+            or thread.get("displayName")
+            or thread["id"]
+        )
+        outcome = str(summary.get("outcome") or "").strip()
+        display = str(summary.get("displayText") or "").strip()
+        dur_sec = _call_record_duration_seconds(summary)
+        dur_str = _format_duration(dur_sec) if dur_sec else ""
+        time_line = ""
+        if dur_sec is not None and dur_str:
+            status = "⚪ 通话已结束（手机端）"
+            ended_ts = _parse_call_timestamp(msg.get("createdAt"))
+            if ended_ts is not None and ended_ts > dur_sec:
+                started_ts = ended_ts - dur_sec
+                at = tghtml.tg_time(started_ts, time.strftime("%H:%M", time.localtime(started_ts)))
+                time_line = f"时长：<b>{dur_str}</b>（{at} 接通）"
+            else:
+                time_line = f"时长：<b>{dur_str}</b>"
+        elif outcome in ("connected", "ended"):
+            status = "⚪ 通话已结束（手机端）"
+        elif outcome == "canceled" or (outcome in ("", "unknown") and display == "已取消"):
+            status = "⚪ 已取消（手机端）"
+        else:
+            detail = _call_summary_detail(summary)
+            status = f"⚪ {_esc(detail)}" if detail else "⚪ 通话已结束（手机端）"
+
+        lines = [f"呼叫：<b>{_esc(callee_name)}</b>", f"状态：{status}"]
+        if time_line:
+            lines.append(time_line)
+        return _card(title, lines)
+
+    async def _send_outgoing_call_record_as_user(
+        self,
+        chat_id: int,
+        thread: dict,
+        prefix: str,
+        msg: dict,
+        reply_to: int | None,
+        silent: bool,
+    ) -> tuple[bool, list]:
+        """Post an outgoing phone-side WeChat call record right-aligned via `self.user`."""
+        user_client = getattr(self, "user", None)
+        if (
+            self.bot_only
+            or user_client is None
+            or not hasattr(user_client, "send_message")
+            or is_group_id(thread.get("id"))
+        ):
+            return False, []
+        summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+        outcome = str(summary.get("outcome") or "").strip()
+        if outcome in _INCOMING_ONLY_CALL_OUTCOMES:
+            return False, []
+
+        card = await self._render_outgoing_call_record_card(thread, msg)
+        text = f"{prefix}{card}" if prefix else card
+        top = self._topic_for(chat_id, thread["id"])
+        reply = reply_to if reply_to is not None else top
+        send_kw: dict = {"link_preview": False, "silent": silent}
+        if reply is not None:
+            send_kw["reply_to"] = reply
+        try:
+            sent = await self._send_as_user_guarded(
+                chat_id,
+                lambda: self._rich_call_msg(user_client.send_message, chat_id, text, **send_kw),
+                has_media=False,
+                html_text=text,
+            )
+            if sent is None:
+                return False, []
+            return True, [sent]
+        except Exception as e:
+            log.debug("Could not send outgoing call record via user client (%s); falling back to bot", e)
+            return False, []
 
     def _new_call_entry(self, call_id: str, *, kind: str, call_type: str, caller_id: str, caller_name: str,
                         thread_id: str, stage: str, revision: int, phase: str | None = None) -> dict:

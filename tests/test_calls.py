@@ -824,6 +824,228 @@ class CallBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.b.bot.sent), sent_before + 1)
         self.assertIn("对方已取消", card_can.text)
 
+    async def test_outgoing_unconnected_call_absorbs_empty_or_unknown_outcome_bubble(self):
+        self.daemon.add_thread("wxid_alice", "宝子")
+        self.b.store.link("wxid_alice", -600, "宝子")
+
+        # 1) Outgoing video call canceled in Telegram -> modern server VoIP bubble with outcome=None
+        # and displayText="已取消" is absorbed without forwarding a duplicate mobile message
+        entry1 = self.b._new_call_entry(
+            "call-out-can-1", kind="direct", call_type="video", caller_id="wxid_alice", caller_name="宝子",
+            thread_id="wxid_alice", stage="ringing", revision=2,
+        )
+        entry1.update(
+            direction="outgoing", chat_id=-600, msg_id=9911,
+            hungup_by_tg=True, status_text="📴 已在 Telegram 取消呼叫",
+        )
+        await self.b.handle_call_event({
+            "type": "call.state",
+            "call": {"callId": "call-out-can-1", "revision": 3, "kind": "direct", "callType": "video", "state": "ended"},
+        })
+        user_card1 = self.b.user.sent[-1]
+        self.assertIn("已在 Telegram 取消呼叫", user_card1.text)
+
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_out_can_none", "wxid_alice", "[Video call]\n已取消", type_=50, server="7301", direction="outgoing",
+            summary={"kind": "call", "media": "video", "outcome": None, "displayText": "已取消", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "40", "kind": "message.committed",
+            "data": {"messageId": "cr_out_can_none", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.bot.sent), bot_before)
+        self.assertEqual(len(self.b.user.sent), user_before)
+        self.assertIn("已在 Telegram 取消呼叫", user_card1.text)
+        self.assertTrue(self.b.store.seen_wx_msg("cr_out_can_none"))
+
+        # 2) Race: message.committed arrives after hungup_by_tg=True but BEFORE call.state(ended)
+        entry2 = self.b._new_call_entry(
+            "call-out-can-race", kind="direct", call_type="video", caller_id="wxid_alice", caller_name="宝子",
+            thread_id="wxid_alice", stage="ringing", revision=2,
+        )
+        entry2.update(
+            direction="outgoing", chat_id=-600, msg_id=9912,
+            hungup_by_tg=True, status_text="📴 已在 Telegram 取消呼叫",
+        )
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_out_can_race", "wxid_alice", "[Video call]\n已取消", type_=50, server="7302", direction="outgoing",
+            summary={"kind": "call", "media": "video", "outcome": "unknown", "displayText": "已取消", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "41", "kind": "message.committed",
+            "data": {"messageId": "cr_out_can_race", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.bot.sent), bot_before)
+        self.assertEqual(len(self.b.user.sent), user_before)
+        self.assertTrue(self.b.store.seen_wx_msg("cr_out_can_race"))
+
+        await self.b.handle_call_event({
+            "type": "call.state",
+            "call": {"callId": "call-out-can-race", "revision": 3, "kind": "direct", "callType": "video", "state": "ended"},
+        })
+        user_card2 = self.b.user.sent[-1]
+        self.assertEqual(len(self.b.user.sent), user_before + 1)
+        self.assertEqual(
+            self.b.store.tg_for_wx("wxid_alice", "cr_out_can_race", "7302", side="user", tg_chat=-600),
+            (-600, user_card2.id),
+        )
+
+        # 3) Peer-declined outgoing call with outcome=None upgrades the vague status on the user card in place
+        entry3 = self.b._new_call_entry(
+            "call-out-rej", kind="direct", call_type="voice", caller_id="wxid_alice", caller_name="宝子",
+            thread_id="wxid_alice", stage="ringing", revision=2,
+        )
+        entry3.update(direction="outgoing", chat_id=-600, msg_id=9913)
+        await self.b.handle_call_event({
+            "type": "call.state",
+            "call": {"callId": "call-out-rej", "revision": 3, "kind": "direct", "callType": "voice", "state": "ended"},
+        })
+        user_card3 = self.b.user.sent[-1]
+        self.assertIn("呼叫未接通", user_card3.text)
+
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_out_rej_none", "wxid_alice", "[Voice call]\n对方已拒绝", type_=50, server="7303", direction="outgoing",
+            summary={"kind": "call", "media": "voice", "outcome": None, "displayText": "对方已拒绝", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "42", "kind": "message.committed",
+            "data": {"messageId": "cr_out_rej_none", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.bot.sent), bot_before)
+        self.assertEqual(len(self.b.user.sent), user_before)
+        self.assertIn("⚪ 对方已拒绝", user_card3.text)
+
+        # 4) Canceled outgoing TG card does NOT swallow a later connected mobile call with positive duration
+        entry4 = self.b._new_call_entry(
+            "call-out-can-4", kind="direct", call_type="video", caller_id="wxid_alice", caller_name="宝子",
+            thread_id="wxid_alice", stage="ringing", revision=2,
+        )
+        entry4.update(
+            direction="outgoing", chat_id=-600, msg_id=9914,
+            hungup_by_tg=True, status_text="📴 已在 Telegram 取消呼叫",
+        )
+        await self.b.handle_call_event({
+            "type": "call.state",
+            "call": {"callId": "call-out-can-4", "revision": 3, "kind": "direct", "callType": "video", "state": "ended"},
+        })
+        user_before = len(self.b.user.sent)
+        bot_before = len(self.b.bot.sent)
+        self.daemon.add_message(
+            "cr_out_phone_dur", "wxid_alice", "[Video call]\n通话时长 00:15", type_=50, server="7304", direction="outgoing",
+            summary={"kind": "call", "media": "video", "outcome": None, "displayText": "通话时长 00:15", "durationSeconds": 15},
+        )
+        await self.b.handle_event({
+            "cursor": "43", "kind": "message.committed",
+            "data": {"messageId": "cr_out_phone_dur", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.user.sent) + len(self.b.bot.sent), user_before + bot_before + 1)
+
+    async def test_mobile_outgoing_call_record_sent_as_user_card(self):
+        self.daemon.add_thread("wxid_alice", "宝子")
+        self.b.store.link("wxid_alice", -600, "宝子")
+
+        # 1) Mobile-initiated video call ended with duration -> right-aligned user card matching TG call card
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_mob_vid", "wxid_alice", "[Video call]\n通话时长 27:35", type_=50, server="7401",
+            direction="outgoing", createdAt="2026-12-21T14:41:00Z",
+            summary={"kind": "call", "media": "video", "outcome": None, "displayText": "通话时长 27:35", "durationSeconds": 1655},
+        )
+        await self.b.handle_event({
+            "cursor": "50", "kind": "message.committed",
+            "data": {"messageId": "cr_mob_vid", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.bot.sent), bot_before)
+        self.assertEqual(len(self.b.user.sent), user_before + 1)
+        m1 = self.b.user.sent[-1]
+        self.assertEqual(m1.chat, -600)
+        self.assertIn("📹 <b>微信视频通话</b>", m1.text)
+        self.assertIn("呼叫：<b>宝子</b>", m1.text)
+        self.assertIn("状态：⚪ 通话已结束（手机端）", m1.text)
+        self.assertIn("时长：<b>27:35</b>", m1.text)
+        self.assertIn("接通）", m1.text)
+        self.assertEqual(
+            self.b.store.tg_for_wx("wxid_alice", "cr_mob_vid", "7401", side="user", tg_chat=-600),
+            (-600, m1.id),
+        )
+
+        # 2) Mobile-initiated canceled voice call -> right-aligned user card with canceled status and no duration
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_mob_can", "wxid_alice", "[Voice call]\n已取消", type_=50, server="7402",
+            direction="outgoing",
+            summary={"kind": "call", "media": "voice", "outcome": "canceled", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "51", "kind": "message.committed",
+            "data": {"messageId": "cr_mob_can", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.bot.sent), bot_before)
+        self.assertEqual(len(self.b.user.sent), user_before + 1)
+        m2 = self.b.user.sent[-1]
+        self.assertIn("📞 <b>微信语音通话</b>", m2.text)
+        self.assertIn("呼叫：<b>宝子</b>", m2.text)
+        self.assertIn("状态：⚪ 已取消（手机端）", m2.text)
+        self.assertNotIn("时长：", m2.text)
+
+        # 3) Mobile-initiated unanswered call -> right-aligned user card with peer status
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_mob_noans", "wxid_alice", "[Voice call]", type_=50, server="7403",
+            direction="outgoing",
+            summary={"kind": "call", "media": "voice", "outcome": "not_answered_by_peer", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "52", "kind": "message.committed",
+            "data": {"messageId": "cr_mob_noans", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.bot.sent), bot_before)
+        self.assertEqual(len(self.b.user.sent), user_before + 1)
+        self.assertIn("状态：⚪ 对方无应答", self.b.user.sent[-1].text)
+
+        # 4) Incoming-only outcome with direction="outgoing" (e.g. declined an incoming call on phone)
+        # stays on the bot/left side rather than being mislabeled as an outgoing "呼叫：" card
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_mob_inc_declined", "wxid_alice", "[Voice call]", type_=50, server="7404",
+            direction="outgoing",
+            summary={"kind": "call", "media": "voice", "outcome": "declined", "durationSeconds": None},
+        )
+        await self.b.handle_event({
+            "cursor": "53", "kind": "message.committed",
+            "data": {"messageId": "cr_mob_inc_declined", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.user.sent), user_before)
+        self.assertEqual(len(self.b.bot.sent), bot_before + 1)
+        self.assertIn("已拒绝", self.b.bot.sent[-1].text)
+
+        # 5) bot_only mode falls back to the bot/left message cleanly
+        self.b.bot_only = True
+        bot_before = len(self.b.bot.sent)
+        user_before = len(self.b.user.sent)
+        self.daemon.add_message(
+            "cr_mob_botonly", "wxid_alice", "[Video call]\n通话时长 01:05", type_=50, server="7405",
+            direction="outgoing",
+            summary={"kind": "call", "media": "video", "outcome": "connected", "durationSeconds": 65},
+        )
+        await self.b.handle_event({
+            "cursor": "54", "kind": "message.committed",
+            "data": {"messageId": "cr_mob_botonly", "threadId": "wxid_alice", "origin": "live", "direction": "outgoing"},
+        })
+        self.assertEqual(len(self.b.user.sent), user_before)
+        self.assertEqual(len(self.b.bot.sent), bot_before + 1)
+        self.assertIn("通话时长 1:05", self.b.bot.sent[-1].text)
+
     async def test_calls_websocket_handshake_ping_pong_and_commands(self):
         import base64
         import hashlib

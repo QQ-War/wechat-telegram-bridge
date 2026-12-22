@@ -2826,6 +2826,15 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 sent_as_user, sent = await self._send_outgoing_transfer_card_as_user(
                     chat, thread, prefix, msg, media, reply_to, silent,
                 )
+            elif (
+                outgoing
+                and is_call_record_message(msg)
+                and not is_group_id(thread["id"])
+                and not self.bot_only
+            ):
+                sent_as_user, sent = await self._send_outgoing_call_record_as_user(
+                    chat, thread, prefix, msg, reply_to, silent,
+                )
             else:
                 sent = []
             if not sent_as_user:
