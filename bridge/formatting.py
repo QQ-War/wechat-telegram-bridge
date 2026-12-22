@@ -215,7 +215,7 @@ HELP = (
     "• <code>/add</code> 微信号 [验证消息] — 按微信号添加微信好友\n"
     "• <code>/newgroup</code> 关键词 关键词 [| 群名] — 勾选好友新建微信群\n"
     "• <code>/syncnames</code> — 从微信重新同步全部好友资料与备注\n"
-    "• <code>/status</code> · <code>/wxlogin</code> — 查看运行状态 / 重新登录微信\n"
+    "• <code>/status</code> · <code>/wxlogin</code> · <code>/voip</code> — 运行状态 / 登录微信 / 原生 VoIP 小号\n"
     "• <code>/start</code> — 查看简介与当前连接概览\n\n"
     "<b>群内命令</b>（群内发 <code>/help</code> 也可查看）\n"
     "<blockquote expandable><b>资料与会话</b>\n"
@@ -299,7 +299,7 @@ TOPIC_HELP = (
     "• <code>/add</code> 微信号 [验证消息] — 按微信号添加微信好友\n"
     "• <code>/newgroup</code> 关键词 关键词 [| 群名] — 勾选好友新建微信群\n"
     "• <code>/syncnames</code> — 从微信重新同步全部好友资料与备注\n"
-    "• <code>/status</code> · <code>/wxlogin</code> — 查看运行状态 / 重新登录微信\n"
+    "• <code>/status</code> · <code>/wxlogin</code> · <code>/voip</code> — 运行状态 / 登录微信 / 原生 VoIP 小号\n"
     "• <code>/start</code> — 查看简介与当前连接概览\n\n"
     "<b>话题 / 独立群内命令</b>（群内发 <code>/help</code> 也可查看）\n"
     "<blockquote expandable><b>资料与会话</b>\n"
@@ -381,7 +381,7 @@ WEBAPP_HELP = (
     "• <code>/chats</code>（<code>/list</code>）[关键词] — 查看已连接的会话列表\n"
     "• <code>/link</code> [关键词] — 绑定现有 Telegram 群与微信会话\n"
     "• <code>/transfers</code> [in | out] — 处理待收/待退的微信转账\n"
-    "• <code>/status</code> · <code>/wxlogin</code> — 查看运行状态 / 重新登录微信\n"
+    "• <code>/status</code> · <code>/wxlogin</code> · <code>/voip</code> — 运行状态 / 登录微信 / 原生 VoIP 小号\n"
     "• <code>/start</code> — 查看简介与当前连接概览\n\n"
     "<b>群内命令</b>（群内发 <code>/help</code> 也可查看）\n"
     "<blockquote expandable><b>资料与面板</b>\n"
@@ -443,7 +443,7 @@ WEBAPP_TOPIC_HELP = (
     "• <code>/chats</code>（<code>/list</code>）[关键词] — 查看已连接的会话列表\n"
     "• <code>/link</code> 微信ID TG群ID — 把微信会话绑定到独立普通群\n"
     "• <code>/transfers</code> [in | out] — 处理待收/待退的微信转账\n"
-    "• <code>/status</code> · <code>/wxlogin</code> — 查看运行状态 / 重新登录微信\n"
+    "• <code>/status</code> · <code>/wxlogin</code> · <code>/voip</code> — 运行状态 / 登录微信 / 原生 VoIP 小号\n"
     "• <code>/start</code> — 查看简介与当前连接概览\n\n"
     "<b>话题 / 独立群内命令</b>（群内发 <code>/help</code> 也可查看）\n"
     "<blockquote expandable><b>资料与面板</b>\n"
@@ -611,6 +611,7 @@ PRIVATE_BOT_COMMANDS = [
     ("syncnames", "从微信重新同步好友备注"),
     ("status", "查看运行与微信在线状态"),
     ("wxlogin", "重新登录微信（手机确认或扫码）"),
+    ("voip", "管理原生 VoIP 话务桥接小号"),
     ("help", "查看使用指南"),
 ]
 
@@ -667,6 +668,7 @@ TOPIC_PRIVATE_BOT_COMMANDS = [
     ("syncnames", "从微信重新同步好友备注"),
     ("status", "查看运行与微信在线状态"),
     ("wxlogin", "重新登录微信（手机确认或扫码）"),
+    ("voip", "管理原生 VoIP 话务桥接小号"),
     ("help", "查看使用指南"),
 ]
 
@@ -718,6 +720,7 @@ WEBAPP_PRIVATE_BOT_COMMANDS = [
     ("link", "选择绑定微信会话与TG群"),
     ("status", "查看运行与微信在线状态"),
     ("wxlogin", "重新登录微信（手机确认或扫码）"),
+    ("voip", "管理原生 VoIP 话务桥接小号"),
     ("help", "查看使用指南"),
 ]
 
@@ -732,6 +735,7 @@ WEBAPP_TOPIC_PRIVATE_BOT_COMMANDS = [
     ("link", "绑定微信会话与独立TG群"),
     ("status", "查看运行与微信在线状态"),
     ("wxlogin", "重新登录微信（手机确认或扫码）"),
+    ("voip", "管理原生 VoIP 话务桥接小号"),
     ("help", "查看使用指南"),
 ]
 

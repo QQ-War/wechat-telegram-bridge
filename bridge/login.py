@@ -32,6 +32,30 @@ def qr_png(data: str) -> io.BytesIO:
     return buf
 
 
+def build_code_keypad_buttons(prefix: bytes, code_buf: str, *, cancel_data: bytes | None = None) -> list[list]:
+    """Build an inline 0-9 keypad for Telegram login codes (never sends digits as chat text)."""
+    submit = (
+        Button.inline("✅ 确认登录", prefix + b":k:submit")
+        if len(code_buf) >= 4
+        else Button.inline("⏳ 请输入验证码", prefix + b":k:noop")
+    )
+    bottom = [
+        Button.inline("🔄 重发", prefix + b":resend"),
+        Button.inline("📱 换号", prefix + b":phone"),
+        Button.inline("📷 扫码", prefix + b":qr"),
+    ]
+    if cancel_data is not None:
+        bottom.append(Button.inline("✖️ 取消", cancel_data))
+    return [
+        [Button.inline("1", prefix + b":k:1"), Button.inline("2", prefix + b":k:2"), Button.inline("3", prefix + b":k:3")],
+        [Button.inline("4", prefix + b":k:4"), Button.inline("5", prefix + b":k:5"), Button.inline("6", prefix + b":k:6")],
+        [Button.inline("7", prefix + b":k:7"), Button.inline("8", prefix + b":k:8"), Button.inline("9", prefix + b":k:9")],
+        [Button.inline("⌫ 退格", prefix + b":k:back"), Button.inline("0", prefix + b":k:0"), Button.inline("🗑 清空", prefix + b":k:clear")],
+        [submit],
+        bottom,
+    ]
+
+
 def _describe_code_delivery(sent) -> str:
     kind = type(getattr(sent, "type", None)).__name__
     return {
@@ -323,20 +347,7 @@ class LoginMixin:
         )
 
     def _code_keypad_buttons(self) -> list[list]:
-        submit = (
-            Button.inline("✅ 确认登录", b"tg:k:submit")
-            if len(self.login_code_buf) >= 4
-            else Button.inline("⏳ 请输入验证码", b"tg:k:noop")
-        )
-        return [
-            [Button.inline("1", b"tg:k:1"), Button.inline("2", b"tg:k:2"), Button.inline("3", b"tg:k:3")],
-            [Button.inline("4", b"tg:k:4"), Button.inline("5", b"tg:k:5"), Button.inline("6", b"tg:k:6")],
-            [Button.inline("7", b"tg:k:7"), Button.inline("8", b"tg:k:8"), Button.inline("9", b"tg:k:9")],
-            [Button.inline("⌫ 退格", b"tg:k:back"), Button.inline("0", b"tg:k:0"), Button.inline("🗑 清空", b"tg:k:clear")],
-            [submit],
-            [Button.inline("🔄 重发", b"tg:resend"), Button.inline("📱 换号", b"tg:phone"),
-             Button.inline("📷 扫码", b"tg:qr")],
-        ]
+        return build_code_keypad_buttons(b"tg", self.login_code_buf)
 
     async def _send_code_keypad(self, chat_id: int, notice: str = "") -> None:
         msg = await self.bot.send_message(

@@ -1015,6 +1015,10 @@ class CommandsMixin:
                 if self.oa_forum_chat:
                     oa_note = "" if self.cfg.bridge.bridge_official_accounts else "（未开启 bridge_official_accounts）"
                     mode += f"\n公众号话题群：<code>{self.oa_forum_chat}</code>{oa_note}"
+                if getattr(self, "_voip_authorized", False) and getattr(self, "voip_me", None) is not None:
+                    vname = _esc(utils.get_display_name(self.voip_me) or str(getattr(self.voip_me, "id", "")))
+                    vstate = "已就绪" if self.voip_ready else ("已暂停" if not self.voip_enabled else "待激活")
+                    mode += f"\n原生 VoIP：{vstate}（{vname}）"
                 mode += self._wx_auto_relogin_status_line()
                 if self.wx_ready:
                     try:
@@ -1161,6 +1165,8 @@ class CommandsMixin:
                     parse_mode="html", buttons=buttons)
             elif cmd == "/wxlogin":
                 await self.request_wechat_login(force_qr=(arg.lower() in ("qr", "scan")))
+            elif cmd in ("/voip", "/voiplogin"):
+                await self.cmd_voip(event, arg)
             elif cmd in ("/find", "/open", "/requests", "/transfers", "/labels", "/fav", "/favorites", "/add", "/newgroup", "/syncnames", "/me") and not self.wx_ready:
                 await event.reply(
                     "🔐 微信尚未登录，请先在手机微信上确认登录或扫码登录，也可以点击下方按钮重新发起登录。",

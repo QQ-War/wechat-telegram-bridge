@@ -130,6 +130,7 @@ from .store import Store
 from .stt import CloudflareWhisperClient, STTError
 from .transfers import TransfersMixin
 from .typing import TypingMixin
+from .voip import VoipMixin
 from .wechat import (
     APP,
     APP_BIG_XML,
@@ -442,8 +443,16 @@ def _extract_action_service_msg_ids(
     return ids if ids else ([] if saw_service else fallback_ids)
 
 
-class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, TypingMixin, CallsMixin, CommandsMixin, LoginMixin, OutboxMixin):
-    def __init__(self, cfg: Config, *, user_client: object = _UNSET, bot_client: object = _UNSET):
+class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, TypingMixin, CallsMixin, VoipMixin, CommandsMixin, LoginMixin, OutboxMixin):
+    def __init__(
+        self,
+        cfg: Config,
+        *,
+        user_client: object = _UNSET,
+        bot_client: object = _UNSET,
+        voip_client: object = _UNSET,
+        ntg_module: object = _UNSET,
+    ):
         self.cfg = cfg
         self._init_login()
         data = cfg.data_dir
@@ -590,6 +599,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._card_cache_idle_seconds: float = CARD_CACHE_IDLE_SECONDS
         self._init_media_groups()
         self._init_typing()
+        self._init_voip(
+            voip_client=voip_client,
+            ntg_module=ntg_module,
+            proxy=proxy,
+            tune_session=_tune_tg_session,
+        )
         self.forum_chat: int | None = (
             cfg.bridge.forum_chat or int(self.store.get("forum_chat") or 0) or None) if self.topics else None
         # Optional dedicated forum supergroup for official/service accounts (works in both modes).
@@ -686,6 +701,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 events.Raw((types.UpdateChatUserTyping, types.UpdateChannelUserTyping)),
             )
         self._resume_moment_notice_cleanups()
+        await self.start_voip_if_authorized()
         await asyncio.gather(self.wechat_side(), self.user.run_until_disconnected())
 
     async def _main_topics(self) -> None:
@@ -717,6 +733,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if self.topics and not self.forum_chat:
             await self.notify(forum_setup_text(self.bot_me.username), parse_mode="html")
         self._resume_moment_notice_cleanups()
+        await self.start_voip_if_authorized()
         await self.wechat_side()
 
     async def _pair_topics_owner(self, event) -> None:
@@ -873,6 +890,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             self._link_wait = None
             await self.on_bot_command(event)
             return
+        if self._voip_login_step and raw_s:
+            if await self.on_voip_login_input(event, raw_s):
+                return
         if self._link_wait and raw_s:
             await self._on_link_search_input(event, raw_s)
 
@@ -934,6 +954,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         if data.startswith(b"wxlogin:"):
             await self._on_wx_login_callback(event, data[8:].decode("utf-8", errors="ignore"))
+            return
+        if data.startswith(b"voip:"):
+            await self.on_voip_callback(event, data[5:].decode("utf-8", errors="ignore"))
             return
         await event.answer()
 
@@ -999,9 +1022,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if self._calls_sock is not None:
             await self._calls_sock.close()
             self._calls_sock = None
+        await self.close_voip()
         await self.wx.close()
         self.store.close()
-        for client in (self.user, self.bot):
+        for client in (self.user, self.bot, getattr(self, "voip_user", None)):
             if client is None:
                 continue
             session = getattr(client, "session", None)
