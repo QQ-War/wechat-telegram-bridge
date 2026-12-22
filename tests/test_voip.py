@@ -48,6 +48,7 @@ class VoipConfigTests(unittest.TestCase):
         cfg = BridgeConfig()
         self.assertTrue(cfg.voip_calls)
         self.assertEqual(cfg.voip_video_codec, "h264")
+        self.assertEqual(cfg.voip_video_quality, "720p")
         self.assertTrue(cfg.voip_dynamic_name)
 
     def test_toml_and_env_overrides_and_codec_normalization(self):
@@ -56,12 +57,14 @@ class VoipConfigTests(unittest.TestCase):
             toml_path.write_text(
                 '[wechat]\ntoken = "wx-secret"\n'
                 '[telegram]\nbot_token = "123:abc"\n'
-                '[bridge]\nvoip_calls = false\nvoip_video_codec = "MJPEG"\nvoip_dynamic_name = false\n',
+                '[bridge]\nvoip_calls = false\nvoip_video_codec = "MJPEG"\n'
+                'voip_video_quality = "FHD"\nvoip_dynamic_name = false\n',
                 encoding="utf-8",
             )
             loaded = load_config(toml_path, environ={})
             self.assertFalse(loaded.bridge.voip_calls)
             self.assertEqual(loaded.bridge.voip_video_codec, "jpeg")
+            self.assertEqual(loaded.bridge.voip_video_quality, "1080p")
             self.assertFalse(loaded.bridge.voip_dynamic_name)
 
             overridden = load_config(
@@ -69,12 +72,18 @@ class VoipConfigTests(unittest.TestCase):
                 environ={
                     "VOIP_CALLS": "true",
                     "VOIP_VIDEO_CODEC": "OFF",
+                    "VOIP_VIDEO_QUALITY": "480",
                     "VOIP_DYNAMIC_NAME": "1",
                 },
             )
             self.assertTrue(overridden.bridge.voip_calls)
             self.assertEqual(overridden.bridge.voip_video_codec, "off")
+            self.assertEqual(overridden.bridge.voip_video_quality, "480p")
             self.assertTrue(overridden.bridge.voip_dynamic_name)
+
+        self.assertEqual(BridgeConfig(voip_video_quality="1080").voip_video_quality, "1080p")
+        self.assertEqual(BridgeConfig(voip_video_quality="HD").voip_video_quality, "720p")
+        self.assertEqual(BridgeConfig(voip_video_quality="SD").voip_video_quality, "480p")
 
     def test_invalid_values_rejected(self):
         with self.assertRaises(ValueError):
@@ -86,6 +95,11 @@ class VoipConfigTests(unittest.TestCase):
                 BridgeConfig(voip_video_codec=bad_codec)
         with self.assertRaises(ValueError):
             BridgeConfig(voip_video_codec=True)  # type: ignore[arg-type]
+        for bad_q in ("4k", "2160p", "", "ultra"):
+            with self.assertRaises(ValueError, msg=f"quality {bad_q!r} should fail"):
+                BridgeConfig(voip_video_quality=bad_q)
+        with self.assertRaises(ValueError):
+            BridgeConfig(voip_video_quality=1080)  # type: ignore[arg-type]
 
 
 def _make_i420_quadrant_frame(width: int, height: int, *, top_left_y: int = 220, other_y: int = 40) -> bytes:
@@ -2886,24 +2900,17 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             src = _make_i420_quadrant_frame(160, 120)
-            for idx in range(4):
+            for idx in range(5):
                 await enc.push_i420(src, 160, 120, rotation_deg=0 if idx == 0 else 90)
-                await asyncio.sleep(0.07)
-            for _ in range(40):
-                if len(pkts) >= 3:
-                    break
-                await asyncio.sleep(0.03)
-            self.assertGreaterEqual(len(pkts), 3)
+                await asyncio.sleep(0.08)
+            await self._wait_until(lambda: len(pkts) >= 4, timeout=4.0)
             await dec.push_packet(pkts[0][0], pkts[0][1], pkts[0][2])  # IDR rot=0
-            await self._wait_until(lambda: dec._proc is not None)
+            await self._wait_until(lambda: dec._proc is not None, timeout=4.0)
             first_pid = dec._proc.pid if dec._proc else None
             self.assertIsNotNone(first_pid)
-            await dec.push_packet(pkts[1][0], pkts[1][1] | 0x04, pkts[1][2])  # P-frame rot=90
-            await dec.push_packet(pkts[2][0], pkts[2][1] | 0x04, pkts[2][2])  # P-frame rot=90
-            for _ in range(40):
-                if len(decoded_rots) >= 2:
-                    break
-                await asyncio.sleep(0.02)
+            for pkt in pkts[1:4]:
+                await dec.push_packet(pkt[0], pkt[1] | 0x04, pkt[2])  # P-frames rot=90
+            await self._wait_until(lambda: len(decoded_rots) >= 2, timeout=4.0)
             self.assertEqual(dec._proc.pid if dec._proc else None, first_pid)
             self.assertEqual(decoded_rots[:2], [0, 90])
 
@@ -3053,6 +3060,41 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         # Mutate C++ struct immediately on callback thread before asyncio loop processes call_soon_threadsafe!
         mutable_info.state.name = "CONNECTED"
         await self._wait_until(lambda: self.b._active_voip_call is None)
+
+    def test_voip_video_quality_tiers_480p_720p_1080p_and_bitrate(self):
+        from bridge.voip_media import _video_bitrate_kbps
+
+        self.assertEqual(_video_bitrate_kbps(1920, 1080), 3375)
+        self.assertEqual(_video_bitrate_kbps(1080, 1920), 3375)
+        self.assertEqual(_video_bitrate_kbps(1280, 720), 1500)
+        self.assertEqual(_video_bitrate_kbps(640, 480), 600)
+
+        if not ffmpeg_supports_libx264():
+            return
+
+        self.b.cfg.bridge.voip_video_codec = "h264"
+        self.b._calls_video_caps = {"maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}
+
+        # 1080p tier -> 1920x1080@24 (landscape) / 1080x1920@24 (portrait)
+        self.b.cfg.bridge.voip_video_quality = "1080p"
+        caps_1080 = self.b._voip_ready_video_caps()
+        self.assertEqual((caps_1080["maxWidth"], caps_1080["maxHeight"], caps_1080["maxFps"]), (1920, 1080, 24))
+        self.assertEqual(self.b._voip_ntg_video_dims(), (1080, 1920, 24))
+        panel_1080, _ = self.b._voip_panel_view()
+        self.assertIn("1080p@24fps", panel_1080)
+
+        self.b._calls_video_caps = {"maxWidth": 1080, "maxHeight": 1920, "maxFps": 24}
+        caps_1080_p = self.b._voip_ready_video_caps()
+        self.assertEqual((caps_1080_p["maxWidth"], caps_1080_p["maxHeight"], caps_1080_p["maxFps"]), (1080, 1920, 24))
+
+        # 480p tier -> clamps 1920x1080@24 down to 640x480@15
+        self.b._calls_video_caps = {"maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}
+        self.b.cfg.bridge.voip_video_quality = "480p"
+        caps_480 = self.b._voip_ready_video_caps()
+        self.assertEqual((caps_480["maxWidth"], caps_480["maxHeight"], caps_480["maxFps"]), (640, 480, 15))
+        self.assertEqual(self.b._voip_ntg_video_dims(), (480, 640, 15))
+        panel_480, _ = self.b._voip_panel_view()
+        self.assertIn("480p@15fps", panel_480)
 
 
 if __name__ == "__main__":

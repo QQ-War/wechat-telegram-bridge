@@ -7,7 +7,7 @@
 **基于 MTProto 协议与 Telegram Mini App 的私有化微信 ↔ Telegram 双向桥接**
 
 <p>
-  <a href="https://github.com/SpeedupMaster/wechat-telegram-bridge/releases"><img src="https://img.shields.io/badge/version-v1.18.0-07c160?style=flat-square" alt="Version v1.18.0" /></a>
+  <a href="https://github.com/SpeedupMaster/wechat-telegram-bridge/releases"><img src="https://img.shields.io/badge/version-v1.19.0-07c160?style=flat-square" alt="Version v1.19.0" /></a>
   <img src="https://img.shields.io/badge/Protocol-Telethon_MTProto-2481cc?style=flat-square" alt="Telethon MTProto" />
   <img src="https://img.shields.io/badge/Telegram-8--in--1_Mini_App-6366f1?style=flat-square" alt="Telegram Mini App" />
   <img src="https://img.shields.io/badge/Python-3.11+-3776ab?style=flat-square" alt="Python 3.11+" />
@@ -444,7 +444,8 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `WEB_APP_LISTEN` | `127.0.0.1:8780` | Mini App 网页服务本机监听地址（兼容 `CALL_WEB_LISTEN`） |
 | `CALL_HEVC_RECEIVE` | `false` | 微信视频通话中开放 H.265/HEVC 直通接收（支持 WebCodecs HEVC 解码的非 iOS/Safari 浏览器可免转码直通最高 1080p，降低 VPS CPU 占用） |
 | `VOIP_CALLS` | `true` | 是否在已登录 `/voip` 话务小号时启用原生 Telegram P2P VoIP 呼叫 |
-| `VOIP_VIDEO_CODEC` | `h264` | 1v1 原生视频编码（`h264` 最高 720p@20fps，无 `libx264` 自动回退 `jpeg`；或 `jpeg` / `off`） |
+| `VOIP_VIDEO_CODEC` | `h264` | 1v1 原生视频编码（`h264` 无 `libx264` 时自动回退 `jpeg`；或 `jpeg` / `off`） |
+| `VOIP_VIDEO_QUALITY` | `720p` | 1v1 原生 H.264 视频分辨率档位（`480p` @15fps / `720p` @20fps 默认 / `1080p` @24fps 高清，需 CPU 充裕且 `agent-wechat >= 4.12.1`） |
 | `VOIP_DYNAMIC_NAME` | `true` | 呼叫前动态将话务小号显示名称设为当前微信来电人/群名（内置防 FloodWait 限流） |
 | `ARTICLE_PROXY` | 空 | 仅用于小红书抓取及抖音/B 站短链解析的独立代理（与 `TG_PROXY` 独立） |
 | `VOICE_STT_MODEL` | `@cf/openai/whisper-large-v3-turbo` | Cloudflare Workers AI 语音转文字模型名 |

@@ -69,11 +69,13 @@ call_notifications = true
 #   开启后，支持 WebCodecs HEVC 硬件解码的浏览器（非 iOS/Safari）可直接接收微信 HEVC 视频流免服务端转码
 call_hevc_receive = false
 # 原生 Telegram P2P VoIP 话务桥接（需配置 api_id / api_hash，并在机器人私聊发送 /voip 登录第二个 Telegram 话务小号）：
-#   voip_calls         是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音与 1v1 原生视频）
-#   voip_video_codec   1v1 原生视频编码："h264"（默认，最高 720p@20fps，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
-#   voip_dynamic_name  呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（内置防 FloodWait 限流，挂断不还原）
+#   voip_calls          是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音与 1v1 原生视频）
+#   voip_video_codec    1v1 原生视频编码："h264"（默认，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
+#   voip_video_quality  H.264 视频分辨率档位（环境变量 VOIP_VIDEO_QUALITY）："480p"（15fps）、"720p"（默认，20fps，适合 1~2 核 VPS）或 "1080p"（24fps，适合 2~4 核及以上服务器）
+#   voip_dynamic_name   呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（内置防 FloodWait 限流，挂断不还原）
 voip_calls = true
 voip_video_codec = "h264"
+voip_video_quality = "720p"
 voip_dynamic_name = true
 # Telegram Mini App 与网页服务：承载微信音视频通话、合并聊天记录预览、朋友圈/收藏夹浏览与链接阅读器
 # （环境变量 WEB_APP_URL / WEB_APP_LISTEN / WEB_APP_NAME，向下兼容旧版 CALL_WEB_URL / CALL_WEB_LISTEN / CALL_WEB_APP）：

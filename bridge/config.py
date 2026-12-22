@@ -55,6 +55,18 @@ class TelegramConfig:
 
 MODES = {"groups": "groups", "group": "groups", "topics": "topics", "topic": "topics", "forum": "topics"}
 VOIP_VIDEO_CODECS = {"h264": "h264", "jpeg": "jpeg", "mjpeg": "jpeg", "off": "off"}
+VOIP_VIDEO_QUALITIES = {
+    "480p": "480p",
+    "480": "480p",
+    "sd": "480p",
+    "720p": "720p",
+    "720": "720p",
+    "hd": "720p",
+    "1080p": "1080p",
+    "1080": "1080p",
+    "fhd": "1080p",
+    "fullhd": "1080p",
+}
 
 
 @dataclass
@@ -81,7 +93,8 @@ class BridgeConfig:
     call_notifications: bool = True
     # Native Telegram P2P VoIP bridge via a secondary Telegram user account (/voip) + ntgcalls:
     voip_calls: bool = True
-    voip_video_codec: str = "h264"  # "h264" (up to 720p20, falls back to jpeg), "jpeg" (640x480@15), or "off"
+    voip_video_codec: str = "h264"  # "h264" (falls back to jpeg if libx264 missing), "jpeg" (640x480@15), or "off"
+    voip_video_quality: str = "720p"  # H.264 resolution tier: "480p" (15fps), "720p" (20fps), or "1080p" (24fps)
     voip_dynamic_name: bool = True  # dynamically set secondary VoIP account name to caller/group before ringing
     # Optional opt-in HEVC (H.265) passthrough video receive in call Mini App (default false for broadest compatibility).
     call_hevc_receive: bool = False
@@ -190,6 +203,16 @@ class BridgeConfig:
                 f"[bridge] voip_video_codec must be \"h264\", \"jpeg\", or \"off\", not {self.voip_video_codec!r}"
             )
         self.voip_video_codec = vcodec
+        if not isinstance(self.voip_video_quality, str):
+            raise ValueError(
+                f"[bridge] voip_video_quality must be \"480p\", \"720p\", or \"1080p\", not {self.voip_video_quality!r}"
+            )
+        vqual = VOIP_VIDEO_QUALITIES.get(self.voip_video_quality.strip().lower())
+        if vqual is None:
+            raise ValueError(
+                f"[bridge] voip_video_quality must be \"480p\", \"720p\", or \"1080p\", not {self.voip_video_quality!r}"
+            )
+        self.voip_video_quality = vqual
         if isinstance(self.max_media_mb, bool) or isinstance(self.max_media_mb, float):
             raise ValueError(f"[bridge] max_media_mb must be a positive integer, not {self.max_media_mb!r}")
         try:
@@ -372,6 +395,7 @@ ENV = {
     "CALL_HEVC_RECEIVE": ("bridge", "call_hevc_receive"),
     "VOIP_CALLS": ("bridge", "voip_calls"),
     "VOIP_VIDEO_CODEC": ("bridge", "voip_video_codec"),
+    "VOIP_VIDEO_QUALITY": ("bridge", "voip_video_quality"),
     "VOIP_DYNAMIC_NAME": ("bridge", "voip_dynamic_name"),
     "ARTICLE_PROXY": ("bridge", "article_proxy"),
     "XHS_DIRECT_MEDIA": ("bridge", "xhs_direct_media"),

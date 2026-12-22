@@ -28,6 +28,11 @@ _PROFILE_RPC_TIMEOUT_SECONDS = 2.5
 _TEST_RING_TIMEOUT_SECONDS = 15.0
 _TEST_TONE_PLAY_SECONDS = 6.0
 VOIP_MAX_INVITEES = 100
+_VOIP_H264_QUALITY_TIERS: dict[str, tuple[int, int, int, str]] = {
+    "480p": (640, 480, 15, "流畅 H.264（最高 480p@15fps）"),
+    "720p": (1280, 720, 20, "高清 H.264（最高 720p@20fps）"),
+    "1080p": (1920, 1080, 24, "全高清 H.264（最高 1080p@24fps）"),
+}
 
 VOIP_CALL_ERRORS = {
     "offer_expired": "来电已结束或已过期",
@@ -244,7 +249,7 @@ class VoipMixin:
             proxy=self._voip_proxy,
             device_model="WeChat VoIP Bridge",
             system_version="Linux",
-            app_version="1.18",
+            app_version="1.19",
             flood_sleep_threshold=60,
             entity_cache_limit=128,
             connection_retries=None,
@@ -637,8 +642,12 @@ class VoipMixin:
         handle = f" (@{_esc(uname)})" if uname else ""
         uid = getattr(me, "id", "-")
         vcodec = self._effective_voip_video_codec()
+        h264_label = _VOIP_H264_QUALITY_TIERS.get(
+            getattr(self.cfg.bridge, "voip_video_quality", "720p"),
+            _VOIP_H264_QUALITY_TIERS["720p"],
+        )[3]
         vcodec_label = {
-            "h264": "高清 H.264（最高 720p@20fps）",
+            "h264": h264_label,
             "jpeg": "标清 MJPEG（640×480@15fps）",
             "off": "已关闭（视频走 Mini App）",
         }[vcodec]
@@ -1583,19 +1592,23 @@ class VoipMixin:
                 return default
 
         if eff == "h264":
+            long_cap, short_cap, fps_cap, _ = _VOIP_H264_QUALITY_TIERS.get(
+                getattr(self.cfg.bridge, "voip_video_quality", "720p"),
+                _VOIP_H264_QUALITY_TIERS["720p"],
+            )
             send_codecs = ["h264", "jpeg"]
             rx_codecs = (
                 ["h265", "h264", "jpeg"]
                 if getattr(self.cfg.bridge, "call_hevc_receive", False)
                 else ["h264", "jpeg"]
             )
-            raw_w = _clamp(hc.get("maxWidth"), 64, 1920, 1280)
-            raw_h = _clamp(hc.get("maxHeight"), 64, 1920, 720)
+            raw_w = _clamp(hc.get("maxWidth"), 64, 1920, long_cap)
+            raw_h = _clamp(hc.get("maxHeight"), 64, 1920, short_cap)
             if raw_w >= raw_h:
-                max_w, max_h = min(raw_w, 1280), min(raw_h, 720)
+                max_w, max_h = min(raw_w, long_cap), min(raw_h, short_cap)
             else:
-                max_w, max_h = min(raw_w, 720), min(raw_h, 1280)
-            max_fps = _clamp(hc.get("maxFps"), 5, 20, 20)
+                max_w, max_h = min(raw_w, short_cap), min(raw_h, long_cap)
+            max_fps = _clamp(hc.get("maxFps"), 5, fps_cap, fps_cap)
         else:
             send_codecs = ["jpeg"]
             rx_codecs = ["jpeg"]
@@ -1616,7 +1629,11 @@ class VoipMixin:
 
     def _voip_ntg_video_dims(self) -> tuple[int, int, int]:
         if self._effective_voip_video_codec() == "h264":
-            return 720, 1280, 20
+            long_cap, short_cap, fps_cap, _ = _VOIP_H264_QUALITY_TIERS.get(
+                getattr(self.cfg.bridge, "voip_video_quality", "720p"),
+                _VOIP_H264_QUALITY_TIERS["720p"],
+            )
+            return short_cap, long_cap, fps_cap
         return 480, 640, 15
 
     async def _configure_ntg_call_streams(

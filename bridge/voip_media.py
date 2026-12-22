@@ -34,7 +34,7 @@ TX_QUIET_PEAK = 400
 
 _LIBX264_CACHE: dict[str, bool] = {}
 _START_CODE_RE = re.compile(rb"\x00\x00\x00\x01|(?<!\x00)\x00\x00\x01")
-_RAW_READ_CHUNK_BYTES = 2048
+_RAW_READ_CHUNK_BYTES = 4096
 
 
 def _decode_jpeg_to_i420(payload: bytes, out_w: int, out_h: int) -> bytes | None:
@@ -797,7 +797,7 @@ def _video_bitrate_kbps(width: int, height: int) -> int:
     short_e = max(64, min(width, height))
     if long_e <= 640 and short_e <= 480:
         return 600
-    return max(600, min(2500, (long_e * short_e * 500) // (640 * 480)))
+    return max(600, min(3375, (long_e * short_e * 500) // (640 * 480)))
 
 
 def _clamp_oriented_dims(width: int, height: int, long_cap: int, short_cap: int) -> tuple[int, int]:
@@ -1436,7 +1436,15 @@ class VoipCallSession:
                 )
                 vfmt = self.video_send_format or {}
                 vcodec = str(vfmt.get("codec") or self.preferred_video_codec)
-                def_w, def_h, def_fps = (1280, 720, 20) if vcodec == "h264" else (640, 480, 15)
+                def_w, def_h, def_fps = (
+                    (
+                        max(self.tg_video_width, self.tg_video_height),
+                        min(self.tg_video_width, self.tg_video_height),
+                        self.tg_video_fps,
+                    )
+                    if vcodec == "h264"
+                    else (640, 480, 15)
+                )
                 self._video_encoder = FFmpegVideoEncoder(
                     codec=vcodec,
                     max_width=int(vfmt.get("maxWidth") or def_w),
