@@ -5185,3 +5185,663 @@ async function runFpsScenario(opts) {{
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
         self.assertIn("HD_24FPS_OK", res.stdout)
 
+    def test_android_voice_call_selects_earpiece_comm_input_and_toggles_speaker_in_node(self):
+        import re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        web_dir = Path(__file__).resolve().parent.parent / "bridge" / "web"
+        html = (web_dir / "call.html").read_text(encoding="utf-8")
+        worklet = (web_dir / "worklet.js").read_text(encoding="utf-8")
+        rendered = (
+            html.replace("__NONCE__", "testnonce")
+            .replace("__CFG__", json.dumps({"base": "/wxcall"}))
+            .replace("__WORKLET__", json.dumps(worklet))
+        )
+        main_js = re.findall(r'<script nonce="testnonce">([\s\S]*?)</script>', rendered)[1]
+
+        harness = f"""
+const vm = require('vm');
+const MAIN_JS = {json.dumps(main_js)};
+
+async function flush(n = 10) {{
+  for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+}}
+
+async function runAndroidCase(opts) {{
+  let micPermitted = !!opts.preGranted;
+  let usbConnected = false;
+  let activeCommRoute = 'normal';
+  let commModeDropsWhileLive = 0;
+  let liveInputTracks = 0;
+  let pcCreated = 0;
+  const gumCalls = [];
+  const ctxSinks = [];
+  const mediaListeners = {{}};
+  const gains = [];
+
+  function makeEl(id) {{
+    return {{
+      id: id || '', className: '', textContent: '', _html: '', hidden: false, disabled: false,
+      videoWidth: 640, videoHeight: 480, readyState: 4, srcObject: null,
+      get innerHTML() {{ return this._html; }},
+      set innerHTML(v) {{ this._html = v; if (!v) this.children = []; }},
+      style: {{}}, children: [], listeners: {{}},
+      classList: {{
+        _set: new Set(),
+        add(c) {{ this._set.add(c); }},
+        remove(c) {{ this._set.delete(c); }},
+        toggle(c, on) {{ if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }},
+        contains(c) {{ return this._set.has(c); }},
+      }},
+      appendChild(ch) {{ ch.parentNode = this; this.children.push(ch); return ch; }},
+      removeChild(ch) {{ this.children = this.children.filter((x) => x !== ch); }},
+      addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+      setAttribute() {{}},
+      play() {{ return Promise.resolve(); }},
+      pause() {{}},
+      getBoundingClientRect() {{ return {{left: 0, top: 0, width: 100, height: 100}}; }},
+      getContext() {{ return {{save() {{}}, restore() {{}}, setTransform() {{}}, translate() {{}}, rotate() {{}}, drawImage() {{}}}}; }},
+    }};
+  }}
+  const els = {{}};
+  ['stage', 'pip', 'selfVideo', 'main', 'avatar', 'title', 'name', 'status', 'timer', 'peers', 'hint', 'actions'].forEach((id) => {{
+    els[id] = makeEl(id);
+  }});
+  els.stage.hidden = true; els.pip.hidden = true; els.peers.hidden = true;
+
+  const sockets = [];
+  class FakeWS {{
+    constructor() {{ this.readyState = 0; this.bufferedAmount = 0; this.sent = []; sockets.push(this); }}
+    send(d) {{ this.sent.push(d); }}
+    close() {{ this.readyState = 3; }}
+  }}
+  class FakeRTCPeerConnection {{
+    constructor() {{ pcCreated++; }}
+    close() {{}}
+  }}
+  class FakeAudioContext {{
+    constructor() {{
+      this.state = 'running'; this.currentTime = 0; this.destination = {{isDest: true}};
+      this.audioWorklet = {{ addModule: () => Promise.resolve() }};
+    }}
+    resume() {{ return Promise.resolve(); }}
+    close() {{ this.state = 'closed'; }}
+    setSinkId(id) {{
+      if (!opts.exposeOutputSinks) return Promise.reject(new Error('NotFoundError'));
+      ctxSinks.push(id);
+      return Promise.resolve();
+    }}
+    createMediaStreamSource(s) {{ return {{stream: s, connect() {{}}, disconnect() {{}}}}; }}
+    createMediaStreamDestination() {{ return {{stream: {{getAudioTracks: () => [{{kind: 'audio'}}]}}}}; }}
+    createGain() {{
+      const g = {{gain: {{value: 1, setTargetAtTime(v) {{ this.value = v; }}}}, connect() {{}}, disconnect() {{}}}};
+      gains.push(g);
+      return g;
+    }}
+    createDynamicsCompressor() {{
+      return {{threshold: {{}}, knee: {{}}, ratio: {{}}, attack: {{}}, release: {{}}, connect() {{}}, disconnect() {{}}}};
+    }}
+  }}
+  class FakeWorkletNode {{
+    constructor() {{ this.port = {{ onmessage: null, postMessage() {{}} }}; }}
+    connect() {{}}
+    disconnect() {{}}
+  }}
+
+  function selectDefaultAndroidCommRoute() {{
+    return usbConnected ? 'usb-headset' : 'speakerphone';
+  }}
+
+  const sandbox = {{
+    window: null, document: null, navigator: null,
+    location: {{
+      protocol: 'https:', host: 'call.example.com', origin: 'https://call.example.com',
+      pathname: '/wxcall/call/tokand123', search: '',
+      hash: opts.isTg ? '#tgWebAppData=query_id%3D1%26user%3D%257B%2522id%2522%253A999%257D' : '',
+    }},
+    sessionStorage: {{ getItem: () => '', setItem: () => {{}} }},
+    URL: {{ createObjectURL: () => 'blob:w', revokeObjectURL: () => {{}} }},
+    Blob: class {{}}, WebSocket: FakeWS, DataView, Uint8Array, Int16Array, Float32Array, ArrayBuffer, Math, Number, JSON, Date, String,
+    Promise, Set, Map, Array, Object, Error, URLSearchParams, encodeURIComponent, decodeURIComponent,
+    performance: {{now: () => 0}}, AudioWorkletNode: FakeWorkletNode, RTCPeerConnection: FakeRTCPeerConnection,
+    setTimeout: () => 1, clearTimeout: () => {{}}, setInterval: () => 1, clearInterval: () => {{}},
+  }};
+  sandbox.window = Object.assign(sandbox, {{ isSecureContext: true, innerWidth: 390, innerHeight: 844, AudioContext: FakeAudioContext }});
+  sandbox.window.parent = sandbox.window;
+  sandbox.document = {{
+    body: makeEl('body'), getElementById: (id) => els[id] || makeEl(id),
+    createElement: (tag) => makeEl(tag), createTextNode: (t) => ({{textContent: t}}),
+    addEventListener: () => {{}}, hidden: false,
+  }};
+  sandbox.navigator = {{
+    userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36'
+      + (opts.isTg ? ' Telegram-Android/11.4' : ''),
+    permissions: {{
+      query: () => Promise.resolve({{state: micPermitted ? 'granted' : 'prompt', onchange: null}}),
+    }},
+    mediaDevices: {{
+      addEventListener: (ev, fn) => {{ (mediaListeners[ev] = mediaListeners[ev] || []).push(fn); }},
+      enumerateDevices: () => {{
+        if (!micPermitted) {{
+          return Promise.resolve([
+            {{kind: 'audioinput', deviceId: '', label: ''}},
+            {{kind: 'audiooutput', deviceId: '', label: ''}},
+          ]);
+        }}
+        // Mirrors Chromium Android AudioManagerAndroid:
+        // GetAudioOutputDeviceNames returns only 'default' (unless per-stream output sinks enabled);
+        // GetAudioInputDeviceNames returns synthetic communication devices ('Speakerphone', 'Headset earpiece', 'USB audio').
+        const list = [
+          {{kind: 'audioinput', deviceId: 'default', label: 'Default'}},
+          {{kind: 'audioinput', deviceId: 'comm-spk', label: 'Speakerphone'}},
+          {{kind: 'audioinput', deviceId: 'comm-ear', label: 'Headset earpiece'}},
+          {{kind: 'audiooutput', deviceId: 'default', label: 'Default'}},
+        ];
+        if (usbConnected) list.push({{kind: 'audioinput', deviceId: 'comm-usb', label: 'USB audio'}});
+        if (opts.exposeOutputSinks) {{
+          list.push(
+            {{kind: 'audiooutput', deviceId: 'out-ear', label: 'Headset earpiece'}},
+            {{kind: 'audiooutput', deviceId: 'out-spk', label: 'Speakerphone'}},
+          );
+        }}
+        return Promise.resolve(list);
+      }},
+      getUserMedia: (c) => {{
+        if (c && c.video && !c.audio) {{
+          return Promise.resolve({{
+            getTracks: () => [{{kind: 'video', stop() {{}}}}],
+            getVideoTracks: () => [{{kind: 'video', applyConstraints: () => Promise.resolve(), stop() {{}}}}],
+          }});
+        }}
+        gumCalls.push(c);
+        if (opts.singleClientHal && liveInputTracks > 0) {{
+          const err = new Error('AudioRecord busy');
+          err.name = 'NotReadableError';
+          return Promise.reject(err);
+        }}
+        micPermitted = true;
+        const dev = c && typeof c.audio === 'object' && c.audio.deviceId;
+        const reqId = (dev && (dev.exact || dev.ideal)) || (typeof dev === 'string' ? dev : '');
+        if (reqId === 'comm-ear') activeCommRoute = 'earpiece';
+        else if (reqId === 'comm-spk') activeCommRoute = 'speakerphone';
+        else if (reqId === 'comm-usb') activeCommRoute = 'usb-headset';
+        else if (!reqId || reqId === 'default') activeCommRoute = selectDefaultAndroidCommRoute();
+        else {{
+          const err = new Error('Unknown device');
+          err.name = 'OverconstrainedError';
+          return Promise.reject(err);
+        }}
+        liveInputTracks++;
+        let stopped = false;
+        const track = {{
+          kind: 'audio', readyState: 'live', muted: false, enabled: true,
+          getSettings: () => ({{deviceId: reqId || 'default'}}),
+          addEventListener() {{}},
+          stop() {{
+            if (stopped) return;
+            stopped = true;
+            liveInputTracks--;
+            if (liveInputTracks === 0) commModeDropsWhileLive++;
+          }},
+        }};
+        return Promise.resolve({{
+          getAudioTracks: () => [track],
+          getTracks: () => [track],
+        }});
+      }},
+    }},
+  }};
+
+  vm.runInNewContext(MAIN_JS, sandbox);
+  await flush();
+  const ws = sockets[0]; ws.readyState = 1; await ws.onopen();
+  await flush();
+
+  return {{
+    ws, els, gumCalls, ctxSinks, gains,
+    getRoute: () => activeCommRoute,
+    getPcCreated: () => pcCreated,
+    getCommDrops: () => commModeDropsWhileLive,
+    getLiveTracks: () => liveInputTracks,
+    setUsb: (on) => {{
+      usbConnected = on;
+      for (const fn of (mediaListeners.devicechange || [])) fn();
+    }},
+  }};
+}}
+
+(async () => {{
+  // 1) Telegram Android Mini App (first-time mic grant, standard dual-open HAL):
+  //    Answering voice call must route to 'earpiece' (NOT Chromium's default 'speakerphone'), bypass WebRTC loopback, and use 0.45 gain.
+  const tgFirst = await runAndroidCase({{ isTg: true, preGranted: false }});
+  tgFirst.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信语音来电', name: 'Alice', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  tgFirst.els.actions.children[1].onclick();
+  await flush(14);
+  tgFirst.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信语音通话', name: 'Alice', status: '🟢 通话中',
+    mine: true, muted: false, camera: false, elapsed: 1, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  await flush(10);
+
+  if (tgFirst.getRoute() !== 'earpiece') {{
+    throw new Error('Expected first-time Telegram Android voice answer to route to earpiece, got ' + tgFirst.getRoute());
+  }}
+  if (tgFirst.getPcCreated() !== 0) {{
+    throw new Error('Expected Telegram Android WebView pcCreated=0, got ' + tgFirst.getPcCreated());
+  }}
+  if (tgFirst.gains[0].gain.value !== 0.45) {{
+    throw new Error('Expected earpiece voiceGain=0.45, got ' + tgFirst.gains[0].gain.value);
+  }}
+  if (tgFirst.getLiveTracks() !== 1 || tgFirst.getCommDrops() !== 0) {{
+    throw new Error('Expected seamless stream handoff with 1 live track & 0 comm-mode drops, got tracks=' + tgFirst.getLiveTracks() + ', drops=' + tgFirst.getCommDrops());
+  }}
+
+  // Toggle speaker ON -> routes to 'speakerphone' & gain=1.8 without dropping MODE_IN_COMMUNICATION
+  tgFirst.els.actions.children[1].onclick();
+  await flush(10);
+  if (tgFirst.getRoute() !== 'speakerphone' || tgFirst.gains[0].gain.value !== 1.8 || tgFirst.getCommDrops() !== 0) {{
+    throw new Error('Expected speaker ON -> speakerphone & gain=1.8, got route=' + tgFirst.getRoute() + ', gain=' + tgFirst.gains[0].gain.value);
+  }}
+
+  // Toggle speaker OFF -> routes back to 'earpiece' & gain=0.45
+  tgFirst.els.actions.children[1].onclick();
+  await flush(10);
+  if (tgFirst.getRoute() !== 'earpiece' || tgFirst.gains[0].gain.value !== 0.45 || tgFirst.getLiveTracks() !== 1) {{
+    throw new Error('Expected speaker OFF -> earpiece & gain=0.45, got route=' + tgFirst.getRoute() + ', gain=' + tgFirst.gains[0].gain.value);
+  }}
+
+  // Plug in USB-C earphones ('USB audio') -> switches to 'usb-headset'; speaker ON overrides to 'speakerphone'; unplugging with speaker OFF returns to 'earpiece'
+  tgFirst.setUsb(true);
+  await flush(10);
+  if (tgFirst.getRoute() !== 'usb-headset') {{
+    throw new Error('Expected USB audio plug-in to route to usb-headset, got ' + tgFirst.getRoute());
+  }}
+  tgFirst.els.actions.children[1].onclick(); // speaker ON
+  await flush(10);
+  if (tgFirst.getRoute() !== 'speakerphone') {{
+    throw new Error('Expected speaker ON to override USB headset to speakerphone, got ' + tgFirst.getRoute());
+  }}
+  tgFirst.els.actions.children[1].onclick(); // speaker OFF (still USB plugged)
+  await flush(10);
+  if (tgFirst.getRoute() !== 'usb-headset') {{
+    throw new Error('Expected speaker OFF with USB plugged to return to usb-headset, got ' + tgFirst.getRoute());
+  }}
+  tgFirst.setUsb(false); // unplug USB
+  await flush(10);
+  if (tgFirst.getRoute() !== 'earpiece') {{
+    throw new Error('Expected USB unplug with speaker OFF to return to earpiece (not speakerphone), got ' + tgFirst.getRoute());
+  }}
+
+  // 2) Pre-granted mic permission + single-client AudioRecord HAL + discrete output sinks on tgAndroidWebView:
+  //    Initial getUserMedia directly requests 'comm-ear' in 1 call, and speaker ON->OFF also resets ctx.setSinkId back to 'out-ear'!
+  const tgPre = await runAndroidCase({{ isTg: true, preGranted: true, singleClientHal: true, exposeOutputSinks: true }});
+  tgPre.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信语音来电', name: 'Bob', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  tgPre.els.actions.children[1].onclick();
+  await flush(12);
+  tgPre.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信语音通话', name: 'Bob', status: '🟢 通话中',
+    mine: true, muted: false, camera: false, elapsed: 1, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  await flush(10);
+  if (tgPre.gumCalls.length !== 1 || tgPre.getRoute() !== 'earpiece') {{
+    throw new Error('Expected pre-granted Android answer to request earpiece in 1 getUserMedia call, got calls=' + tgPre.gumCalls.length + ', route=' + tgPre.getRoute());
+  }}
+  if (tgPre.ctxSinks[tgPre.ctxSinks.length - 1] !== 'out-ear') {{
+    throw new Error('Expected tgAndroidWebView to also apply out-ear sinkId when available, got ' + JSON.stringify(tgPre.ctxSinks));
+  }}
+  tgPre.els.actions.children[1].onclick(); // speaker ON on single-client HAL
+  await flush(12);
+  if (tgPre.getRoute() !== 'speakerphone' || tgPre.ctxSinks[tgPre.ctxSinks.length - 1] !== 'out-spk') {{
+    throw new Error('Expected single-client HAL speaker ON -> speakerphone & out-spk, got route=' + tgPre.getRoute() + ', sinks=' + JSON.stringify(tgPre.ctxSinks));
+  }}
+  tgPre.els.actions.children[1].onclick(); // speaker OFF on tgAndroidWebView
+  await flush(12);
+  if (tgPre.getRoute() !== 'earpiece' || tgPre.ctxSinks[tgPre.ctxSinks.length - 1] !== 'out-ear') {{
+    throw new Error('Expected tgAndroidWebView speaker OFF -> earpiece & out-ear, got route=' + tgPre.getRoute() + ', sinks=' + JSON.stringify(tgPre.ctxSinks));
+  }}
+
+  // 3) Android Video call without headset defaults to 'speakerphone', NOT 'earpiece'!
+  const tgVid = await runAndroidCase({{ isTg: true, preGranted: true }});
+  tgVid.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信视频来电', name: 'Carol', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: true, videoEnabled: true, rate: 16000, frame: 320,
+  }})}});
+  tgVid.els.actions.children[1].onclick();
+  await flush(12);
+  if (tgVid.getRoute() !== 'speakerphone') {{
+    throw new Error('Expected Android video call answer to use speakerphone, got ' + tgVid.getRoute());
+  }}
+
+  console.log('ANDROID_EARPIECE_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        self.assertIn("ANDROID_EARPIECE_OK", res.stdout)
+
+    def test_ios_voice_call_earpiece_mediastream_sink_and_gesture_routing_in_node(self):
+        import re
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+
+        web_dir = Path(__file__).resolve().parent.parent / "bridge" / "web"
+        html = (web_dir / "call.html").read_text(encoding="utf-8")
+        worklet = (web_dir / "worklet.js").read_text(encoding="utf-8")
+        rendered = (
+            html.replace("__NONCE__", "testnonce")
+            .replace("__CFG__", json.dumps({"base": "/wxcall"}))
+            .replace("__WORKLET__", json.dumps(worklet))
+        )
+        main_js = re.findall(r'<script nonce="testnonce">([\s\S]*?)</script>', rendered)[1]
+
+        harness = f"""
+const vm = require('vm');
+const MAIN_JS = {json.dumps(main_js)};
+
+async function flush(n = 10) {{
+  for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r));
+}}
+
+async function runIosCase(opts) {{
+  let inUserGesture = false;
+  let speakersExposed = !opts.hideOutputsBeforeGum;
+  // Mirrors WebKit AudioSessionIOS.mm: PlayAndRecord defaults to DefaultToSpeaker ('speaker')
+  // unless an HTMLMediaElement playing a MediaStream sets sinkId to Receiver ('ios-receiver').
+  let iosHardwareRoute = 'speaker';
+  const docListeners = {{}};
+  const sinkCalls = [];
+  const audioEls = [];
+  const gains = [];
+  let destDisconnects = 0;
+
+  function makeEl(id) {{
+    return {{
+      id: id || '', className: '', textContent: '', _html: '', hidden: false, disabled: false,
+      paused: true, srcObject: null, parentNode: null,
+      get innerHTML() {{ return this._html; }},
+      set innerHTML(v) {{ this._html = v; if (!v) this.children = []; }},
+      style: {{}}, children: [], listeners: {{}},
+      classList: {{
+        _set: new Set(),
+        add(c) {{ this._set.add(c); }},
+        remove(c) {{ this._set.delete(c); }},
+        toggle(c, on) {{ if (on === undefined ? !this._set.has(c) : on) this._set.add(c); else this._set.delete(c); }},
+        contains(c) {{ return this._set.has(c); }},
+      }},
+      appendChild(ch) {{ ch.parentNode = this; this.children.push(ch); return ch; }},
+      removeChild(ch) {{ ch.parentNode = null; this.children = this.children.filter((x) => x !== ch); }},
+      addEventListener(ev, fn) {{ (this.listeners[ev] = this.listeners[ev] || []).push(fn); }},
+      setAttribute() {{}},
+      removeAttribute() {{}},
+      load() {{ if (inUserGesture) this._gestureUnlocked = true; }},
+      play() {{
+        if (inUserGesture) this._gestureUnlocked = true;
+        this.paused = false;
+        if (this.srcObject && this._sinkId === 'ios-receiver') iosHardwareRoute = 'earpiece';
+        return Promise.resolve();
+      }},
+      pause() {{ this.paused = true; }},
+      getBoundingClientRect() {{ return {{left: 0, top: 0, width: 100, height: 100}}; }},
+      getContext() {{ return {{}}; }},
+    }};
+  }}
+
+  function makeAudioEl() {{
+    const el = makeEl('audio');
+    el._sinkId = '';
+    el.setSinkId = (id) => {{
+      const norm = id || '';
+      sinkCalls.push({{id: norm, inGesture: inUserGesture}});
+      // Mirrors WebKit HTMLMediaElement.cpp:4125: SpeakerSelectionRequiresUserGesture is checked FIRST,
+      // even before checking whether deviceId == m_audioOutputHashedDeviceId!
+      if (!inUserGesture) {{
+        const err = new Error('A user gesture is required');
+        err.name = 'NotAllowedError';
+        return Promise.reject(err);
+      }}
+      el._sinkId = norm;
+      if (norm === 'ios-receiver') {{
+        if (el.srcObject && !el.paused) iosHardwareRoute = 'earpiece';
+      }} else {{
+        iosHardwareRoute = 'speaker';
+      }}
+      return Promise.resolve();
+    }};
+    audioEls.push(el);
+    return el;
+  }}
+
+  const els = {{}};
+  ['stage', 'pip', 'selfVideo', 'main', 'avatar', 'title', 'name', 'status', 'timer', 'peers', 'hint', 'actions'].forEach((id) => {{
+    els[id] = makeEl(id);
+  }});
+  els.stage.hidden = true; els.pip.hidden = true; els.peers.hidden = true;
+
+  const sockets = [];
+  class FakeWS {{
+    constructor() {{ this.readyState = 0; this.bufferedAmount = 0; this.sent = []; sockets.push(this); }}
+    send(d) {{ this.sent.push(d); }}
+    close() {{ this.readyState = 3; }}
+  }}
+
+  // iOS WebKit AudioContext does NOT implement AudioContext.prototype.setSinkId (AudioContextSetSinkIdEnabled=false)
+  class FakeIosAudioContext {{
+    constructor() {{
+      this.sampleRate = 48000;
+      this.state = 'running';
+      this.currentTime = 0;
+      this.destination = {{isDest: true}};
+      this.audioWorklet = {{ addModule: () => Promise.resolve() }};
+    }}
+    createBuffer(ch, len, sr) {{ return {{ch, len, sr}}; }}
+    createBufferSource() {{ return {{buffer: null, connect() {{}}, start() {{}}}}; }}
+    resume() {{ this.state = 'running'; return Promise.resolve(); }}
+    close() {{ this.state = 'closed'; return Promise.resolve(); }}
+    createMediaStreamSource(s) {{ return {{stream: s, connect() {{}}, disconnect() {{}}}}; }}
+    createMediaStreamDestination() {{
+      return {{isMsd: true, stream: {{id: 'msd-stream', getAudioTracks: () => [{{kind: 'audio'}}]}}}};
+    }}
+    createGain() {{
+      const g = {{
+        gain: {{value: 1, setValueAtTime(v) {{ this.value = v; }}, linearRampToValueAtTime(v) {{ this.value = v; }}, setTargetAtTime(v) {{ this.value = v; }}}},
+        connect(t) {{ return t; }},
+        disconnect(t) {{ if (t && t.isDest) destDisconnects++; }},
+      }};
+      gains.push(g);
+      return g;
+    }}
+    createDynamicsCompressor() {{
+      return {{
+        threshold: {{}}, knee: {{}}, ratio: {{}}, attack: {{}}, release: {{}},
+        connect(t) {{ return t; }},
+        disconnect(t) {{ if (t && t.isDest) destDisconnects++; }},
+      }};
+    }}
+  }}
+  class FakeWorkletNode {{
+    constructor() {{ this.port = {{ onmessage: null, postMessage() {{}} }}; }}
+    connect() {{}}
+    disconnect() {{}}
+  }}
+
+  const sandbox = {{
+    window: null, document: null, navigator: null,
+    HTMLMediaElement: {{ prototype: {{ setSinkId() {{}} }} }},
+    location: {{
+      protocol: 'https:', host: 'call.example.com', origin: 'https://call.example.com',
+      pathname: '/wxcall/call/tokios123', search: '',
+      hash: '#tgWebAppData=query_id%3D1%26user%3D%257B%2522id%2522%253A999%257D',
+    }},
+    sessionStorage: {{ getItem: () => '', setItem: () => {{}} }},
+    URL: {{ createObjectURL: () => 'blob:w', revokeObjectURL: () => {{}} }},
+    Blob: class {{}}, WebSocket: FakeWS, DataView, Uint8Array, Int16Array, Float32Array, ArrayBuffer, Math, Number, JSON, Date, String,
+    Promise, Set, Map, Array, Object, Error, URLSearchParams, encodeURIComponent, decodeURIComponent,
+    performance: {{now: () => 100}}, AudioWorkletNode: FakeWorkletNode,
+    setTimeout: () => 1, clearTimeout: () => {{}}, setInterval: () => 1, clearInterval: () => {{}},
+  }};
+  sandbox.window = Object.assign(sandbox, {{
+    isSecureContext: true, innerWidth: 390, innerHeight: 844, webkitAudioContext: FakeIosAudioContext,
+  }});
+  sandbox.window.parent = sandbox.window;
+  sandbox.document = {{
+    body: makeEl('body'),
+    getElementById: (id) => els[id] || makeEl(id),
+    createElement: (tag) => (tag === 'audio' ? makeAudioEl() : makeEl(tag)),
+    createTextNode: (t) => ({{textContent: t}}),
+    addEventListener: (ev, fn) => {{ (docListeners[ev] = docListeners[ev] || []).push(fn); }},
+    hidden: false,
+  }};
+  sandbox.navigator = {{
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148',
+    audioSession: {{
+      _type: 'auto',
+      get type() {{ return this._type; }},
+      set type(v) {{
+        this._type = v;
+        if (v === 'play-and-record' && !audioEls.some((e) => e.srcObject && !e.paused && e._sinkId === 'ios-receiver')) {{
+          iosHardwareRoute = 'speaker';
+        }}
+      }},
+    }},
+    permissions: {{ query: () => Promise.resolve({{state: speakersExposed ? 'granted' : 'prompt', onchange: null}}) }},
+    mediaDevices: {{
+      enumerateDevices: () => {{
+        if (!speakersExposed) return Promise.resolve([]);
+        // Note: iOS often labels built-in speaker with device model 'iPhone' rather than 'Speaker'!
+        return Promise.resolve([
+          {{kind: 'audioinput', deviceId: 'ios-mic', label: 'iPhone 麦克风'}},
+          {{kind: 'audiooutput', deviceId: 'ios-iphone', label: 'iPhone'}},
+          {{kind: 'audiooutput', deviceId: 'ios-receiver', label: '听筒'}},
+        ]);
+      }},
+      getUserMedia: () => new Promise((resolve) => {{
+        setImmediate(() => {{
+          speakersExposed = true;
+          resolve({{
+            getTracks: () => [{{kind: 'audio', readyState: 'live', muted: false, enabled: true, stop() {{}}}}],
+            getAudioTracks: () => [{{kind: 'audio', readyState: 'live', muted: false, enabled: true, stop() {{}}}}],
+          }});
+        }});
+      }}),
+    }},
+  }};
+
+  vm.runInNewContext(MAIN_JS, sandbox);
+  await flush();
+  const ws = sockets[0]; ws.readyState = 1; await ws.onopen();
+  await flush();
+
+  function tapButton(btn) {{
+    inUserGesture = true;
+    try {{
+      for (const fn of (docListeners.touchend || [])) fn();
+      for (const fn of (btn.listeners.touchend || [])) fn();
+      for (const fn of (docListeners.click || [])) fn();
+      btn.onclick();
+    }} finally {{
+      inUserGesture = false;
+    }}
+  }}
+
+  function tapScreen() {{
+    inUserGesture = true;
+    try {{
+      for (const fn of (docListeners.touchend || [])) fn();
+    }} finally {{
+      inUserGesture = false;
+    }}
+  }}
+
+  return {{
+    ws, els, gains, sinkCalls, audioEls,
+    tapButton, tapScreen,
+    getRoute: () => iosHardwareRoute,
+    getDestDisconnects: () => destDisconnects,
+  }};
+}}
+
+(async () => {{
+  // 1) Normal iOS voice call (ExposeSpeakersWithoutMicrophoneEnabled=true or mic already permitted):
+  //    Tapping "接听" synchronously primes <audio>.setSinkId('ios-receiver') inside the user gesture,
+  //    wires MediaStreamDestination -> <audio>, disconnects direct ctx.destination, and routes to 'earpiece'!
+  const ios1 = await runIosCase({{ hideOutputsBeforeGum: false }});
+  ios1.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信语音来电', name: '宝子', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  ios1.tapButton(ios1.els.actions.children[1]);
+  await flush(14);
+  ios1.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信语音通话', name: '宝子', status: '🟢 通话中',
+    mine: true, muted: false, camera: false, elapsed: 1, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  await flush(10);
+
+  if (ios1.getRoute() !== 'earpiece') {{
+    throw new Error('Expected iOS voice call answer to route to earpiece via MediaStream <audio>.setSinkId, got ' + ios1.getRoute() + ', sinkCalls=' + JSON.stringify(ios1.sinkCalls));
+  }}
+  if (ios1.getDestDisconnects() < 1) {{
+    throw new Error('Expected direct ctx.destination disconnected once MediaStream <audio> started playing');
+  }}
+  if (ios1.gains[0].gain.value !== 0.45) {{
+    throw new Error('Expected iOS earpiece gain=0.45, got ' + ios1.gains[0].gain.value);
+  }}
+
+  // Tapping "扬声器" (even when built-in speaker is labeled 'iPhone' rather than 'Speaker') resets setSinkId('') synchronously inside the tap gesture!
+  ios1.tapButton(ios1.els.actions.children[1]);
+  await flush(10);
+  if (ios1.getRoute() !== 'speaker' || ios1.gains[0].gain.value !== 1.8) {{
+    throw new Error('Expected iOS speaker ON to reset sinkId and route to speaker with gain=1.8, got route=' + ios1.getRoute() + ', gain=' + ios1.gains[0].gain.value + ', sinkCalls=' + JSON.stringify(ios1.sinkCalls));
+  }}
+
+  // Tapping "扬声器" OFF switches right back to 'earpiece' inside the tap gesture!
+  ios1.tapButton(ios1.els.actions.children[1]);
+  await flush(10);
+  if (ios1.getRoute() !== 'earpiece' || ios1.gains[0].gain.value !== 0.45) {{
+    throw new Error('Expected iOS speaker OFF to restore earpiece & gain=0.45, got route=' + ios1.getRoute());
+  }}
+
+  // 2) First-time mic prompt hid audiooutput until after getUserMedia resolved (outside gesture):
+  //    Post-await setSinkId rejection queues pendingSinkId, and the next user touch synchronously switches to 'earpiece'!
+  const ios2 = await runIosCase({{ hideOutputsBeforeGum: true }});
+  ios2.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'ringing', title: '微信语音来电', name: '小明', status: '🔔 响铃中…',
+    mine: false, muted: false, camera: false, answerable: true, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  ios2.tapButton(ios2.els.actions.children[1]);
+  await flush(14);
+  ios2.ws.onmessage({{data: JSON.stringify({{
+    type: 'state', phase: 'active', title: '微信语音通话', name: '小明', status: '🟢 通话中',
+    mine: true, muted: false, camera: false, elapsed: 1, videoCall: false, rate: 16000, frame: 320,
+  }})}});
+  await flush(10);
+  // Before user touches again, gesture-gated setSinkId was deferred; one screen touch promotes pendingSinkId -> 'earpiece'!
+  ios2.tapScreen();
+  await flush(8);
+  if (ios2.getRoute() !== 'earpiece') {{
+    throw new Error('Expected deferred pendingSinkId on iOS to switch to earpiece on next user touch, got ' + ios2.getRoute() + ', sinkCalls=' + JSON.stringify(ios2.sinkCalls));
+  }}
+
+  console.log('IOS_EARPIECE_OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+        res = subprocess.run([node, "-"], input=harness, capture_output=True, text=True, encoding="utf-8", timeout=15)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        self.assertIn("IOS_EARPIECE_OK", res.stdout)
+
+

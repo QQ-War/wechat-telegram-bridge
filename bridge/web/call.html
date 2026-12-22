@@ -399,7 +399,11 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   try {
     navigator.permissions.query({name: 'microphone'}).then((p) => {
       micGranted = p.state === 'granted';
-      p.onchange = () => { micGranted = p.state === 'granted'; };
+      if (micGranted) resolveAudioDevices();
+      p.onchange = () => {
+        micGranted = p.state === 'granted';
+        resolveAudioDevices();
+      };
     }).catch(() => {});
   } catch (e) {}
 
@@ -1211,9 +1215,9 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     decodeCompressedVideo(tile, f, false);
   }
 
-  const EARPIECE_RE = /earpiece|receiver|handset|听筒/i;
-  const HEADSET_RE = /headphone|headset|earbud|airpods|buds|hands-free|bluetooth|耳机|头戴|蓝牙/i;
-  const SPEAKER_RE = /speaker|loudspeaker|扬声器|外放|免提|built-in output|internal speaker|喇叭/i;
+  const EARPIECE_RE = /earpiece|receiver|handset|听筒|聽筒|接收器/i;
+  const HEADSET_RE = /headphone|headset|earbud|airpods|buds|hands-free|bluetooth|usb\s*audio|耳机|耳機|头戴|頭戴|蓝牙|藍牙/i;
+  const SPEAKER_RE = /speaker|loudspeaker|扬声器|揚聲器|外放|免提|built-in output|internal speaker|喇叭/i;
 
   function isVideoMode() {
     return !!(st && (st.videoCall || isCameraOn() || remoteTiles.size > 0));
@@ -1315,7 +1319,13 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     }
   }
 
-  let silentWavUrl = '', iosPrimedCtx = null, iosPrimeTimer = null, pendingIosCtx = null;
+  let silentWavUrl = '', iosPrimedCtx = null, iosPrimedSinkEl = null, iosPrimeTimer = null, pendingIosCtx = null;
+  function clearIosPrimedSink() {
+    if (!iosPrimedSinkEl) return;
+    const el = iosPrimedSinkEl;
+    iosPrimedSinkEl = null;
+    try { el.pause(); el.srcObject = null; if (el.parentNode) el.parentNode.removeChild(el); } catch (e) {}
+  }
   function primeIosAudio() {
     if (!IS_IOS_OR_SAFARI || !document.createElement) return;
     try {
@@ -1356,12 +1366,34 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     } catch (e) {}
   }
 
-  function primeIosGestureContext() {
+  function primeIosSinkElement(wantVideo) {
+    if (!IS_IOS_OR_SAFARI || !document || typeof document.createElement !== 'function') return null;
+    let el = iosPrimedSinkEl;
+    if (!el) {
+      const cand = createSinkAudioElement();
+      if (!cand || typeof cand.setSinkId !== 'function') return null;
+      el = cand;
+      iosPrimedSinkEl = el;
+    }
+    try { if (typeof el.load === 'function') el.load(); } catch (e) {}
+    const videoMode = !!wantVideo || isVideoMode();
+    const cachedOuts = cachedAudioDevices.outs;
+    const initSink = (speakerOn && !videoMode)
+      ? desiredSpeakerSinkId(cachedOuts)
+      : (videoMode ? '' : desiredVoiceSinkId(cachedOuts));
+    if (initSink || el._targetSinkId || el._appliedSinkId) {
+      setElementSinkId(el, initSink);
+    }
+    return el;
+  }
+
+  function primeIosGestureContext(wantVideo) {
     if (!IS_IOS_OR_SAFARI || audio || audioStarting) return;
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return;
     try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
     if (!(navigator && navigator.audioSession)) primeIosAudio();
+    primeIosSinkElement(wantVideo);
     if (!iosPrimedCtx || iosPrimedCtx.state === 'closed') {
       try { iosPrimedCtx = new AC({latencyHint: 'interactive'}); } catch (e) { iosPrimedCtx = null; }
     }
@@ -1372,6 +1404,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         if (iosPrimedCtx && !audio && !audioStarting) {
           try { iosPrimedCtx.close(); } catch (e) {}
           iosPrimedCtx = null;
+          clearIosPrimedSink();
           try { if (navigator.audioSession) navigator.audioSession.type = 'auto'; } catch (e) {}
         }
       }, 1200);
@@ -1673,7 +1706,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       tr.addEventListener('unmute', () => {
         if (audio === curAudio && curAudio.stream === stream) { checkAudio(); sendDiag(curAudio, 'mic_track_unmuted'); }
       });
-      tr.addEventListener('ended', () => { if (audio === curAudio) sendDiag(curAudio, 'mic_track_ended'); });
+      tr.addEventListener('ended', () => { if (audio === curAudio && curAudio.stream === stream) sendDiag(curAudio, 'mic_track_ended'); });
     }
   }
 
@@ -1774,7 +1807,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       // from a node with no input) unless it is told to stop.
       const oldNode = curAudio.node;
       try { if (oldNode && oldNode.port) { oldNode.port.onmessage = null; oldNode.port.postMessage({t: 'stop'}); } } catch (e) {}
-      const downstream = curAudio.voiceGain || curAudio.limiter || (curAudio.aec ? null : curAudio.ctx.destination);
+      const downstream = curAudio.voiceGain || curAudio.limiter || ((curAudio.aec || (curAudio.mediaSink && curAudio.mediaSink.isRouted())) ? null : curAudio.ctx.destination);
       if (curAudio.source) curAudio.source.connect(sp);
       if (downstream) sp.connect(downstream);
       if (curAudio.keepAlive) sp.connect(curAudio.keepAlive);
@@ -1852,7 +1885,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     // cancellation and auto-gain, which the raw fallback below loses. Tried once, only for a muted/ended track.
     if (curAudio.recoveryStage === 1 && canGum && !curAudio.reacquired && tr && (tr.muted || tr.readyState === 'ended')) {
       curAudio.reacquired = true;
-      replaceMicStream(curAudio, requestMic(), false, 'reacquire', 'silent_mic_reacquire');
+      replaceMicStream(curAudio, requestMic(curAudio.commInputId || ''), false, 'reacquire', 'silent_mic_reacquire');
       return;
     }
     if (curAudio.recoveryStage === 1 && canGum) {
@@ -1985,7 +2018,9 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     return {
       ctx: ctx, stream: stream, source: source, node: node, voiceGain: voiceGain, keepAlive: keepAlive,
       limiter: lim, out: outBus, engine: engine, aec: null, aecPending: false, bypassAec: false,
-      rawMic: false, reacquired: false, gum: '', sinkId: '', routeKey: '', rate: rate, frame: frame, ticks: 0, lastTicks: 0,
+      mediaSink: null, preSinkEl: null, rawMic: false, reacquired: false, gum: '',
+      sinkId: '', pendingSinkId: null, sinkReqSeq: 0, commInputId: '', commPendingId: '', commReqSeq: 0,
+      routeKey: '', rate: rate, frame: frame, ticks: 0, lastTicks: 0,
       txFrames: 0, txNonZero: 0, maxInPeak: 0, maxTxPeak: 0, micAlive: false, silentTicks: 0,
       recoveryStage: 0, recoveringMic: false, recovery: '', rxFrames: 0, hasIn: false,
       rxUnder: 0, rxUnderBase: 0, rxBufMs: 0, playDirty: false, playDiagAt: 0,
@@ -2019,7 +2054,14 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     const stream = curAudio.stream, rate = curAudio.rate, frame = curAudio.frame;
     const preferScript = curAudio.engine === 'scriptProcessor';
     const recentPcm = curAudio.recentPcm;
+    const rebuiltSinkEl = IS_IOS_OR_SAFARI ? primeIosSinkElement(isVideoMode()) : null;
+    if (rebuiltSinkEl) iosPrimedSinkEl = null;
     try { curAudio.aec && curAudio.aec.close(); } catch (e) {}
+    try { curAudio.mediaSink && curAudio.mediaSink.close(); } catch (e) {}
+    if (curAudio.preSinkEl) {
+      try { curAudio.preSinkEl.pause(); curAudio.preSinkEl.srcObject = null; } catch (e) {}
+      curAudio.preSinkEl = null;
+    }
     try { curAudio.ctx.onstatechange = null; } catch (e) {}
     try { curAudio.source && curAudio.source.disconnect(); } catch (e) {}
     try { curAudio.ctx.close(); } catch (e) {}
@@ -2027,12 +2069,30 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     if (IS_IOS_OR_SAFARI) unlockIosAudioContext(newCtx);
     else newCtx.resume().catch(() => {});
     createProcessorNode(newCtx, rate, frame, preferScript).then((built) => {
-      if (audio !== curAudio || ended) { try { newCtx.close(); } catch (_) {} return; }
+      if (audio !== curAudio || ended) {
+        if (rebuiltSinkEl) try { rebuiltSinkEl.pause(); if (rebuiltSinkEl.parentNode) rebuiltSinkEl.parentNode.removeChild(rebuiltSinkEl); } catch (_) {}
+        try { newCtx.close(); } catch (_) {}
+        return;
+      }
       const next = wireContextGraph(newCtx, stream, built.node, built.engine, rate, frame, recentPcm);
       next.bypassAec = curAudio.bypassAec;
       next.rawMic = curAudio.rawMic;
       next.reacquired = curAudio.reacquired;
       next.gum = curAudio.gum;
+      next.commInputId = curAudio.commInputId || '';
+      if (rebuiltSinkEl) {
+        next.preSinkEl = rebuiltSinkEl;
+        if (rebuiltSinkEl._appliedSinkId || rebuiltSinkEl._targetSinkId) {
+          const primedId = rebuiltSinkEl._appliedSinkId || rebuiltSinkEl._targetSinkId;
+          const sink = ensureMediaStreamSink(next);
+          if (sink) {
+            if (sink.el._appliedSinkId) next.sinkId = sink.el._appliedSinkId;
+            else if (sink.el._sinkPromise) {
+              sink.el._sinkPromise.then((ok) => { if (ok && audio === next && !next.sinkId) next.sinkId = primedId; });
+            }
+          }
+        }
+      }
       next.recovery = curAudio.recovery;
       next.recoveryStage = curAudio.recoveryStage;
       next.micAlive = curAudio.micAlive;
@@ -2062,8 +2122,10 @@ border-top-color:#fff;animation:spin .8s linear infinite}
 
   const MIC_CONSTRAINTS = {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1};
 
-  function requestMic() {
-    return navigator.mediaDevices.getUserMedia({audio: MIC_CONSTRAINTS, video: false}).catch((err) => {
+  function requestMic(deviceId) {
+    const constraints = deviceId ? Object.assign({deviceId: {exact: deviceId}}, MIC_CONSTRAINTS) : MIC_CONSTRAINTS;
+    return navigator.mediaDevices.getUserMedia({audio: constraints, video: false}).catch((err) => {
+      if (deviceId) return requestMic('');
       const en = err && err.name;
       if (en === 'OverconstrainedError' || en === 'NotReadableError' || en === 'AbortError') {
         return navigator.mediaDevices.getUserMedia({audio: true, video: false});
@@ -2103,7 +2165,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   // so Android VOICE_COMMUNICATION HAL and Bluetooth HFP profile switches settle first.
   // micFactory (optional) issues the microphone getUserMedia instead of requestMic(); it is called synchronously
   // at the point the plain request would have been made, and only when a new capture actually starts.
-  function startAudio(rate, frame, micFactory) {
+  function startAudio(rate, frame, micFactory, wantVideo) {
     if (audio) {
       if (audio.rate !== rate || audio.frame !== frame) {
         audio.node.port.postMessage({t: 'rate', net: rate, frame: frame});
@@ -2120,11 +2182,13 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
     audioT0 = nowMs();
     audioGumMs = -1;
-    let earlyCtx = null;
+    let earlyCtx = null, earlySinkEl = null;
     if (IS_IOS_OR_SAFARI) {
       clearTimeout(iosPrimeTimer);
       iosPrimeTimer = null;
       if (!(navigator && navigator.audioSession)) primeIosAudio();
+      earlySinkEl = primeIosSinkElement(wantVideo);
+      iosPrimedSinkEl = null;
       if (iosPrimedCtx && iosPrimedCtx.state !== 'closed') {
         earlyCtx = iosPrimedCtx;
         iosPrimedCtx = null;
@@ -2136,7 +2200,16 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         pendingIosCtx = earlyCtx;
       }
     }
-    const gum = micFactory ? micFactory() : requestMic();
+    const initInputId = (!micFactory && IS_ANDROID)
+      ? pickAndroidCommInputId(cachedAudioDevices.ins, !!wantVideo || isVideoMode(), speakerOn)
+      : '';
+    let resolvedInputId = '';
+    const gum = micFactory ? micFactory() : (
+      initInputId
+        ? navigator.mediaDevices.getUserMedia({audio: Object.assign({deviceId: {exact: initInputId}}, MIC_CONSTRAINTS), video: false})
+            .then((s) => { resolvedInputId = initInputId; return s; }, () => requestMic(''))
+        : requestMic('')
+    );
     audioStarting = (async () => {
       let ctx = earlyCtx, stream = null;
       try {
@@ -2193,6 +2266,21 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         }
         const curAudio = wireContextGraph(ctx, stream, node, engine, rate, frame);
         curAudio.gum = micFactory ? 'combined' : 'audio';
+        curAudio.commInputId = resolvedInputId;
+        if (earlySinkEl) {
+          curAudio.preSinkEl = earlySinkEl;
+          earlySinkEl = null;
+          if (curAudio.preSinkEl._appliedSinkId || curAudio.preSinkEl._targetSinkId) {
+            const primedId = curAudio.preSinkEl._appliedSinkId || curAudio.preSinkEl._targetSinkId;
+            const sink = ensureMediaStreamSink(curAudio);
+            if (sink) {
+              if (sink.el._appliedSinkId) curAudio.sinkId = sink.el._appliedSinkId;
+              else if (sink.el._sinkPromise) {
+                sink.el._sinkPromise.then((ok) => { if (ok && audio === curAudio && !curAudio.sinkId) curAudio.sinkId = primedId; });
+              }
+            }
+          }
+        }
         bindNodePort(curAudio, node);
         bindMicTrackEvents(curAudio, stream);
         audio = curAudio;
@@ -2215,6 +2303,10 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       } catch (e) {
         sendDiag(null, (e && (e.name ? e.name + ': ' + (e.message || '') : e.message)) || String(e));
         gum.then((s) => s.getTracks().forEach((t) => t.stop())).catch(() => {});
+        if (earlySinkEl) {
+          try { earlySinkEl.pause(); earlySinkEl.srcObject = null; if (earlySinkEl.parentNode) earlySinkEl.parentNode.removeChild(earlySinkEl); } catch (_) {}
+          earlySinkEl = null;
+        }
         if (ctx) try { ctx.close(); } catch (_) {}
         if (earlyCtx && earlyCtx !== ctx) try { earlyCtx.close(); } catch (_) {}
         throw e;
@@ -2264,30 +2356,197 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     });
   }
 
+  function createSinkAudioElement() {
+    if (!document || typeof document.createElement !== 'function') return null;
+    const el = document.createElement('audio');
+    if (!el) return null;
+    el.autoplay = true;
+    el.playsInline = true;
+    if (el.setAttribute) el.setAttribute('playsinline', '');
+    if (el.style) el.style.display = 'none';
+    el._appliedSinkId = '';
+    el._targetSinkId = '';
+    el._sinkPromise = null;
+    el._sinkSeq = 0;
+    return el;
+  }
+
+  function canUseMediaStreamSink(ctx) {
+    if (!ctx || typeof ctx.createMediaStreamDestination !== 'function' || !document || typeof document.createElement !== 'function') {
+      return false;
+    }
+    if (typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.setSinkId === 'function') {
+      return true;
+    }
+    try {
+      const probe = document.createElement('audio');
+      return !!(probe && typeof probe.setSinkId === 'function');
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // On iOS/Safari WebKit, AudioContext.prototype.setSinkId is unavailable and PlayAndRecord defaults to
+  // AVAudioSessionCategoryOptionDefaultToSpeaker unless an HTMLMediaElement playing a MediaStream selects the
+  // Receiver output device via <audio>.setSinkId(receiverId).
+  function ensureMediaStreamSink(curAudio) {
+    if (!curAudio || !curAudio.ctx || curAudio.ctx.state === 'closed') return null;
+    if (curAudio.mediaSink) return curAudio.mediaSink;
+    if (typeof curAudio.ctx.createMediaStreamDestination !== 'function') return null;
+    let el = curAudio.preSinkEl || null;
+    curAudio.preSinkEl = null;
+    if (!el) el = createSinkAudioElement();
+    if (!el || typeof el.setSinkId !== 'function') return null;
+    let msd = null, closed = false, routed = false, playPromise = null;
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (routed) {
+        routed = false;
+        try { if (curAudio.ctx.state !== 'closed' && !curAudio.aec) curAudio.out.connect(curAudio.ctx.destination); } catch (e) {}
+      }
+      try { if (msd) curAudio.out.disconnect(msd); } catch (e) {}
+      try { el.pause(); el.srcObject = null; if (el.parentNode) el.parentNode.removeChild(el); } catch (e) {}
+      msd = null;
+    };
+    try {
+      msd = curAudio.ctx.createMediaStreamDestination();
+      curAudio.out.connect(msd);
+      if (!el.parentNode && document.body && document.body.appendChild) document.body.appendChild(el);
+      el.srcObject = msd.stream;
+      const startPlay = () => {
+        if (closed || curAudio.ctx.state === 'closed') return Promise.resolve(false);
+        try {
+          const p = el.play();
+          playPromise = (p && typeof p.then === 'function')
+            ? p.then(() => {
+                if (!closed && !routed && curAudio.ctx.state !== 'closed') {
+                  routed = true;
+                  try { curAudio.out.disconnect(curAudio.ctx.destination); } catch (e) {}
+                }
+                return routed;
+              }, () => false)
+            : Promise.resolve((() => {
+                if (!closed && !routed) {
+                  routed = true;
+                  try { curAudio.out.disconnect(curAudio.ctx.destination); } catch (e) {}
+                }
+                return routed;
+              })());
+          return playPromise;
+        } catch (e) {
+          return Promise.resolve(false);
+        }
+      };
+      startPlay();
+      const sink = {
+        el: el,
+        play: startPlay,
+        ready: () => playPromise || Promise.resolve(routed),
+        isRouted: () => routed && !closed,
+        close: cleanup,
+      };
+      curAudio.mediaSink = sink;
+      return sink;
+    } catch (e) {
+      cleanup();
+      return null;
+    }
+  }
+
+  // Calls el.setSinkId synchronously on the caller's stack frame so WebKit SpeakerSelectionRequiresUserGesture
+  // sees the active transient user gesture, and avoids redundant post-await setSinkId calls when already applied.
+  function setElementSinkId(el, sinkId) {
+    const id = sinkId || '';
+    if (!el || typeof el.setSinkId !== 'function') return Promise.resolve(false);
+    if (el._sinkPromise && el._targetSinkId === id) return el._sinkPromise;
+    if (!el._sinkPromise && el._appliedSinkId === id) return Promise.resolve(true);
+    const seq = (el._sinkSeq = (el._sinkSeq || 0) + 1);
+    el._targetSinkId = id;
+    let rawP;
+    try {
+      rawP = el.setSinkId(id);
+    } catch (e) {
+      if (el._sinkSeq === seq) el._targetSinkId = el._appliedSinkId || '';
+      return Promise.resolve(false);
+    }
+    const tracked = Promise.resolve(rawP).then(() => {
+      if (el._sinkSeq === seq) {
+        el._appliedSinkId = id;
+        el._sinkPromise = null;
+      }
+      return el._sinkSeq === seq;
+    }, () => {
+      if (el._sinkSeq === seq) {
+        el._sinkPromise = null;
+        el._targetSinkId = el._appliedSinkId || '';
+      }
+      return false;
+    });
+    el._sinkPromise = tracked;
+    return tracked;
+  }
+
   function canSwitchSink(curAudio) {
     if (!curAudio) return false;
     if (typeof curAudio.ctx.setSinkId === 'function') return true;
     if (curAudio.aec && curAudio.aec.el && typeof curAudio.aec.el.setSinkId === 'function') return true;
-    return typeof HTMLMediaElement !== 'undefined' && HTMLMediaElement.prototype && typeof HTMLMediaElement.prototype.setSinkId === 'function';
+    if (curAudio.mediaSink && curAudio.mediaSink.el && typeof curAudio.mediaSink.el.setSinkId === 'function') return true;
+    return canUseMediaStreamSink(curAudio.ctx);
   }
 
   async function applySinkId(curAudio, sinkId) {
     if (!curAudio || curAudio.ctx.state === 'closed') return false;
     const id = sinkId || '';
-    let ok = false;
-    if (typeof curAudio.ctx.setSinkId === 'function') {
+    const seq = (curAudio.sinkReqSeq = (curAudio.sinkReqSeq || 0) + 1);
+    let ok = false, tried = false;
+    const hasCtxSink = typeof curAudio.ctx.setSinkId === 'function';
+    const hasAecSink = !!(curAudio.aec && curAudio.aec.el && typeof curAudio.aec.el.setSinkId === 'function');
+    if (hasCtxSink) {
+      tried = true;
       try { await curAudio.ctx.setSinkId(id); ok = true; } catch (e) {}
     }
-    if (curAudio.aec && curAudio.aec.el && typeof curAudio.aec.el.setSinkId === 'function') {
+    if (hasAecSink) {
+      tried = true;
       try { await curAudio.aec.el.setSinkId(id); ok = true; } catch (e) {}
     }
-    if (ok) curAudio.sinkId = id;
+    if (!hasCtxSink && !hasAecSink && (id || curAudio.mediaSink || curAudio.sinkId || (curAudio.preSinkEl && (curAudio.preSinkEl._appliedSinkId || curAudio.preSinkEl._targetSinkId)))) {
+      const sink = ensureMediaStreamSink(curAudio);
+      if (sink && sink.el) {
+        tried = true;
+        const okEl = await setElementSinkId(sink.el, id);
+        if (okEl) {
+          await sink.ready();
+          ok = true;
+        }
+      }
+    } else if (!id && !hasCtxSink && !hasAecSink && !curAudio.mediaSink) {
+      ok = true;
+    }
+    if (curAudio.sinkReqSeq !== seq) return ok;
+    if (ok) {
+      curAudio.sinkId = id;
+      curAudio.pendingSinkId = null;
+    } else if (tried && IS_IOS_OR_SAFARI && curAudio.sinkId !== id) {
+      curAudio.pendingSinkId = id;
+    }
     return ok;
   }
 
-  async function resolveAudioOutputs() {
-    const res = {all: [], speaker: null, earpiece: null, headset: null};
-    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') return res;
+  function emptyDeviceBucket() {
+    return {all: [], speaker: null, earpiece: null, headset: null};
+  }
+  let cachedAudioDevices = {outs: emptyDeviceBucket(), ins: emptyDeviceBucket()};
+
+  // Chromium Android exposes paired communication routes ('Speakerphone', 'Wired headset', 'Headset earpiece',
+  // 'Bluetooth headset', 'USB audio') under kind === 'audioinput' rather than 'audiooutput', selecting Android's
+  // active CommunicationDevice via the deviceId passed to getUserMedia().
+  async function resolveAudioDevices() {
+    const outs = emptyDeviceBucket(), ins = emptyDeviceBucket();
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+      cachedAudioDevices = {outs: outs, ins: ins};
+      return cachedAudioDevices;
+    }
     try {
       const list = await navigator.mediaDevices.enumerateDevices();
       const pick = (cur, cand) => {
@@ -2296,17 +2555,104 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         const candGeneric = cand.deviceId === 'default' || cand.deviceId === 'communications';
         return curGeneric && !candGeneric ? cand : cur;
       };
+      const classify = (bucket, d) => {
+        bucket.all.push(d);
+        const lbl = d.label || '';
+        if (EARPIECE_RE.test(lbl)) bucket.earpiece = pick(bucket.earpiece, d);
+        else if (HEADSET_RE.test(lbl)) bucket.headset = pick(bucket.headset, d);
+        else if (SPEAKER_RE.test(lbl)) bucket.speaker = pick(bucket.speaker, d);
+      };
       for (let i = 0; i < list.length; i++) {
         const d = list[i];
-        if (!d || d.kind !== 'audiooutput' || !d.deviceId) continue;
-        res.all.push(d);
-        const lbl = d.label || '';
-        if (EARPIECE_RE.test(lbl)) res.earpiece = pick(res.earpiece, d);
-        else if (HEADSET_RE.test(lbl)) res.headset = pick(res.headset, d);
-        else if (SPEAKER_RE.test(lbl)) res.speaker = pick(res.speaker, d);
+        if (!d || !d.deviceId) continue;
+        if (d.kind === 'audiooutput') {
+          classify(outs, d);
+        } else if (d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications') {
+          classify(ins, d);
+        }
       }
     } catch (e) {}
-    return res;
+    cachedAudioDevices = {outs: outs, ins: ins};
+    return cachedAudioDevices;
+  }
+
+  function pickAndroidCommInputId(ins, video, speaker) {
+    if (!IS_ANDROID || !ins) return '';
+    if (speaker && !video) return (ins.speaker && ins.speaker.deviceId) || '';
+    if (ins.headset && ins.headset.deviceId) return ins.headset.deviceId;
+    if (video) return (ins.speaker && ins.speaker.deviceId) || '';
+    return (ins.earpiece && ins.earpiece.deviceId) || '';
+  }
+
+  async function switchAndroidCommInput(curAudio, targetInputId) {
+    if (!curAudio || audio !== curAudio || ended || curAudio.ctx.state === 'closed' || !targetInputId) return false;
+    if (curAudio.rawMic || curAudio.recoveringMic) return false;
+    if (curAudio.commInputId === targetInputId && !curAudio.commPendingId) return true;
+    if (curAudio.commPendingId === targetInputId) return false;
+    if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') return false;
+    const seq = (curAudio.commReqSeq = (curAudio.commReqSeq || 0) + 1);
+    curAudio.commPendingId = targetInputId;
+    const exactConstraints = {audio: Object.assign({deviceId: {exact: targetInputId}}, MIC_CONSTRAINTS), video: false};
+    const oldStream = curAudio.stream;
+    let fresh = null, resolvedId = targetInputId, stoppedOldEarly = false;
+    try {
+      // Acquire the new communication stream before stopping the old one so Chromium AudioManagerAndroid
+      // never observes zero active input streams and never drops MODE_IN_COMMUNICATION mid-call.
+      fresh = await navigator.mediaDevices.getUserMedia(exactConstraints);
+    } catch (err) {
+      const en = err && err.name;
+      if (en === 'NotReadableError' || en === 'AbortError') {
+        if (audio !== curAudio || ended || curAudio.ctx.state === 'closed' || curAudio.commReqSeq !== seq) return false;
+        stoppedOldEarly = true;
+        try { oldStream && oldStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+        try {
+          fresh = await navigator.mediaDevices.getUserMedia(exactConstraints);
+        } catch (err2) {
+          try {
+            fresh = await requestMic('');
+            resolvedId = '';
+          } catch (err3) {
+            if (curAudio.commReqSeq === seq) curAudio.commPendingId = '';
+            return false;
+          }
+        }
+      } else {
+        if (curAudio.commReqSeq === seq) curAudio.commPendingId = '';
+        return false;
+      }
+    }
+    if (audio !== curAudio || ended || curAudio.ctx.state === 'closed' || curAudio.commReqSeq !== seq) {
+      try { fresh && fresh.getTracks().forEach((t) => t.stop()); } catch (e) {}
+      return false;
+    }
+    curAudio.commPendingId = '';
+    const prevStream = curAudio.stream;
+    try { fresh.getTracks().forEach((t) => { if ('enabled' in t) t.enabled = true; }); } catch (e) {}
+    try { curAudio.source && curAudio.source.disconnect(); } catch (e) {}
+    const freshSrc = curAudio.ctx.createMediaStreamSource(fresh);
+    freshSrc.connect(curAudio.node);
+    curAudio.stream = fresh;
+    curAudio.source = freshSrc;
+    curAudio.commInputId = resolvedId;
+    bindMicTrackEvents(curAudio, fresh);
+    if (!stoppedOldEarly) {
+      try { prevStream && prevStream !== fresh && prevStream.getTracks().forEach((t) => t.stop()); } catch (e) {}
+    }
+    return true;
+  }
+
+  function desiredVoiceSinkId(outs) {
+    if (!outs) return '';
+    return (outs.earpiece && outs.earpiece.deviceId) || (outs.headset && outs.headset.deviceId) || '';
+  }
+
+  function desiredSpeakerSinkId(outs) {
+    if (!outs) return speakerSinkId || '';
+    let target = (outs.speaker && outs.speaker.deviceId) || '';
+    if (!target && speakerSinkId && (!outs.all.length || outs.all.some((d) => d.deviceId === speakerSinkId))) {
+      target = speakerSinkId;
+    }
+    return target;
   }
 
   // Phone earpieces playing full-scale AGC-normalized WeChat PCM (plus the limiter's ~1 dB makeup gain) feel
@@ -2335,26 +2681,52 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     const curAudio = audio;
     syncWorkletSpeaker();
     if (!curAudio || curAudio.ctx.state === 'closed') return;
-    curAudio.routeKey = (isVideoMode() ? 'v' : 'a') + ':' + (speakerOn ? '1' : '0');
+    const videoMode = isVideoMode();
+    const wantSpeaker = speakerOn && !videoMode;
+    curAudio.routeKey = (videoMode ? 'v' : 'a') + ':' + (speakerOn ? '1' : '0');
     applySpeakerGain(curAudio);
     if (IS_IOS_OR_SAFARI) {
       try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
       if (fromTap && curAudio.ctx.state !== 'running') curAudio.ctx.resume().catch(() => {});
     }
-    const wantSpeaker = speakerOn && !isVideoMode();
     const sinkCapable = canSwitchSink(curAudio);
-    const outs = await resolveAudioOutputs();
+
+    // WebKit validates SpeakerSelectionRequiresUserGesture synchronously before any await; apply the cached
+    // target sink immediately on the tap stack frame before awaiting enumerateDevices().
+    let tapSinkP = null;
+    if (fromTap && IS_IOS_OR_SAFARI && sinkCapable) {
+      const cachedOuts = cachedAudioDevices.outs;
+      const immSink = wantSpeaker
+        ? desiredSpeakerSinkId(cachedOuts)
+        : (videoMode ? '' : desiredVoiceSinkId(cachedOuts));
+      const activeSink = (curAudio.mediaSink && curAudio.mediaSink.el && (curAudio.mediaSink.el._targetSinkId || curAudio.mediaSink.el._appliedSinkId)) || curAudio.sinkId || '';
+      if (immSink !== curAudio.sinkId || immSink !== activeSink || curAudio.pendingSinkId !== null) {
+        tapSinkP = applySinkId(curAudio, immSink);
+      }
+    }
+    if (tapSinkP) await tapSinkP;
+
+    const devs = await resolveAudioDevices();
     if (audio !== curAudio || curAudio.ctx.state === 'closed') return;
+    const outs = devs.outs, ins = devs.ins;
+
+    if (IS_ANDROID) {
+      const wantCommInput = pickAndroidCommInputId(ins, isVideoMode(), speakerOn);
+      if (wantCommInput) {
+        await switchAndroidCommInput(curAudio, wantCommInput);
+        if (audio !== curAudio || curAudio.ctx.state === 'closed') return;
+      }
+    }
+
+    const nowVideo = isVideoMode();
+    const nowWantSpeaker = speakerOn && !nowVideo;
 
     // Telegram Android Mini App WebView already engages Android hardware AEC via getUserMedia; spinning up a local
     // RTCPeerConnection loopback inside the embedded WebView conflicts with AudioRecord and zeros mic capture.
     const tgAndroidWebView = IS_ANDROID && !!tg;
 
-    if (wantSpeaker) {
-      let targetSink = (outs.speaker && outs.speaker.deviceId) || '';
-      if (!targetSink && speakerSinkId && (!outs.all.length || outs.all.some((d) => d.deviceId === speakerSinkId))) {
-        targetSink = speakerSinkId;
-      }
+    if (nowWantSpeaker) {
+      let targetSink = desiredSpeakerSinkId(outs);
       if (!targetSink && fromTap && sinkCapable && navigator.mediaDevices && typeof navigator.mediaDevices.selectAudioOutput === 'function') {
         try {
           const picked = await navigator.mediaDevices.selectAudioOutput();
@@ -2377,9 +2749,13 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         if (ok) return;
         if (targetSink === speakerSinkId) speakerSinkId = '';
       }
+      if (curAudio.sinkId && sinkCapable) {
+        await applySinkId(curAudio, '');
+        if (audio !== curAudio || curAudio.ctx.state === 'closed') return;
+      }
       if (IS_ANDROID) {
         // Android WebView / Chrome without discrete speaker sinkId: routing directly to ctx.destination
-        // exits telephony earpiece routing and plays on the USAGE_MEDIA main loudspeaker.
+        // exits telephony earpiece routing and plays on the main loudspeaker.
         curAudio.bypassAec = true;
         if (curAudio.aec) { curAudio.aec.close(); curAudio.aec = null; }
         return;
@@ -2388,10 +2764,13 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         curAudio.bypassAec = false;
         ensureAecLoopback(curAudio);
       }
-    } else if (tgAndroidWebView || (IS_ANDROID && isVideoMode() && !outs.headset)) {
+    } else if (tgAndroidWebView || (IS_ANDROID && nowVideo && !outs.headset && !ins.headset)) {
       curAudio.bypassAec = true;
       if (curAudio.aec) { curAudio.aec.close(); curAudio.aec = null; }
-      if (isVideoMode() && curAudio.sinkId && sinkCapable) {
+      if (!nowVideo && sinkCapable) {
+        const backSink = desiredVoiceSinkId(outs);
+        if (curAudio.sinkId !== backSink) await applySinkId(curAudio, backSink);
+      } else if (nowVideo && curAudio.sinkId && sinkCapable) {
         await applySinkId(curAudio, '');
       }
     } else {
@@ -2399,10 +2778,10 @@ border-top-color:#fff;animation:spin .8s linear infinite}
         curAudio.bypassAec = false;
         ensureAecLoopback(curAudio);
       }
-      if (!isVideoMode() && sinkCapable) {
-        const backSink = (outs.earpiece && outs.earpiece.deviceId) || (outs.headset && outs.headset.deviceId) || '';
+      if (!nowVideo && sinkCapable) {
+        const backSink = desiredVoiceSinkId(outs);
         if (curAudio.sinkId !== backSink) await applySinkId(curAudio, backSink);
-      } else if (isVideoMode() && curAudio.sinkId && sinkCapable) {
+      } else if (nowVideo && curAudio.sinkId && sinkCapable) {
         await applySinkId(curAudio, '');
       }
     }
@@ -2412,12 +2791,16 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     if (!st || !st.mine) return;
     speakerOn = !speakerOn;
     haptic('light');
-    render();
     syncAudioRoute(true);
+    render();
   }
+  resolveAudioDevices();
   try {
     if (navigator.mediaDevices && typeof navigator.mediaDevices.addEventListener === 'function') {
-      navigator.mediaDevices.addEventListener('devicechange', () => { if (audio) syncAudioRoute(false); });
+      navigator.mediaDevices.addEventListener('devicechange', () => {
+        if (audio) syncAudioRoute(false);
+        else resolveAudioDevices();
+      });
     }
   } catch (e) {}
 
@@ -2590,6 +2973,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   function checkAudio() {
     if (!audio) return;
     if (audio.aec && audio.aec.el && audio.aec.el.paused) audio.aec.el.play().catch(() => {});
+    if (audio.mediaSink && audio.mediaSink.el && audio.mediaSink.el.paused) audio.mediaSink.play();
     const s = audio.ctx.state;
     if (s === 'running') {
       clearSoundTimers();
@@ -2634,6 +3018,12 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       }
     }
     if (audio.aec && audio.aec.el && audio.aec.el.paused) audio.aec.el.play().catch(() => {});
+    if (audio.mediaSink && audio.mediaSink.el && audio.mediaSink.el.paused) audio.mediaSink.play();
+    if (audio.pendingSinkId !== null && audio.pendingSinkId !== undefined) {
+      const retrySink = audio.pendingSinkId;
+      audio.pendingSinkId = null;
+      applySinkId(audio, retrySink);
+    }
     if (audio.stalled) {
       rebuildAudioContext(audio);
       return;
@@ -2667,12 +3057,18 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       try { iosPrimedCtx.close(); } catch (e) {}
       iosPrimedCtx = null;
     }
+    clearIosPrimedSink();
     pendingIosCtx = null;
     clearTimeout(audioWatchTimer);
     audioWatchTimer = null;
     if (soundHint || micHint) { soundHint = false; micHint = false; hint(''); }
     if (!audio) return;
     try { audio.aec && audio.aec.close(); } catch (e) {}
+    try { audio.mediaSink && audio.mediaSink.close(); } catch (e) {}
+    if (audio.preSinkEl) {
+      try { audio.preSinkEl.pause(); audio.preSinkEl.srcObject = null; if (audio.preSinkEl.parentNode) audio.preSinkEl.parentNode.removeChild(audio.preSinkEl); } catch (e) {}
+      audio.preSinkEl = null;
+    }
     try { audio.ctx.onstatechange = null; } catch (e) {}
     try { audio.source && audio.source.disconnect(); } catch (e) {}
     try { audio.keepAlive && audio.keepAlive.disconnect(); } catch (e) {}
@@ -2729,7 +3125,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     let camIn = null;
     const combine = wantVideo && IS_IOS_OR_SAFARI && !audio && !audioStarting;
     const audioP = startAudio(st.rate || 16000, st.frame || 320,
-      combine ? combinedMicCameraFactory(camFacing, (p) => { camIn = p; }) : null);
+      combine ? combinedMicCameraFactory(camFacing, (p) => { camIn = p; }) : null, wantVideo);
     const camP = wantVideo ? startCamera(camFacing, camIn).catch(() => null) : null;
     const caps = await videoCapsReady;
     let camOk = false;
@@ -2773,6 +3169,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     if (!st || !st.mine) return;
     const next = !isCameraOn();
     if (next) {
+      if (IS_IOS_OR_SAFARI && audio && audio.sinkId) applySinkId(audio, '');
       try { await startCamera(camFacing); } catch (e) {
         hint('无法开启摄像头，请检查权限', true);
         browserFallback();
@@ -2829,7 +3226,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
   $('pip').onclick = flipCamera;
 
   const MEDIA_ACTIONS = {answer: true, dial: true, join: true, attach: true};
-  function button(cls, icon, label, onClick, action) {
+  function button(cls, icon, label, onClick, action, wantVideo) {
     const b = document.createElement('button');
     const busy = pending && pending.action === action;
     b.className = 'btn ' + cls + (busy ? ' busy' : '');
@@ -2837,7 +3234,8 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     b.innerHTML = '<span class="c">' + icon + '</span>';
     b.appendChild(document.createTextNode(label));
     if (MEDIA_ACTIONS[action]) {
-      b.addEventListener('touchend', () => { if (!b.disabled) primeIosGestureContext(); });
+      const videoHint = wantVideo !== undefined ? !!wantVideo : !!(st && (st.videoCall || st.camera));
+      b.addEventListener('touchend', () => { if (!b.disabled) primeIosGestureContext(videoHint); });
     }
     b.onclick = onClick;
     return b;
@@ -3006,17 +3404,17 @@ border-top-color:#fff;animation:spin .8s linear infinite}
       addBtn(button('red', ICON.hangup, '拒接', () => act('reject'), 'reject'));
       if (st.answerable) {
         addBtn(button('green', st.videoCall ? ICON.cam : ICON.phone, st.videoCall ? '视频接听' : '接听',
-          () => withMedia('answer', !!st.videoCall), 'answer'));
+          () => withMedia('answer', !!st.videoCall), 'answer', !!st.videoCall));
       } else if (!$('hint').textContent) {
         hint('当前 agent-wechat 不支持在网页接听此通话');
       }
     } else if (p === 'invite') {
       if (st.joinable) {
         if (st.videoEnabled) {
-          addBtn(button('glass', ICON.phone, '语音加入', () => withMedia('join', false), 'join'));
-          addBtn(button('green', ICON.cam, '视频加入', () => withMedia('join', true), 'join'));
+          addBtn(button('glass', ICON.phone, '语音加入', () => withMedia('join', false), 'join', false));
+          addBtn(button('green', ICON.cam, '视频加入', () => withMedia('join', true), 'join', true));
         } else {
-          addBtn(button('green', ICON.phone, '加入', () => withMedia('join', false), 'join'));
+          addBtn(button('green', ICON.phone, '加入', () => withMedia('join', false), 'join', false));
         }
       } else if (!$('hint').textContent) {
         hint('当前 agent-wechat 不支持加入群语音通话');
@@ -3024,12 +3422,12 @@ border-top-color:#fff;animation:spin .8s linear infinite}
     } else if (p === 'dial') {
       if (st.dialable) {
         addBtn(button('green', st.videoCall ? ICON.cam : ICON.phone, st.videoCall ? '视频呼叫' : '呼叫',
-          () => withMedia('dial', !!st.videoCall), 'dial'));
+          () => withMedia('dial', !!st.videoCall), 'dial', !!st.videoCall));
       }
       if (!$('hint').classList.contains('err')) hint(st.note || '');
     } else if (p === 'calling') {
       if (!st.mine) {
-        addBtn(button('green', ICON.headset, '切换到此设备', () => withMedia('attach', !!st.camera), 'attach'));
+        addBtn(button('green', ICON.headset, '切换到此设备', () => withMedia('attach', !!st.camera), 'attach', !!(st.camera || st.videoCall)));
       } else if (isCameraOn() && camStream) {
         addBtn(button('glass', ICON.flip, '翻转镜头', flipCamera, 'flip'));
       }
@@ -3052,7 +3450,7 @@ border-top-color:#fff;animation:spin .8s linear infinite}
           }
         }
       } else {
-        addBtn(button('green', ICON.headset, '在此接听', () => withMedia('attach', !!st.camera), 'attach'));
+        addBtn(button('green', ICON.headset, '在此接听', () => withMedia('attach', !!st.camera), 'attach', !!(st.camera || st.videoCall)));
       }
       addBtn(button('red', ICON.hangup, '挂断', () => act('hangup'), 'hangup'));
       if (audio && st.rate && audio.rate !== st.rate) startAudio(st.rate, st.frame);
