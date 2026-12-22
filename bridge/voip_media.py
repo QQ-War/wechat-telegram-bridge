@@ -35,6 +35,7 @@ TX_QUIET_PEAK = 400
 _LIBX264_CACHE: dict[str, bool] = {}
 _START_CODE_RE = re.compile(rb"\x00\x00\x00\x01|(?<!\x00)\x00\x00\x01")
 _RAW_READ_CHUNK_BYTES = 4096
+_INITIAL_AVIO_PRIME_BYTES = 32768
 
 
 def _decode_jpeg_to_i420(payload: bytes, out_w: int, out_h: int) -> bytes | None:
@@ -588,6 +589,7 @@ class FFmpegVideoDecoder:
         self._cur_kind: int | None = None
         self._cur_rot: int = 0
         self._rot_queue: deque[int] = deque(maxlen=64)
+        self._primed_avio: bool = False
         self._accepted_kind: int | None = None
         self._queue: asyncio.Queue[tuple[int, int, bytes] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task | None = None
@@ -687,6 +689,7 @@ class FFmpegVideoDecoder:
         self._proc = proc
         self._cur_kind = kind
         self._rot_queue.clear()
+        self._primed_avio = False
         self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h))
         self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-decoder({demuxer})"))
         return proc
@@ -725,9 +728,12 @@ class FFmpegVideoDecoder:
                 self._rot_queue.append(rot)
                 # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + trailing_zero_8bits (0x00)
                 # so libavcodec's raw h264/hevc parser closes and decodes this AU immediately with zero frame lag.
+                # Prime the first packet of each newly spawned FFmpeg process to 32 KiB (libavformat IO_BUFFER_SIZE).
                 aud = b"\x00\x00\x00\x01\x09\xf0" if kind == WXCM_KIND_H264 else b"\x00\x00\x00\x01\x46\x01\x50"
                 framed = payload + aud
-                pad = b"\x00" * max(0, _RAW_READ_CHUNK_BYTES - len(framed))
+                target_chunk = _RAW_READ_CHUNK_BYTES if self._primed_avio else _INITIAL_AVIO_PRIME_BYTES
+                self._primed_avio = True
+                pad = b"\x00" * max(0, target_chunk - len(framed))
                 try:
                     proc.stdin.write(framed + pad)
                     await proc.stdin.drain()

@@ -2900,16 +2900,19 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         )
         try:
             src = _make_i420_quadrant_frame(160, 120)
-            for idx in range(5):
-                await enc.push_i420(src, 160, 120, rotation_deg=0 if idx == 0 else 90)
-                await asyncio.sleep(0.08)
-            await self._wait_until(lambda: len(pkts) >= 4, timeout=4.0)
-            await dec.push_packet(pkts[0][0], pkts[0][1], pkts[0][2])  # IDR rot=0
+            await enc.push_i420(src, 160, 120, rotation_deg=0)
+            await self._wait_until(lambda: len(pkts) >= 1, timeout=4.0)
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while len(pkts) < 8 and asyncio.get_running_loop().time() < deadline:
+                await enc.push_i420(src, 160, 120, rotation_deg=90)
+                await asyncio.sleep(0.07)
+            await self._wait_until(lambda: len(pkts) >= 6, timeout=4.0)
+            await dec.push_packet(pkts[0][0], pkts[0][1] & ~0x0C, pkts[0][2])  # IDR rot=0
             await self._wait_until(lambda: dec._proc is not None, timeout=4.0)
             first_pid = dec._proc.pid if dec._proc else None
             self.assertIsNotNone(first_pid)
-            for pkt in pkts[1:4]:
-                await dec.push_packet(pkt[0], pkt[1] | 0x04, pkt[2])  # P-frames rot=90
+            for pkt in pkts[1:8]:
+                await dec.push_packet(pkt[0], (pkt[1] & ~0x0C) | 0x04, pkt[2])  # P-frames rot=90
             await self._wait_until(lambda: len(decoded_rots) >= 2, timeout=4.0)
             self.assertEqual(dec._proc.pid if dec._proc else None, first_pid)
             self.assertEqual(decoded_rots[:2], [0, 90])
