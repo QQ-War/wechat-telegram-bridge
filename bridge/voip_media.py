@@ -531,24 +531,32 @@ async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
     if proc.returncode is None:
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.kill()
-    with contextlib.suppress(Exception):
-        await asyncio.wait_for(proc.wait(), timeout=2.0)
-    for stream in (proc.stdout, proc.stderr):
-        tr = getattr(stream, "_transport", None)
-        if tr is not None:
-            with contextlib.suppress(Exception):
-                tr.close()
+    try:
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError, ProcessLookupError, OSError):
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            tr = getattr(stream, "_transport", None)
+            if tr is not None:
+                with contextlib.suppress(Exception):
+                    tr.close()
 
 
 async def _drain_ffmpeg_stderr(proc: asyncio.subprocess.Process, label: str) -> None:
     if proc.stderr is None:
         return
+    last_logged = -1e9
     try:
-        raw = await proc.stderr.read(8192)
-        if raw:
-            msg = raw.decode("utf-8", errors="replace").strip()
-            if msg:
-                log.warning("FFmpeg %s stderr: %s", label, msg[:400])
+        while True:
+            raw = await proc.stderr.read(8192)
+            if not raw:
+                break
+            now = time.monotonic()
+            if now - last_logged >= 10.0:
+                msg = raw.decode("utf-8", errors="replace").strip()
+                if msg:
+                    last_logged = now
+                    log.warning("FFmpeg %s stderr: %s", label, msg[:400])
     except (ConnectionError, OSError):
         pass
     except asyncio.CancelledError:
@@ -579,6 +587,7 @@ class FFmpegVideoDecoder:
         self._proc: asyncio.subprocess.Process | None = None
         self._cur_kind: int | None = None
         self._cur_rot: int = 0
+        self._rot_queue: deque[int] = deque(maxlen=64)
         self._accepted_kind: int | None = None
         self._queue: asyncio.Queue[tuple[int, int, bytes] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task | None = None
@@ -613,6 +622,9 @@ class FFmpegVideoDecoder:
                 self._need_kf = False
 
         if inter_coded:
+            if self._proc is not None and self._proc.returncode is not None:
+                self._seen_kf = False
+                self._need_kf = True
             if not self._seen_kf and not is_kf:
                 self._need_kf = True
                 await self._request_kf_maybe()
@@ -635,12 +647,11 @@ class FFmpegVideoDecoder:
             self._writer_task = asyncio.create_task(self._writer_loop())
         await self._queue.put((kind, flags, payload))
 
-    async def _ensure_proc(self, kind: int, rot: int) -> asyncio.subprocess.Process | None:
+    async def _ensure_proc(self, kind: int) -> asyncio.subprocess.Process | None:
         if (
             self._proc is not None
             and self._proc.returncode is None
             and self._cur_kind == kind
-            and self._cur_rot == rot
         ):
             return self._proc
         await self._stop_proc()
@@ -675,8 +686,8 @@ class FFmpegVideoDecoder:
         )
         self._proc = proc
         self._cur_kind = kind
-        self._cur_rot = rot
-        self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h, rot))
+        self._rot_queue.clear()
+        self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h))
         self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-decoder({demuxer})"))
         return proc
 
@@ -697,10 +708,21 @@ class FFmpegVideoDecoder:
                     if i420 is not None and not self._closed:
                         await self.on_frame(i420, self.out_width, self.out_height, 0)
                     continue
+                if (
+                    kind in (WXCM_KIND_H264, WXCM_KIND_H265)
+                    and (self._proc is None or self._proc.returncode is not None)
+                    and not (flags & 0x01)
+                ):
+                    self._seen_kf = False
+                    self._need_kf = True
+                    await self._request_kf_maybe()
+                    continue
                 rot = wxcm_flag_to_rotation(flags) if kind in (WXCM_KIND_H264, WXCM_KIND_H265) else 0
-                proc = await self._ensure_proc(kind, rot)
+                proc = await self._ensure_proc(kind)
                 if proc is None or proc.stdin is None:
                     continue
+                self._cur_rot = rot
+                self._rot_queue.append(rot)
                 # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + trailing_zero_8bits (0x00)
                 # so libavcodec's raw h264/hevc parser closes and decodes this AU immediately with zero frame lag.
                 aud = b"\x00\x00\x00\x01\x09\xf0" if kind == WXCM_KIND_H264 else b"\x00\x00\x00\x01\x46\x01\x50"
@@ -710,7 +732,12 @@ class FFmpegVideoDecoder:
                     proc.stdin.write(framed + pad)
                     await proc.stdin.drain()
                 except (ConnectionError, BrokenPipeError, OSError):
+                    if kind in (WXCM_KIND_H264, WXCM_KIND_H265):
+                        self._seen_kf = False
+                        self._need_kf = True
                     await self._stop_proc()
+                    if kind in (WXCM_KIND_H264, WXCM_KIND_H265):
+                        await self._request_kf_maybe()
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -719,15 +746,19 @@ class FFmpegVideoDecoder:
             if self._writer_task is asyncio.current_task():
                 self._writer_task = None
 
-    async def _reader_loop(self, proc: asyncio.subprocess.Process, width: int, height: int, rot: int) -> None:
+    async def _reader_loop(self, proc: asyncio.subprocess.Process, width: int, height: int) -> None:
         frame_bytes = width * height * 3 // 2
         assert proc.stdout is not None
         try:
             while not self._closed:
                 raw = await proc.stdout.readexactly(frame_bytes)
-                await self.on_frame(raw, width, height, rot)
+                frame_rot = self._rot_queue.popleft() if self._rot_queue else self._cur_rot
+                await self.on_frame(raw, width, height, frame_rot)
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
-            pass
+            if not self._closed and self._proc is proc and self._cur_kind in (WXCM_KIND_H264, WXCM_KIND_H265):
+                self._seen_kf = False
+                self._need_kf = True
+                await self._request_kf_maybe()
         except asyncio.CancelledError:
             raise
 
@@ -739,11 +770,13 @@ class FFmpegVideoDecoder:
         for t in (reader, err_t):
             if t is not None and not t.done() and t is not current:
                 t.cancel()
-        await _terminate_proc(proc)
-        for t in (reader, err_t):
-            if t is not None and t is not current:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await t
+        try:
+            await _terminate_proc(proc)
+        finally:
+            for t in (reader, err_t):
+                if t is not None and t is not current:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t
 
     async def close(self) -> None:
         if self._closed:
@@ -765,6 +798,14 @@ def _video_bitrate_kbps(width: int, height: int) -> int:
     if long_e <= 640 and short_e <= 480:
         return 600
     return max(600, min(2500, (long_e * short_e * 500) // (640 * 480)))
+
+
+def _clamp_oriented_dims(width: int, height: int, long_cap: int, short_cap: int) -> tuple[int, int]:
+    w = max(64, int(width))
+    h = max(64, int(height))
+    if w >= h:
+        return min(long_cap, w), min(short_cap, h)
+    return min(short_cap, w), min(long_cap, h)
 
 
 _ENCODER_RESTART_DEBOUNCE_SECONDS = 0.2
@@ -791,12 +832,10 @@ class FFmpegVideoEncoder:
             want = "jpeg"
         self.codec = "h264" if want == "h264" else "jpeg"
         if self.codec == "jpeg":
-            self.max_width = min(640, max(64, int(max_width)))
-            self.max_height = min(480, max(64, int(max_height)))
+            self.max_width, self.max_height = _clamp_oriented_dims(max_width, max_height, 640, 480)
             self.max_fps = min(15, max(5, int(max_fps)))
         else:
-            self.max_width = max(64, int(max_width))
-            self.max_height = max(64, int(max_height))
+            self.max_width, self.max_height = _clamp_oriented_dims(max_width, max_height, 1920, 1080)
             self.max_fps = min(24, max(5, int(max_fps)))
         self.bitrate_kbps = bitrate_kbps
         self.on_packet = on_packet
@@ -835,16 +874,13 @@ class FFmpegVideoEncoder:
             if want != self.codec:
                 self.codec = want
                 changed = True
-        cap_w, cap_h, cap_fps = (640, 480, 15) if self.codec == "jpeg" else (1920, 1080, 24)
-        if max_width is not None:
-            nw = min(cap_w, max(64, int(max_width)))
-            if nw != self.max_width:
-                self.max_width = nw
-                changed = True
-        if max_height is not None:
-            nh = min(cap_h, max(64, int(max_height)))
-            if nh != self.max_height:
-                self.max_height = nh
+        long_cap, short_cap, cap_fps = (640, 480, 15) if self.codec == "jpeg" else (1920, 1080, 24)
+        if max_width is not None or max_height is not None or codec is not None:
+            cand_w = int(max_width) if max_width is not None else self.max_width
+            cand_h = int(max_height) if max_height is not None else self.max_height
+            nw, nh = _clamp_oriented_dims(cand_w, cand_h, long_cap, short_cap)
+            if (nw, nh) != (self.max_width, self.max_height):
+                self.max_width, self.max_height = nw, nh
                 changed = True
         if max_fps is not None:
             nf = min(cap_fps, max(5, int(max_fps)))
@@ -1074,11 +1110,13 @@ class FFmpegVideoEncoder:
         for t in (reader, err_t):
             if t is not None and not t.done() and t is not current:
                 t.cancel()
-        await _terminate_proc(proc)
-        for t in (reader, err_t):
-            if t is not None and t is not current:
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await t
+        try:
+            await _terminate_proc(proc)
+        finally:
+            for t in (reader, err_t):
+                if t is not None and t is not current:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await t
 
     async def close(self) -> None:
         if self._closed:

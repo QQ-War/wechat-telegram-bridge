@@ -599,12 +599,15 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._card_cache_idle_seconds: float = CARD_CACHE_IDLE_SECONDS
         self._init_media_groups()
         self._init_typing()
-        self._init_voip(
-            voip_client=voip_client,
-            ntg_module=ntg_module,
-            proxy=proxy,
-            tune_session=_tune_tg_session,
-        )
+        voip_init_kw: dict[str, object] = {
+            "proxy": proxy,
+            "tune_session": _tune_tg_session,
+        }
+        if voip_client is not _UNSET:
+            voip_init_kw["voip_client"] = voip_client
+        if ntg_module is not _UNSET:
+            voip_init_kw["ntg_module"] = ntg_module
+        self._init_voip(**voip_init_kw)
         self.forum_chat: int | None = (
             cfg.bridge.forum_chat or int(self.store.get("forum_chat") or 0) or None) if self.topics else None
         # Optional dedicated forum supergroup for official/service accounts (works in both modes).

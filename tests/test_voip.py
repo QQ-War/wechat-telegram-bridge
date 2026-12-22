@@ -563,8 +563,11 @@ class FakeVoipClient:
         self.profile_flood_seconds: int = 0
         self.next_call_id: int = 9001
         self.next_call_hash: int = 888000111
+        self.session: object | None = object()
 
     async def connect(self) -> None:
+        if self.session is None:
+            raise ValueError("TelegramClient instance cannot be reused after logging out")
         self.connected = True
 
     def is_connected(self) -> bool:
@@ -624,6 +627,8 @@ class FakeVoipClient:
     async def log_out(self) -> bool:
         self.authorized = False
         self.logged_out = True
+        self.connected = False
+        self.session = None
         return True
 
     def add_event_handler(self, callback, event=None) -> None:
@@ -638,6 +643,8 @@ class FakeVoipClient:
         raise ValueError(f"Could not find the input entity for {peer!r}")
 
     async def __call__(self, req):
+        if getattr(self, "before_request", None) is not None:
+            await self.before_request(req)
         self.requests.append(req)
         rname = type(req).__name__
         if rname == "UpdateProfileRequest":
@@ -2126,6 +2133,13 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.b.store.db.close()
         self.tmp.cleanup()
 
+    async def _wait_until(self, pred, *, timeout: float = 2.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not pred():
+            if asyncio.get_running_loop().time() >= deadline:
+                self.fail("Condition not met within timeout")
+            await asyncio.sleep(0.015)
+
     def test_dockerfile_enables_all_required_voip_ffmpeg_filters(self):
         import re
 
@@ -2604,6 +2618,441 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(joined_entry.get("msg_id"))
         card = self.b.bot.sent[-1]
         self.assertTrue(any(d.startswith(b"callhup:") for _, d in _callback_buttons(card)))
+
+    async def test_pass2_webapp_midflight_lock_not_clobbered_by_voip_teardown(self):
+        cfg_w = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
+            BridgeConfig(
+                create_interval_seconds=0,
+                sync_avatar=False,
+                web_app_url="http://127.0.0.1/wxcall",
+                web_app_listen="127.0.0.1:0",
+            ),
+            Path(self.tmp.name) / "w2.toml",
+        )
+        voip_c = FakeVoipClient(authorized=True, me_id=777, need_2fa=False)
+        voip_c.entities[999] = types.InputPeerUser(user_id=999, access_hash=555000999)
+        ntg_mod, _ = make_fake_ntgcalls_module()
+        bw = Bridge(cfg_w, user_client=FakeUser(), bot_client=FakeBot(), voip_client=voip_c, ntg_module=ntg_mod)
+        await bw.wx.http.aclose()
+        bw.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        bw.bot_input = object()
+        bw.bot_me = SimpleNamespace(username="mybot", id=10)
+        bw.tg_ready.set()
+        bw.wx_ready = True
+        bw.owner_id = 999
+        await bw.wx.resolve_account()
+        await bw.start_voip_if_authorized()
+        sock = _FakeCallsSocket()
+        bw._calls_sock = sock
+        answer_gate = asyncio.Event()
+
+        async def slow_cmd(cmd: dict):
+            if cmd["type"] == "call.answer":
+                await answer_gate.wait()
+                return {"type": "command.result", "status": "accepted", "ownerToken": "ot-w"}
+            return {"type": "command.result", "status": "accepted"}
+
+        sock.on_command = slow_cmd
+        await bw.handle_call_event(
+            {
+                "type": "hello",
+                "protocolVersion": 4,
+                "clientId": "c-w2",
+                "conferenceInvitations": [],
+                "capabilities": {"directAudio": True},
+            }
+        )
+        try:
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "race-1",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            for _ in range(40):
+                if (bw._active_voip_call or {}).get("tg_call_id") is not None:
+                    break
+                await asyncio.sleep(0.01)
+            entry = bw._active_calls["race-1"]
+            ans_task = asyncio.create_task(bw.web_app.answer(entry, None))
+            await asyncio.sleep(0.02)
+            self.assertTrue(entry["answering"])
+
+            # VoIP receives PhoneCallAccepted while WebApp.answer is mid-flight -> tears down VoIP
+            # WITHOUT clobbering WebApp's entry["answering"] lock!
+            req_c = [r for r in voip_c.requests if type(r).__name__ == "RequestCallRequest"][-1]
+            await voip_c.fire_raw(
+                types.UpdatePhoneCall(
+                    phone_call=types.PhoneCallAccepted(
+                        id=bw._active_voip_call["tg_call_id"],
+                        access_hash=888000111,
+                        date=1700000000,
+                        admin_id=777,
+                        participant_id=999,
+                        g_b=b"\xcc" * 256,
+                        protocol=req_c.protocol,
+                    )
+                )
+            )
+            self.assertTrue(entry["answering"], "VoIP teardown must not clear WebApp's in-flight answering lock")
+            answer_gate.set()
+            await ans_task
+            self.assertEqual(entry.get("claimed_by"), "webapp")
+        finally:
+            answer_gate.set()
+            await bw.close()
+            bw.store.db.close()
+
+    async def test_pass2_retry_login_after_self_owner_rejection_and_voip_calls_killswitch(self):
+        # 1) Non-injected voip_user recreated cleanly after self-owner rejection log_out() sets session=None
+        created_clients: list[FakeVoipClient] = []
+
+        def _make_fresh_client():
+            if not created_clients:
+                c = FakeVoipClient(authorized=False, me_id=999, need_2fa=False)  # 1st attempt: mistakenly owner_id!
+            else:
+                c = FakeVoipClient(authorized=False, me_id=778, need_2fa=False)  # 2nd attempt: valid secondary account
+                c.entities[999] = types.InputPeerUser(user_id=999, access_hash=555000999)
+            created_clients.append(c)
+            return c
+
+        cfg2 = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
+            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            Path(self.tmp.name) / "relogin.toml",
+        )
+        ntg_mod, _ = make_fake_ntgcalls_module()
+        b2 = Bridge(cfg2, user_client=FakeUser(), bot_client=FakeBot(), ntg_module=ntg_mod)
+        orig_ensure = b2._ensure_voip_client
+
+        def _patched_ensure():
+            if b2.voip_user is None:
+                b2.voip_user = _make_fresh_client()
+                b2._voip_handlers_attached = False
+            return b2.voip_user
+
+        b2._ensure_voip_client = _patched_ensure
+        try:
+            self.assertIsNone(b2.voip_user)
+            self.assertFalse(b2._voip_client_injected)
+            await b2.wx.http.aclose()
+            b2.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler))
+            b2.bot_me = SimpleNamespace(username="mybot", id=10)
+            b2.tg_ready.set()
+            b2.owner_id = 999
+            # 1st login attempt with owner_id (999) -> rejected and logged out (session becomes None)
+            await b2.on_bot_callback(_CallbackEvent(999, b"voip:phone"))
+            await b2.on_bot_private(_private_ev(999, "+15559990000"))
+            for d in "54321":
+                await b2.on_bot_callback(_CallbackEvent(999, f"voip:k:{d}".encode()))
+            await b2.on_bot_callback(_CallbackEvent(999, b"voip:k:submit"))
+            self.assertFalse(b2.voip_ready)
+
+            # 2nd login attempt immediately afterwards must create a fresh client and succeed without ValueError!
+            await b2.on_bot_callback(_CallbackEvent(999, b"voip:phone"))
+            await b2.on_bot_private(_private_ev(999, "+15550002222"))
+            for d in "54321":
+                await b2.on_bot_callback(_CallbackEvent(999, f"voip:k:{d}".encode()))
+            await b2.on_bot_callback(_CallbackEvent(999, b"voip:k:submit"))
+            self.assertEqual(len(created_clients), 2)
+            self.assertTrue(b2.voip_ready)
+
+            # 2) VOIP_CALLS=false config kill-switch overrides persisted store["voip_enabled"] == "1"
+            b2.store.set("voip_enabled", "1")
+            b2.cfg.bridge.voip_calls = False
+            self.assertFalse(b2.voip_enabled)
+        finally:
+            b2._ensure_voip_client = orig_ensure
+            await b2.close()
+            b2.store.db.close()
+
+    async def test_pass2_stale_call_id_ignored_missed_dial_resets_and_portrait_jpeg_clamping(self):
+        # 1) Portrait JPEG bounds (480x640) preserved without shrinking to 480x480
+        enc_p = FFmpegVideoEncoder(
+            codec="jpeg", max_width=480, max_height=640, max_fps=15, on_packet=lambda *_: asyncio.sleep(0)
+        )
+        self.assertEqual((enc_p.max_width, enc_p.max_height), (480, 640))
+        enc_p.update_limits(codec="jpeg", max_width=480, max_height=640)
+        self.assertEqual((enc_p.max_width, enc_p.max_height), (480, 640))
+        self.b.cfg.bridge.voip_video_codec = "jpeg"
+        self.b._calls_video_caps = {"maxWidth": 480, "maxHeight": 640, "maxFps": 15}
+        vcaps = self.b._voip_ready_video_caps()
+        self.assertEqual((vcaps["maxWidth"], vcaps["maxHeight"]), (480, 640))
+        self.b.cfg.bridge.voip_video_codec = "h264"
+
+        # 2) Outgoing callback-ring ending with Missed updates dial card status instead of staying stuck on "正在回拨"
+        self.b.store.link("wxid_alice", -720, "Alice")
+        await self.b.on_tg_message(tg_event(-720, 51, "/call"))
+        dcard = self.b.bot.sent[-1]
+        v_cb = next(d for _, d in _callback_buttons(dcard) if d.startswith(b"voipd:") and d.endswith(b":voice"))
+        await self.b.on_bot_callback(_CallbackEvent(999, v_cb, chat_id=-720, msg_id=dcard.id))
+        for _ in range(40):
+            if (self.b._active_voip_call or {}).get("tg_call_id") is not None:
+                break
+            await asyncio.sleep(0.01)
+        old_tg_id = self.b._active_voip_call["tg_call_id"]
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallDiscarded(id=old_tg_id, reason=types.PhoneCallDiscardReasonMissed())
+            )
+        )
+        self.assertNotIn("正在回拨", dcard.text)
+
+        # 3) Stale PhoneCallDiscarded from old_tg_id while a new call is still awaiting update_voip_profile (tg_call_id=None)
+        prof_gate = asyncio.Event()
+        orig_upd = self.b.update_voip_profile
+
+        async def slow_upd(*a, **kw):
+            await prof_gate.wait()
+            return True
+
+        self.b.update_voip_profile = slow_upd
+        try:
+            await self.b.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "fresh-offer-1",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            self.assertIsNotNone(self.b._active_voip_call)
+            self.assertIsNone(self.b._active_voip_call.get("tg_call_id"))
+            # Fire late duplicate discard for old_tg_id -> must NOT tear down or reject fresh-offer-1!
+            await self.voip_client.fire_raw(
+                types.UpdatePhoneCall(
+                    phone_call=types.PhoneCallDiscarded(id=old_tg_id, reason=types.PhoneCallDiscardReasonBusy())
+                )
+            )
+            self.assertIsNotNone(self.b._active_voip_call)
+            self.assertFalse(self.b._active_calls["fresh-offer-1"]["terminal"])
+        finally:
+            self.b.update_voip_profile = orig_upd
+            prof_gate.set()
+            await asyncio.sleep(0.03)
+
+    async def test_pass2_decoder_rotation_change_without_restart_and_large_stderr_drain(self):
+        # 1) _drain_ffmpeg_stderr must drain >64 KiB until EOF without exiting after 8 KiB
+        from bridge.voip_media import _drain_ffmpeg_stderr
+
+        stderr_reader = asyncio.StreamReader()
+        fake_p = SimpleNamespace(stderr=stderr_reader)
+        drain_t = asyncio.create_task(_drain_ffmpeg_stderr(fake_p, "test-enc"))  # type: ignore[arg-type]
+        for _ in range(12):  # 12 * 8192 = 98304 bytes (> 64 KiB OS pipe buffer)
+            stderr_reader.feed_data(b"warning line\n" * 630)
+            await asyncio.sleep(0.002)
+        self.assertFalse(drain_t.done(), "_drain_ffmpeg_stderr exited before EOF!")
+        stderr_reader.feed_eof()
+        await asyncio.wait_for(drain_t, timeout=1.0)
+
+        # 2) FFmpegVideoDecoder mid-GOP rotation flag change does NOT kill/restart ffmpeg
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg or not ffmpeg_supports_libx264(ffmpeg):
+            return
+        pkts: list[tuple[int, int, bytes]] = []
+        enc = FFmpegVideoEncoder(
+            codec="h264",
+            max_width=320,
+            max_height=240,
+            max_fps=15,
+            on_packet=lambda k, fl, p: self._append_async(pkts, (k, fl, p)),
+            ffmpeg_path=ffmpeg,
+        )
+        decoded_rots: list[int] = []
+        kf_reqs: list[int] = []
+        dec = FFmpegVideoDecoder(
+            out_width=160,
+            out_height=120,
+            on_frame=lambda raw, w, h, r: self._append_async(decoded_rots, r),
+            on_keyframe_needed=lambda: self._append_async(kf_reqs, 1),
+            keyframe_cooldown=0.0,
+            ffmpeg_path=ffmpeg,
+        )
+        try:
+            src = _make_i420_quadrant_frame(160, 120)
+            for idx in range(4):
+                await enc.push_i420(src, 160, 120, rotation_deg=0 if idx == 0 else 90)
+                await asyncio.sleep(0.07)
+            for _ in range(40):
+                if len(pkts) >= 3:
+                    break
+                await asyncio.sleep(0.03)
+            self.assertGreaterEqual(len(pkts), 3)
+            await dec.push_packet(pkts[0][0], pkts[0][1], pkts[0][2])  # IDR rot=0
+            await self._wait_until(lambda: dec._proc is not None)
+            first_pid = dec._proc.pid if dec._proc else None
+            self.assertIsNotNone(first_pid)
+            await dec.push_packet(pkts[1][0], pkts[1][1] | 0x04, pkts[1][2])  # P-frame rot=90
+            await dec.push_packet(pkts[2][0], pkts[2][1] | 0x04, pkts[2][2])  # P-frame rot=90
+            for _ in range(40):
+                if len(decoded_rots) >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertEqual(dec._proc.pid if dec._proc else None, first_pid)
+            self.assertEqual(decoded_rots[:2], [0, 90])
+
+            # Unexpected decoder exit must demand a fresh keyframe before accepting inter-coded P-frames
+            assert dec._proc is not None
+            dec._proc.kill()
+            await dec._proc.wait()
+            await asyncio.sleep(0.03)
+            await dec.push_packet(pkts[1][0], pkts[1][1] & ~0x01, pkts[1][2])  # P-frame after decoder death
+            await asyncio.sleep(0.03)
+            self.assertGreaterEqual(len(kf_reqs), 1)
+        finally:
+            await enc.close()
+            await dec.close()
+
+    async def test_pass2_handshake_tg_fail_test_ring_cancel_stop_proc_cancel_and_ntg_scalar_copy(self):
+        # 1) _terminate_proc cancelled mid-wait still closes stdout/stderr transports
+        from bridge.voip_media import _terminate_proc
+
+        closed_transports: list[str] = []
+
+        class _FakeTr:
+            def __init__(self, name: str):
+                self.name = name
+
+            def close(self):
+                closed_transports.append(self.name)
+
+        hang_wait = asyncio.Event()
+
+        class _FakeProc:
+            returncode = None
+            stdin = SimpleNamespace(close=lambda: closed_transports.append("stdin"))
+            stdout = SimpleNamespace(_transport=_FakeTr("stdout"))
+            stderr = SimpleNamespace(_transport=_FakeTr("stderr"))
+
+            def kill(self):
+                pass
+
+            async def wait(self):
+                await hang_wait.wait()
+
+        term_task = asyncio.create_task(_terminate_proc(_FakeProc()))  # type: ignore[arg-type]
+        await asyncio.sleep(0.01)
+        term_task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await term_task
+        self.assertIn("stdout", closed_transports)
+        self.assertIn("stderr", closed_transports)
+
+        # 2) C++ callback objects mutated immediately after callback return must not corrupt scheduled values
+        self.b._ensure_ntg()
+        self.b.store.link("wxid_alice", -730, "Alice")
+
+        # 3) Handshake failure where wx_coro succeeds (call.answer accepted) and tg_coro raises -> marks card terminal & syncs
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.answer":
+                return {"type": "command.result", "status": "accepted", "ownerToken": "tok-hf"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {
+                    "callId": "hf-1",
+                    "revision": 1,
+                    "kind": "direct",
+                    "callType": "voice",
+                    "callerId": "wxid_alice",
+                },
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        card = self.b.bot.sent[-1]
+        entry = self.b._active_calls["hf-1"]
+        req_call = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        orig_confirm = self.b._confirm_and_connect_tg_p2p
+
+        async def fail_confirm(*a, **kw):
+            raise RuntimeError("confirm boom")
+
+        self.b._confirm_and_connect_tg_p2p = fail_confirm
+        try:
+            await self.voip_client.fire_raw(
+                types.UpdatePhoneCall(
+                    phone_call=types.PhoneCallAccepted(
+                        id=self.b._active_voip_call["tg_call_id"],
+                        access_hash=888000111,
+                        date=1700000000,
+                        admin_id=777,
+                        participant_id=999,
+                        g_b=b"\xcc" * 256,
+                        protocol=req_call.protocol,
+                    )
+                )
+            )
+        finally:
+            self.b._confirm_and_connect_tg_p2p = orig_confirm
+        self.assertTrue(entry["terminal"], "WeChat call entry must be marked terminal when TG confirm fails after answer")
+        self.assertNotIn("正在接通", card.text)
+
+        # 4) start_voip_test_ring cancelled mid-RequestCallRequest stops ntg and sends DiscardCallRequest
+        rpc_started = asyncio.Event()
+        rpc_release = asyncio.Event()
+
+        async def before_rpc(req):
+            if type(req).__name__ == "RequestCallRequest":
+                rpc_started.set()
+                await rpc_release.wait()
+
+        self.voip_client.before_request = before_rpc
+        try:
+            ring_t = asyncio.create_task(self.b.start_voip_test_ring())
+            await asyncio.wait_for(rpc_started.wait(), timeout=1.0)
+            # Teardown mid-RPC (e.g., user hits logout/shutdown while RequestCallRequest is in flight)
+            await self.b._teardown_active_voip_call(discard_tg=True, reason="hangup")
+            discards_before = len([r for r in self.voip_client.requests if type(r).__name__ == "DiscardCallRequest"])
+            rpc_release.set()
+            ok = await ring_t
+            self.assertFalse(ok)
+            self.assertGreater(
+                len([r for r in self.voip_client.requests if type(r).__name__ == "DiscardCallRequest"]),
+                discards_before,
+            )
+        finally:
+            rpc_release.set()
+            self.voip_client.before_request = None
+
+        # 5) C++ callback scalar copy check for on_connection_change
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {
+                    "callId": "cpp-mut-1",
+                    "revision": 1,
+                    "kind": "direct",
+                    "callType": "voice",
+                    "callerId": "wxid_alice",
+                },
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        mutable_info = SimpleNamespace(state=SimpleNamespace(name="FAILED"))
+        assert self.ntg._conn_cb is not None
+        self.ntg._conn_cb(999, mutable_info)
+        # Mutate C++ struct immediately on callback thread before asyncio loop processes call_soon_threadsafe!
+        mutable_info.state.name = "CONNECTED"
+        await self._wait_until(lambda: self.b._active_voip_call is None)
 
 
 if __name__ == "__main__":

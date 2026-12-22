@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import contextlib
 import html
 import logging
@@ -177,6 +178,7 @@ class VoipMixin:
 
         # Active single-line P2P call context between voip_user and owner_id
         self._active_voip_call: dict[str, Any] | None = None
+        self._seen_tg_call_ids: deque[int] = deque(maxlen=64)
         self._voip_ready_holds: int = 0
         self._voip_sessions: dict[str, VoipCallSession] = {}
 
@@ -194,14 +196,14 @@ class VoipMixin:
 
     @property
     def voip_enabled(self) -> bool:
-        if not self.cfg.telegram.has_mtproto:
+        if not self.cfg.telegram.has_mtproto or not self.cfg.bridge.voip_calls:
             return False
         saved = self.store.get("voip_enabled")
         if saved == "0":
             return False
         if saved == "1":
             return True
-        return bool(self.cfg.bridge.voip_calls)
+        return True
 
     @property
     def voip_ready(self) -> bool:
@@ -291,13 +293,22 @@ class VoipMixin:
                     _schedule_from_ntg(loop, self._on_ntg_frames_threadsafe, int(uid), int(dev), copied)
 
             inst.on_frames(_on_frames_cb)
-            inst.on_remote_source_change(
-                lambda uid, src: _schedule_from_ntg(loop, self._on_ntg_remote_source_threadsafe, int(uid), src)
-            )
-            if hasattr(inst, "on_connection_change"):
-                inst.on_connection_change(
-                    lambda uid, info: _schedule_from_ntg(loop, self._on_ntg_conn_change_threadsafe, int(uid), info)
+            def _on_remote_src_cb(uid: int, src: Any) -> None:
+                snap = SimpleNamespace(
+                    ssrc=int(getattr(src, "ssrc", 0) or 0),
+                    state=int(getattr(src, "state", -1)),
+                    device=int(getattr(src, "device", -1)),
                 )
+                _schedule_from_ntg(loop, self._on_ntg_remote_source_threadsafe, int(uid), snap)
+
+            inst.on_remote_source_change(_on_remote_src_cb)
+            if hasattr(inst, "on_connection_change"):
+                def _on_conn_cb(uid: int, info: Any) -> None:
+                    st = getattr(info, "state", info)
+                    sname = str(getattr(st, "name", "") or "").upper()
+                    _schedule_from_ntg(loop, self._on_ntg_conn_change_threadsafe, int(uid), sname)
+
+                inst.on_connection_change(_on_conn_cb)
             self._ntg = inst
         return ntg_mod, self._ntg
 
@@ -374,10 +385,16 @@ class VoipMixin:
         if self.owner_id and getattr(me, "id", None) == self.owner_id:
             with contextlib.suppress(Exception):
                 await client.log_out()
+            if hasattr(client, "is_connected") and client.is_connected():
+                with contextlib.suppress(Exception):
+                    await client.disconnect()
             self._remove_voip_session_files()
             self._voip_authorized = False
             self.voip_me = None
             self._voip_owner_peer = None
+            if not self._voip_client_injected:
+                self.voip_user = None
+                self._voip_handlers_attached = False
             if notify_chat is not None:
                 await self.bot.send_message(
                     notify_chat,
@@ -1172,8 +1189,26 @@ class VoipMixin:
             return False
 
         pcall = getattr(res, "phone_call", res)
-        ctx["tg_call_id"] = getattr(pcall, "id", None)
-        ctx["tg_access_hash"] = getattr(pcall, "access_hash", None)
+        cid = getattr(pcall, "id", None)
+        chash = getattr(pcall, "access_hash", None)
+        self._note_tg_call_id(cid)
+        if self._active_voip_call is not ctx:
+            if created_ntg and self._ntg is not None:
+                with contextlib.suppress(Exception):
+                    await self._ntg.stop(uid)
+            if cid is not None and chash is not None and self.voip_user is not None:
+                with contextlib.suppress(Exception):
+                    await self.voip_user(
+                        functions.phone.DiscardCallRequest(
+                            peer=types.InputPhoneCall(id=int(cid), access_hash=int(chash)),
+                            duration=0,
+                            reason=types.PhoneCallDiscardReasonHangup(),
+                            connection_id=0,
+                        )
+                    )
+            return False
+        ctx["tg_call_id"] = cid
+        ctx["tg_access_hash"] = chash
         t = self._spawn_bg(self._test_ring_watchdog(ctx))
         ctx["tasks"].add(t)
         return True
@@ -1260,14 +1295,24 @@ class VoipMixin:
         if session is not None and session.note_remote_source_change(remote_src):
             self._spawn_bg(session.sync_remote_controls())
 
+    def _note_tg_call_id(self, call_id: Any) -> None:
+        if call_id is None:
+            return
+        cid = int(call_id)
+        if cid not in self._seen_tg_call_ids:
+            self._seen_tg_call_ids.append(cid)
+
     def _on_ntg_conn_change_threadsafe(self, user_id: int, info: Any) -> None:
         if self._voip_closing:
             return
         ctx = self._active_voip_call
         if ctx is None or ctx.get("user_id") != user_id:
             return
-        state = getattr(info, "state", info)
-        sname = str(getattr(state, "name", "") or "").upper()
+        if isinstance(info, str):
+            sname = info.upper()
+        else:
+            state = getattr(info, "state", info)
+            sname = str(getattr(state, "name", "") or "").upper()
         if sname in ("FAILED", "TIMEOUT", "CLOSED"):
             self._spawn_bg(self._handle_ntg_conn_failed(ctx, sname))
 
@@ -1302,16 +1347,25 @@ class VoipMixin:
         ctx = self._active_voip_call
 
         if cname == "PhoneCallRequested":
+            self._note_tg_call_id(getattr(pcall, "id", None))
             await self._handle_incoming_tg_call_requested(pcall)
             return
 
         if ctx is None:
             return
         call_id = getattr(pcall, "id", None)
-        if ctx.get("tg_call_id") is not None and call_id is not None and ctx["tg_call_id"] != call_id:
-            return
+        cur_tg_id = ctx.get("tg_call_id")
+        if cur_tg_id is not None:
+            if call_id is not None and int(cur_tg_id) != int(call_id):
+                return
+        else:
+            if call_id is not None and int(call_id) in self._seen_tg_call_ids:
+                return
+            if call_id is None and cname in ("PhoneCallDiscarded", "PhoneCallEmpty"):
+                return
         if call_id is not None:
             ctx["tg_call_id"] = call_id
+            self._note_tg_call_id(call_id)
         if getattr(pcall, "access_hash", None) is not None:
             ctx["tg_access_hash"] = pcall.access_hash
 
@@ -1405,25 +1459,27 @@ class VoipMixin:
         if ctx is None:
             return
         self._active_voip_call = None
+        self._note_tg_call_id(ctx.get("tg_call_id"))
         current = asyncio.current_task()
         for t in list(ctx.get("tasks") or ()):
             if t is not None and t is not current and not t.done():
                 t.cancel()
         sess = ctx.get("media_session")
         if sess is None:
-            # Release any pre-claim / pre-confirm flags so WebApp, [📵 拒接], and [✖️ 取消] are never wedged.
+            # Release ONLY pre-claim / pre-confirm flags acquired by THIS VoIP ctx,
+            # never clobbering an in-flight WebApp answer/join/dial lock.
             entry = ctx.get("entry")
-            if isinstance(entry, dict) and not entry.get("answered_by_voip"):
+            if ctx.get("owns_entry_claim") and isinstance(entry, dict) and not entry.get("answered_by_voip"):
                 entry["answering"] = False
                 if entry.get("claimed_by") == "voip":
                     entry["claimed_by"] = None
             inv = ctx.get("invite")
-            if isinstance(inv, dict) and not inv.get("joined_call"):
+            if ctx.get("owns_inv_claim") and isinstance(inv, dict) and not inv.get("joined_call"):
                 inv["joining"] = False
                 if inv.get("claimed_by") == "voip":
                     inv["claimed_by"] = None
             req = ctx.get("dial_req")
-            if isinstance(req, dict) and not req.get("call_id"):
+            if ctx.get("owns_dial_claim") and isinstance(req, dict) and not req.get("call_id"):
                 req["dialing"] = False
                 req["voip_callback_ringing"] = False
                 if req.get("claimed_by") == "voip":
@@ -1543,8 +1599,8 @@ class VoipMixin:
         else:
             send_codecs = ["jpeg"]
             rx_codecs = ["jpeg"]
-            raw_w = _clamp(hc.get("maxWidth"), 64, 640, 640)
-            raw_h = _clamp(hc.get("maxHeight"), 64, 640, 480)
+            raw_w = _clamp(hc.get("maxWidth"), 64, 1920, 640)
+            raw_h = _clamp(hc.get("maxHeight"), 64, 1920, 480)
             if raw_w >= raw_h:
                 max_w, max_h = min(raw_w, 640), min(raw_h, 480)
             else:
@@ -1711,6 +1767,7 @@ class VoipMixin:
             "tasks": set(),
         }
         self._active_voip_call = ctx
+        ctx["owns_dial_claim"] = True
         req["dialing"] = True
         req["voip_callback_ringing"] = True
         req["call_type"] = "video" if is_video else "voice"
@@ -1762,6 +1819,7 @@ class VoipMixin:
             pcall = getattr(res, "phone_call", res)
             cid = getattr(pcall, "id", None)
             chash = getattr(pcall, "access_hash", None)
+            self._note_tg_call_id(cid)
             if self._active_voip_call is not ctx:
                 with contextlib.suppress(Exception):
                     await ntg.stop(uid)
@@ -2086,6 +2144,18 @@ class VoipMixin:
         sess.task = self._spawn_bg(sess.run())
         return sess
 
+    async def _abort_claimed_wx_entry(self, entry: dict, status_text: str) -> None:
+        with contextlib.suppress(Exception):
+            await self._voip_send_end_call(entry)
+        entry["claimed_by"] = None
+        entry["answered_by_voip"] = False
+        entry["answered_by_tg"] = False
+        if not entry.get("terminal"):
+            entry["terminal"] = True
+            entry["stage"] = "ended"
+            entry["status_text"] = status_text
+        await self._sync_call_msg(entry)
+
     async def _finalize_parallel_voip_handshake(
         self, ctx: dict[str, Any], tg_coro, wx_coro
     ) -> None:
@@ -2097,25 +2167,34 @@ class VoipMixin:
             tg_res, wx_res = await asyncio.gather(tg_coro, wx_coro, return_exceptions=True)
             wx_ok = not isinstance(wx_res, BaseException)
             tg_ok = not isinstance(tg_res, BaseException)
+            cancelled_err = (
+                tg_res
+                if isinstance(tg_res, asyncio.CancelledError)
+                else wx_res
+                if isinstance(wx_res, asyncio.CancelledError)
+                else None
+            )
             if wx_ok:
                 entry, owner_token, readied = wx_res
             if not (tg_ok and wx_ok) or self._active_voip_call is not ctx:
                 if wx_ok and entry is not None:
-                    with contextlib.suppress(Exception):
-                        await self._voip_send_end_call(entry)
-                    if not entry.get("terminal"):
-                        entry["claimed_by"] = None
-                        entry["answered_by_voip"] = False
-                        entry["answered_by_tg"] = False
+                    await self._abort_claimed_wx_entry(entry, "⚠️ Telegram 原生通话连接失败，已挂断")
                 elif isinstance(wx_res, Exception):
                     log.warning("WeChat call claim for VoIP failed: %s", wx_res)
-                    if ctx.get("mode") == "outgoing_dial" and isinstance(ctx.get("dial_req"), dict):
+                    mode = ctx.get("mode")
+                    if mode == "outgoing_dial" and isinstance(ctx.get("dial_req"), dict):
                         req = ctx["dial_req"]
                         if req.get("live"):
                             await self._close_dial_request(req, f"⚠️ {_esc(str(wx_res))}")
+                    else:
+                        if mode == "incoming_offer" and isinstance(ctx.get("entry"), dict):
+                            await self._sync_call_msg(ctx["entry"])
+                        await self.notify(f"⚠️ 原生通话接听失败：{_esc(str(wx_res))}", parse_mode="html")
                 if isinstance(tg_res, Exception):
                     log.warning("Telegram P2P VoIP confirm failed: %s", tg_res)
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+                if cancelled_err is not None:
+                    raise cancelled_err
                 return
             assert entry is not None
             try:
@@ -2123,12 +2202,7 @@ class VoipMixin:
                 session_started = True
             except Exception as e:
                 log.warning("Could not start VoIP media session for %s: %s", entry["call_id"], e)
-                with contextlib.suppress(Exception):
-                    await self._voip_send_end_call(entry)
-                if not entry.get("terminal"):
-                    entry["claimed_by"] = None
-                    entry["answered_by_voip"] = False
-                    entry["answered_by_tg"] = False
+                await self._abort_claimed_wx_entry(entry, "⚠️ Telegram 原生通话媒体初始化失败，已挂断")
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
                 return
         finally:
@@ -2152,6 +2226,7 @@ class VoipMixin:
             ):
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
                 return
+            ctx["owns_entry_claim"] = True
             entry["claimed_by"] = "voip"
             entry["answering"] = True
         elif mode == "incoming_invite":
@@ -2164,6 +2239,7 @@ class VoipMixin:
             ):
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
                 return
+            ctx["owns_inv_claim"] = True
             inv["claimed_by"] = "voip"
             inv["joining"] = True
         elif mode == "outgoing_dial":
@@ -2171,6 +2247,7 @@ class VoipMixin:
             if not req.get("live") or req.get("call_id"):
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
                 return
+            ctx["owns_dial_claim"] = True
             req["voip_callback_ringing"] = False
             req["claimed_by"] = "voip"
         else:
@@ -2205,13 +2282,17 @@ class VoipMixin:
                     and not entry.get("answering")
                 ):
                     await self._reject_call(entry)
-            elif mode == "outgoing_dial" and not ctx.get("reverse_incoming"):
+            elif mode == "outgoing_dial":
                 req = ctx.get("dial_req")
                 if isinstance(req, dict):
                     req["dialing"] = False
                     req["voip_callback_ringing"] = False
                     if req.get("live") and not req.get("call_id"):
-                        await self._close_dial_request(req, "⚪ 已在 Telegram 取消呼叫")
+                        if is_user_decline:
+                            await self._close_dial_request(req, "⚪ 已在 Telegram 取消呼叫")
+                        else:
+                            req["status_text"] = "⚪ 原生回拨未接听，可重新点击下方按钮发起呼叫"
+                            await self._sync_dial_msg(req)
             return
 
         entry = ctx.get("entry")
@@ -2390,9 +2471,12 @@ class VoipMixin:
         if tmode == "incoming_offer":
             ctx["entry"] = target_obj
             ctx["wx_call_id"] = target_obj["call_id"]
+            ctx["owns_entry_claim"] = True
         else:
             ctx["dial_req"] = target_obj
             ctx["dial_id"] = target_obj["dial_id"]
+            ctx["owns_dial_claim"] = True
+        self._note_tg_call_id(pcall.id)
         self._active_voip_call = ctx
 
         try:
