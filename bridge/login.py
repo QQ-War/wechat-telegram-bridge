@@ -578,7 +578,7 @@ class LoginMixin:
     # ======================================================================
     # WeChat login, QR codes relayed by the bot
     # ======================================================================
-    async def notify(self, text: str, file=None, **kw):
+    async def notify(self, text: str, file=None, *, raise_transient: bool = False, **kw):
         if not self.owner_id:
             log.info("notify: %s", text)
             return None
@@ -587,6 +587,10 @@ class LoginMixin:
                 return await self.bot.send_file(self.owner_id, file, caption=text, **kw)
             return await self.bot.send_message(self.owner_id, text, **kw)
         except Exception as e:
+            if raise_transient:
+                from .outbox import is_transient_tg_error
+                if is_transient_tg_error(e):
+                    raise
             log.warning("Could not message you on Telegram (%s): %s", e, text)
             return None
 

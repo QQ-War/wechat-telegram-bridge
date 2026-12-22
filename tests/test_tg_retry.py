@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import asyncio
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 from telethon import errors
 
 from bridge.botapi import BotApiClient, BotApiFileTooBigError
-from bridge.config import BridgeConfig, load_config
+from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig, load_config
+from bridge.core import Bridge
 from bridge.outbox import (
     compute_probe_backoff,
     compute_row_backoff,
@@ -22,6 +25,7 @@ from bridge.outbox import (
 )
 from bridge.store import Store
 from bridge.wechat import WeChatClient, WeChatError
+from tests.fakes import BridgeTestMixin, FakeBot, FakeDaemon
 
 
 class Task1ClassifierAndConfigTests(unittest.TestCase):
@@ -340,6 +344,218 @@ class Task2StoreOutboxTests(unittest.TestCase):
                 self.assertIsNone(st2.get_outbox_drop_stats())
             finally:
                 st2.close()
+
+
+class Task3OutboxOrchestrationTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.b.owner_id = 999
+        self.b._outbox_probe_base = 0.01
+        self.b._outbox_probe_cap = 0.05
+        self.b._outbox_row_base = 0.01
+        self.b._outbox_row_cap = 0.05
+        self.b.store.link("wxid_alice", -1001, "Alice")
+        self.b.store.link("wxid_bob", -1002, "Bob")
+        self.daemon.threads["wxid_alice"] = {"id": "wxid_alice", "kind": "direct", "displayName": "Alice"}
+        self.daemon.threads["wxid_bob"] = {"id": "wxid_bob", "kind": "direct", "displayName": "Bob"}
+
+    def _add_text(self, mid: str, tid: str, body: str, *, direction: str = "incoming") -> None:
+        self.daemon.messages[mid] = {
+            "id": mid,
+            "threadId": tid,
+            "serverId": mid.lstrip("m") or "1",
+            "type": 1,
+            "body": body,
+            "direction": direction,
+            "createdAt": "2026-12-22T12:00:00Z",
+        }
+
+    async def test_issue6_outage_persists_and_replays_in_order_without_duplicates(self) -> None:
+        self._add_text("m1", "wxid_alice", "first during outage")
+        self._add_text("m2", "wxid_alice", "second during outage")
+        self._add_text("m3", "wxid_alice", "third right after probe")
+
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("api.telegram.org unreachable")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("api.telegram.org unreachable")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        # While Telegram is unreachable, m1 fails & enters outage; m2 queues directly in order
+        await self.event("m1", "wxid_alice")
+        await self.event("m2", "wxid_alice")
+        self.assertEqual(self.b.bot.sent, [])
+        self.assertEqual(self.b.store.outbox_count(), 2)
+        self.assertGreater(self.b._tg_outage_streak, 0)
+
+        # Telegram comes back; m3 arrives before worker drains m1/m2 -> MUST NOT overtake m1/m2!
+        tg_down = False
+        await self.event("m3", "wxid_alice")
+        self.assertEqual(self.b.bot.sent, [])
+        self.assertEqual(self.b.store.outbox_count(), 3)
+
+        # Drain outbox until empty
+        for _ in range(10):
+            if self.b.store.outbox_count() == 0:
+                break
+            await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(self.b._tg_outage_streak, 0)
+        texts = [m.text for m in self.b.bot.sent]
+        self.assertEqual(texts, ["first during outage", "second during outage", "third right after probe"])
+
+    async def test_single_item_read_timeout_does_not_starve_other_sessions(self) -> None:
+        self._add_text("m1", "wxid_alice", "always-timeout-item")
+        self._add_text("m2", "wxid_bob", "healthy-bob-msg")
+
+        orig_send = self.b.bot.send_message
+        alice_attempts = 0
+
+        async def selective_send(chat, text, **kw):
+            nonlocal alice_attempts
+            if chat == -1001:
+                alice_attempts += 1
+                raise httpx.ReadTimeout("slow upload timed out")
+            return await orig_send(chat, text, **kw)
+
+        async def healthy_get_me():
+            return self.b.bot_me
+
+        self.b.bot.send_message = selective_send
+        self.b.bot.get_me = healthy_get_me
+
+        # Initial failure enters outbox, then bob also queues while streak > 0
+        await self.event("m1", "wxid_alice")
+        await self.event("m2", "wxid_bob")
+        self.assertEqual(self.b.store.outbox_count(), 2)
+
+        # Probe succeeds -> drain runs: alice fails ReadTimeout, re-probe succeeds -> alice gets per-row backoff,
+        # global streak stays 0, and bob drains in the VERY SAME pass!
+        await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+        self.assertEqual(self.b._tg_outage_streak, 0)
+        self.assertEqual([m.text for m in self.b.bot.sent], ["healthy-bob-msg"])
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        self.assertGreaterEqual(alice_attempts, 2)
+
+    async def test_flood_wait_defers_only_affected_session(self) -> None:
+        self._add_text("m1", "wxid_alice", "alice-flooded")
+        self._add_text("m2", "wxid_bob", "bob-immediate")
+
+        orig_send = self.b.bot.send_message
+
+        async def flood_alice(chat, text, **kw):
+            if chat == -1001:
+                raise errors.FloodWaitError(request=None, capture=30)
+            return await orig_send(chat, text, **kw)
+
+        self.b.bot.send_message = flood_alice
+        await self.event("m1", "wxid_alice")
+        # FloodWait must NOT trigger global outage
+        self.assertEqual(self.b._tg_outage_streak, 0)
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        # Bob sends immediately without waiting for Alice's FloodWait
+        await self.event("m2", "wxid_bob")
+        self.assertEqual([m.text for m in self.b.bot.sent], ["bob-immediate"])
+
+    async def test_drop_summary_sent_once_after_recovery(self) -> None:
+        self.b._outbox_max_items = 2
+        self._add_text("m1", "wxid_alice", "msg-1")
+        self._add_text("m2", "wxid_alice", "msg-2")
+        self._add_text("m3", "wxid_alice", "msg-3")
+
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        await self.event("m1", "wxid_alice")
+        await self.event("m2", "wxid_alice")
+        await self.event("m3", "wxid_alice")  # overflows m1 -> 1 dropped
+        self.assertEqual(self.b.store.outbox_count(), 2)
+        self.assertEqual(self.b.store.get_outbox_drop_stats()["overflow"], 1)
+
+        tg_down = False
+        for _ in range(6):
+            await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+            if self.b.store.outbox_count() == 0 and self.b.store.get_outbox_drop_stats() is None:
+                break
+
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertIsNone(self.b.store.get_outbox_drop_stats())
+        alice_texts = [m.text for m in self.b.bot.sent if m.chat == -1001]
+        owner_texts = [m.text for m in self.b.bot.sent if m.chat == 999]
+        self.assertEqual(alice_texts, ["msg-2", "msg-3"])
+        self.assertEqual(len(owner_texts), 1)
+        self.assertIn("1 条", owner_texts[0])
+
+    async def test_non_transient_error_is_not_queued_and_does_not_block_session(self) -> None:
+        self._add_text("m1", "wxid_alice", "bad-html")
+        self._add_text("m2", "wxid_alice", "good-next")
+
+        orig_send = self.b.bot.send_message
+
+        async def bad_first(chat, text, **kw):
+            if text == "bad-html":
+                raise errors.BadRequestError(request=None, message="ENTITY_BOUNDS_INVALID")
+            return await orig_send(chat, text, **kw)
+
+        self.b.bot.send_message = bad_first
+        await self.event("m1", "wxid_alice")
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(self.b._tg_outage_streak, 0)
+
+        await self.event("m2", "wxid_alice")
+        self.assertEqual([m.text for m in self.b.bot.sent], ["good-next"])
+
+    async def test_deferred_outgoing_enqueues_on_transient_error(self) -> None:
+        self._add_text("m_out", "wxid_alice", "from phone", direction="outgoing")
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        await self.b._deferred_outgoing(self.daemon.messages["m_out"], "live")
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        tg_down = False
+        await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertIn("from phone", self.b.bot.sent[0].text)
 
 
 if __name__ == "__main__":

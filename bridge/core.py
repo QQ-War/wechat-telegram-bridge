@@ -124,6 +124,7 @@ from .login import LoginMixin
 from .media_groups import MediaGroupsMixin
 from .mem import schedule_trim_memory
 from .moments import MomentsMixin
+from .outbox import OutboxMixin, is_event_queueable, is_transient_tg_error
 from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
 from .store import Store
 from .stt import CloudflareWhisperClient, STTError
@@ -441,12 +442,13 @@ def _extract_action_service_msg_ids(
     return ids if ids else ([] if saw_service else fallback_ids)
 
 
-class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, TypingMixin, CallsMixin, CommandsMixin, LoginMixin):
+class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMixin, TransfersMixin, RedPacketsMixin, ForwardsMixin, MediaGroupsMixin, TypingMixin, CallsMixin, CommandsMixin, LoginMixin, OutboxMixin):
     def __init__(self, cfg: Config, *, user_client: object = _UNSET, bot_client: object = _UNSET):
         self.cfg = cfg
         self._init_login()
         data = cfg.data_dir
         self.store = Store(data / "bridge.db")
+        self._init_outbox()
         self.sticker_cache = stickers.StickerDiskCache(data / "sticker_cache")
         self.wx = WeChatClient(cfg.wechat.base_url, cfg.wechat.read_token(), cfg.wechat.account)
         # Topics mode: everything happens in one forum supergroup and only the bot is used.
@@ -822,6 +824,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         await self.ensure_wechat()
         log.info("WeChat is logged in; bridging messages")
         tasks = [self.event_loop(), self.wechat_monitor()]
+        if self._outbox_enabled:
+            tasks.append(self.outbox_loop())
         if self.cfg.bridge.call_notifications:
             tasks.append(self.calls_loop())
         if self.web_app is not None:
@@ -1142,59 +1146,80 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         except Exception as e:  # ack is advisory only
             log.debug("ack failed: %s", e)
 
-    async def handle_event(self, event: dict) -> None:
+    async def _dispatch_event(self, event: dict, *, is_replay: bool = False) -> None:
         kind, data = event.get("kind"), event.get("data") or {}
-        try:
-            # origin: "live" (pushed now), "catchup" (synced in after login/reconnect), "local_send"
-            # (sent through the daemon API, i.e. by us), "profile_import" (old data). Outgoing ones of
-            # any origin are still checked so our Telegram sends get linked to their WeChat message.
-            if kind == "message.committed":
-                origin = data.get("origin")
-                if origin in ("live", "catchup") or data.get("direction") == "outgoing":
-                    await self.on_wx_message(data["messageId"], origin)
+        # origin: "live" (pushed now), "catchup" (synced in after login/reconnect), "local_send"
+        # (sent through the daemon API, i.e. by us), "profile_import" (old data). Outgoing ones of
+        # any origin are still checked so our Telegram sends get linked to their WeChat message.
+        if kind == "message.committed":
+            origin = data.get("origin")
+            if origin in ("live", "catchup") or data.get("direction") == "outgoing":
+                await self.on_wx_message(data["messageId"], origin, event_created_at=event.get("createdAt"))
+            else:
+                log.info("Skipped WeChat message %s in %s: origin %s", data.get("messageId"),
+                         data.get("threadId"), origin)
+        elif kind == "message.updated":
+            await self.on_wx_message_updated(data, event_created_at=event.get("createdAt"))
+        elif kind == "message.recalled":
+            await self.on_wx_recall(data)
+        elif kind == "friend_request.updated":
+            if self.web_app is not None:
+                self.web_app.invalidate_directory()
+            await self.on_friend_request_event(data)
+        elif kind == "moment_notice.committed":
+            await self.on_moment_notice_committed(data)
+        elif kind == "moment_notice.read":
+            await self.on_moment_notice_read(data)
+        elif kind == "moment_notice.removed":
+            await self.on_moment_notice_removed(data)
+        elif kind == "moment_feed.updated":
+            await self.on_moment_feed_updated(data)
+        elif kind == "moment_feed.read":
+            await self.on_moment_feed_read(data)
+        elif kind == "contact.updated":
+            cid = data.get("contactId")
+            if not cid and self.web_app is not None:
+                self.web_app.invalidate_contact(None)
+            await self.on_wx_profile_changed(cid)
+        elif kind == "group.updated":
+            await self.on_wx_group_updated(data, event_created_at=event.get("createdAt"))
+        elif kind == "thread.updated":
+            if self.web_app is not None:
+                tid = data.get("threadId")
+                if tid and is_group_id(tid):
+                    self.web_app.invalidate_group(tid, keep_meta=True)
+                elif tid:
+                    self.web_app.invalidate_contact(tid)
                 else:
-                    log.info("Skipped WeChat message %s in %s: origin %s", data.get("messageId"),
-                             data.get("threadId"), origin)
-            elif kind == "message.updated":
-                await self.on_wx_message_updated(data, event_created_at=event.get("createdAt"))
-            elif kind == "message.recalled":
-                await self.on_wx_recall(data)
-            elif kind == "friend_request.updated":
-                if self.web_app is not None:
                     self.web_app.invalidate_directory()
-                await self.on_friend_request_event(data)
-            elif kind == "moment_notice.committed":
-                await self.on_moment_notice_committed(data)
-            elif kind == "moment_notice.read":
-                await self.on_moment_notice_read(data)
-            elif kind == "moment_notice.removed":
-                await self.on_moment_notice_removed(data)
-            elif kind == "moment_feed.updated":
-                await self.on_moment_feed_updated(data)
-            elif kind == "moment_feed.read":
-                await self.on_moment_feed_read(data)
-            elif kind == "contact.updated":
-                cid = data.get("contactId")
-                if not cid and self.web_app is not None:
-                    self.web_app.invalidate_contact(None)
-                await self.on_wx_profile_changed(cid)
-            elif kind == "group.updated":
-                await self.on_wx_group_updated(data, event_created_at=event.get("createdAt"))
-            elif kind == "thread.updated":
-                if self.web_app is not None:
-                    tid = data.get("threadId")
-                    if tid and is_group_id(tid):
-                        self.web_app.invalidate_group(tid, keep_meta=True)
-                    elif tid:
-                        self.web_app.invalidate_contact(tid)
-                    else:
-                        self.web_app.invalidate_directory()
-            elif kind == "account.connection":
-                if self.web_app is not None and data.get("state") == "connected":
-                    self.web_app.maybe_prewarm_directory(only_if_active=True)
-                await self.on_wx_connection_event(data)
-        except Exception:
-            log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
+        elif kind == "account.connection":
+            if self.web_app is not None and data.get("state") == "connected":
+                self.web_app.maybe_prewarm_directory(only_if_active=True)
+            await self.on_wx_connection_event(data)
+
+    async def handle_event(self, event: dict) -> None:
+        kind = event.get("kind")
+        if not self._outbox_enabled or not is_event_queueable(event):
+            try:
+                await self._dispatch_event(event, is_replay=False)
+            except Exception:
+                log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
+            return
+        skey = _event_session_key(event)
+        async with _yield_event_slot():
+            async with self._session_lock(skey):
+                if skey in self._dirty_outbox_sessions or self._tg_outage_streak > 0:
+                    self._enqueue_outbox_event(event, session_key=skey)
+                    return
+                try:
+                    await self._dispatch_event(event, is_replay=False)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    if is_transient_tg_error(e):
+                        self._enqueue_outbox_event(event, session_key=skey, exc=e)
+                        return
+                    log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
 
     def _allowed(self, thread: dict) -> bool:
         tid = thread["id"]
@@ -1352,7 +1377,26 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             and msg["id"] not in self._delivering_wx_msgs
             and msg["id"] not in self._buffered_wx_group_msgs
         ):
-            await self._maybe_forward(msg, origin, event_created_at=event_created_at)
+            try:
+                await self._maybe_forward(msg, origin, event_created_at=event_created_at)
+            except Exception as e:
+                if self._outbox_enabled and is_transient_tg_error(e):
+                    self._enqueue_outbox_event(
+                        {
+                            "kind": "message.committed",
+                            "createdAt": event_created_at,
+                            "data": {
+                                "messageId": msg["id"],
+                                "threadId": tid,
+                                "origin": origin or "live",
+                                "direction": "outgoing",
+                            },
+                        },
+                        session_key=tid,
+                        exc=e,
+                    )
+                    return
+                raise
 
     # --- group creation ---------------------------------------------------
     def _title(self, thread: dict) -> str:
@@ -1478,9 +1522,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 return
             except errors.MessageNotModifiedError:
                 return
-            except Exception:
+            except Exception as e:
+                if is_transient_tg_error(e):
+                    raise
                 self._pending_group_cards.pop(tid, None)
-        sent = await self.notify(card_text, parse_mode="html", buttons=btns, link_preview=False)
+        sent = await self.notify(
+            card_text, parse_mode="html", buttons=btns, link_preview=False, raise_transient=True,
+        )
         if sent is not None and getattr(sent, "id", None) is not None:
             self._pending_group_cards[tid] = sent.id
 
@@ -3252,7 +3300,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                                 )
                                 sent_xhs = [res_one]
                             except errors.RPCError as e:
-                                if _dead_chat(e) or _topic_gone(e) or not one_btn:
+                                if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e) or not one_btn:
                                     raise
                                 link_tail = f'\n<a href="{_esc(xhs_orig)}">🔗 原链接</a>' if xhs_orig else ""
                                 fb_parts = _chunks(
@@ -3273,7 +3321,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     except BotApiFileTooBigError:
                         log.info("Xiaohongshu photo/album exceeded Bot API size limit; falling back to link")
                     except errors.RPCError as e:
-                        if _dead_chat(e) or _topic_gone(e):
+                        if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e):
                             raise
                         log.info("Telegram refused Xiaohongshu photo/album (%s); falling back to link", e)
                     if sent_xhs:
@@ -3340,7 +3388,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     except BotApiFileTooBigError:
                         log.info("Card photo exceeded Bot API size limit; falling back to text")
                     except errors.RPCError as e:
-                        if _dead_chat(e) or _topic_gone(e):
+                        if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e):
                             raise
                         if buttons:
                             if is_link:
@@ -3367,7 +3415,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                                 first_card = await self.bot.send_file(chat_id, f, **kw)
                                 cont_parts = fb_parts[1:]
                             except errors.RPCError as e2:
-                                if _dead_chat(e2) or _topic_gone(e2):
+                                if _dead_chat(e2) or _topic_gone(e2) or is_transient_tg_error(e2):
                                     raise
                                 log.info("Telegram refused card photo (%s); falling back to text", e2)
                         else:
@@ -3503,7 +3551,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                                 out.append(await self.bot.send_file(chat_id, sf, **sk_kwargs))
                                 return out
                             except errors.RPCError as e:
-                                if _dead_chat(e) or _topic_gone(e):
+                                if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e):
                                     raise
                                 log.info("Telegram refused sticker as-is (%s); falling back to original media", e)
                                 if out:
@@ -3657,7 +3705,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                                 f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.cfg.bridge.max_media_mb} MB）"
                             )
                     except errors.RPCError as e:
-                        if _dead_chat(e) or _topic_gone(e) or kwargs["force_document"]:
+                        if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e) or kwargs["force_document"]:
                             raise
                         if used_mtproto_cover:
                             log.info("Telegram refused MTProto video_cover (%s); retrying with standard thumb", e)
@@ -3669,7 +3717,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             try:
                                 first_media = await self.bot.send_file(chat_id, f_plain, **kwargs)
                             except errors.RPCError as e_plain:
-                                if _dead_chat(e_plain) or _topic_gone(e_plain):
+                                if _dead_chat(e_plain) or _topic_gone(e_plain) or is_transient_tg_error(e_plain):
                                     raise
                                 e = e_plain
                         if first_media is not None:
@@ -3738,7 +3786,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         out.append(await self.bot.send_file(chat_id, venue, reply_to=reply, silent=silent))
                         return out
                     except errors.RPCError as e:
-                        if _dead_chat(e) or _topic_gone(e):
+                        if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e):
                             raise
                         log.info("Telegram refused venue (%s); falling back to text + geo point", e)
                 if isinstance(send_media, str):
@@ -3776,7 +3824,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             link_preview=False,
                         ))
                 except errors.RPCError as e:
-                    if _dead_chat(e) or _topic_gone(e) or not ((is_link or is_contact_card or is_chat_history or is_group_note or is_transfer or is_red_packet) and buttons):
+                    if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e) or not ((is_link or is_contact_card or is_chat_history or is_group_note or is_transfer or is_red_packet) and buttons):
                         raise
                     out.clear()
                     if is_link:
