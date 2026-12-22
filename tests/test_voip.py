@@ -810,6 +810,7 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
             transport=httpx.MockTransport(self.daemon.handler),
             headers={"Authorization": "Bearer secret-token"},
         )
+        self.b.bot_input = object()
         self.b.bot_me = SimpleNamespace(username="mybot", id=10)
         self.b.tg_ready.set()
         self.b.owner_id = 999
@@ -2039,6 +2040,570 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         await self._wait_until(lambda: any(c.get("type") == "call.dial" for c in self.sock.commands))
         self.assertGreaterEqual(len(self.ntg.connected_p2p), 1)
+
+
+class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cfg = Config(
+            WeChatConfig(token="secret-token"),
+            TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
+            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            Path(self.tmp.name) / "config.toml",
+        )
+        self.daemon = FakeDaemon()
+        self.daemon.add_thread("wxid_alice", "Alice")
+        self.daemon.add_thread("room1@chatroom", "Project Team", kind="group")
+        user_c = _RecordingFakeUser()
+        user_c.me = SimpleNamespace(
+            id=999, first_name="MainOwner", last_name="", username="main_owner", phone="15559990000"
+        )
+        user_c.get_me = lambda: asyncio.sleep(0, result=user_c.me)
+        self.voip_client = FakeVoipClient(authorized=True, me_id=777, need_2fa=False)
+        self.voip_client.entities[999] = types.InputPeerUser(user_id=999, access_hash=555000999)
+        self.ntg_mod, self.ntg = make_fake_ntgcalls_module()
+        self.b = Bridge(
+            cfg,
+            user_client=user_c,
+            bot_client=FakeBot(),
+            voip_client=self.voip_client,
+            ntg_module=self.ntg_mod,
+        )
+        await self.b.wx.http.aclose()
+        self.b.wx.http = httpx.AsyncClient(
+            transport=httpx.MockTransport(self.daemon.handler),
+            headers={"Authorization": "Bearer secret-token"},
+        )
+        self.b.bot_input = object()
+        self.b.bot_me = SimpleNamespace(username="mybot", id=10)
+        self.b.tg_ready.set()
+        self.b.wx_ready = True
+        self.b.owner_id = 999
+        self.b.me = user_c.me
+        await self.b.wx.resolve_account()
+        await self.b.start_voip_if_authorized()
+        self.sock = _FakeCallsSocket()
+        self.b._calls_sock = self.sock
+        self.media = _FakeMediaSocket()
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        }
+                    ],
+                    "receiveTracks": [],
+                },
+            ),
+        )
+        await self.b.handle_call_event(
+            {
+                "type": "hello",
+                "protocolVersion": 4,
+                "clientId": "ctl-reg",
+                "conferenceInvitations": [],
+                "capabilities": {
+                    "directAudio": True,
+                    "directVideo": True,
+                    "conferenceAudio": True,
+                    "conferenceJoin": True,
+                    "conferenceCreate": True,
+                },
+            }
+        )
+
+    async def asyncTearDown(self):
+        await self.b.close()
+        self.b.store.db.close()
+        self.tmp.cleanup()
+
+    def test_dockerfile_enables_all_required_voip_ffmpeg_filters(self):
+        import re
+
+        dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text(encoding="utf-8")
+        m = re.search(r"--enable-filter=([a-z0-9_,]+)", dockerfile)
+        self.assertIsNotNone(m, "Dockerfile must specify --enable-filter")
+        assert m is not None
+        enabled = set(m.group(1).split(","))
+        required = {"scale", "pad", "format", "transpose", "hflip", "vflip"}
+        self.assertEqual(required - enabled, set(), f"Dockerfile missing FFmpeg filters: {required - enabled}")
+        self.assertIn("pad=", dockerfile, "Dockerfile smoke test should exercise the pad filter")
+
+    async def test_large_h264_idr_over_64kb_not_truncated_by_encoder_reader(self):
+        # Simulate an ffmpeg stdout StreamReader emitting a 100 KiB single-slice IDR AU across 2 pipe chunks 12ms apart
+        big_idr = (
+            b"\x00\x00\x00\x01\x09\xf0"
+            b"\x00\x00\x00\x01\x67\x42\x00\x1f\x95\xa8\x14\x01\x6e\x40"
+            b"\x00\x00\x00\x01\x68\xce\x3c\x80"
+            b"\x00\x00\x00\x01\x65\x88" + (b"\x5a" * 105_000)
+        )
+        emitted: list[tuple[int, int, bytes]] = []
+        enc = FFmpegVideoEncoder(
+            codec="h264",
+            max_width=1280,
+            max_height=720,
+            max_fps=20,
+            on_packet=lambda k, fl, p: self._append_async(emitted, (k, fl, p)),
+        )
+        reader = asyncio.StreamReader()
+        fake_proc = SimpleNamespace(stdout=reader, stdin=None, stderr=None, returncode=None)
+        enc._proc = fake_proc  # type: ignore[assignment]
+        task = asyncio.create_task(enc._reader_loop(fake_proc, "h264"))  # type: ignore[arg-type]
+        try:
+            reader.feed_data(big_idr[:65536])
+            await asyncio.sleep(0.015)  # > old 5ms timeout!
+            reader.feed_data(big_idr[65536:])
+            reader.feed_eof()
+            await asyncio.wait_for(task, timeout=1.0)
+            self.assertEqual(len(emitted), 1)
+            self.assertEqual(len(emitted[0][2]), len(big_idr))
+            self.assertEqual(emitted[0][1] & 0x01, 0x01)
+        finally:
+            if not task.done():
+                task.cancel()
+
+    async def test_reverse_call_aborted_before_confirm_resets_offer_and_dial_flags(self):
+        proto = types.PhoneCallProtocol(
+            min_layer=92, max_layer=92, udp_p2p=True, udp_reflector=True, library_versions=["8.0.0"]
+        )
+        # 1) Reverse call targeting a pending 1v1 offer, discarded BEFORE PhoneCall confirm arrives
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {
+                    "callId": "rev-abort-offer",
+                    "revision": 1,
+                    "kind": "direct",
+                    "callType": "voice",
+                    "callerId": "wxid_alice",
+                },
+            }
+        )
+        # Stop outgoing ring so we can test reverse call on the still-offered entry
+        await self.b._teardown_active_voip_call(discard_tg=False)
+        entry = self.b._active_calls["rev-abort-offer"]
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallRequested(
+                    id=6101,
+                    access_hash=111,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_hash=b"\x33" * 32,
+                    protocol=proto,
+                )
+            )
+        )
+        # Caller hangs up before PhoneCall confirm arrives
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallDiscarded(id=6101, reason=types.PhoneCallDiscardReasonHangup())
+            )
+        )
+        self.assertIsNone(entry.get("claimed_by"))
+        self.assertFalse(entry.get("answering"))
+        self.assertFalse(any(c.get("type") == "call.hangup" for c in self.sock.commands))
+        entry["terminal"] = True
+        entry["stage"] = "ended"
+
+        # 2) Reverse call targeting a /call dial request, discarded BEFORE PhoneCall confirm arrives
+        self.b.store.link("wxid_alice", -710, "Alice")
+        await self.b.on_tg_message(tg_event(-710, 41, "/call"))
+        req = next(iter(self.b._dial_requests.values()))
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallRequested(
+                    id=6102,
+                    access_hash=222,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_hash=b"\x44" * 32,
+                    protocol=proto,
+                )
+            )
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallDiscarded(id=6102, reason=types.PhoneCallDiscardReasonHangup())
+            )
+        )
+        self.assertFalse(req.get("dialing"))
+        self.assertIsNone(req.get("claimed_by"))
+
+    async def test_non_user_discard_reasons_do_not_reject_wechat_offer(self):
+        # PhoneCallEmpty or PhoneCallDiscardReasonDisconnect must NOT reject the WeChat call
+        for idx, pcall_ev in enumerate(
+            (
+                types.PhoneCallEmpty(id=9001),
+                types.PhoneCallDiscarded(id=9002, reason=types.PhoneCallDiscardReasonDisconnect()),
+            ),
+            start=1,
+        ):
+            cid = f"net-drop-{idx}"
+            await self.b.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": cid,
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            for _ in range(40):
+                if (self.b._active_voip_call or {}).get("tg_call_id") is not None:
+                    break
+                await asyncio.sleep(0.01)
+            await self.voip_client.fire_raw(types.UpdatePhoneCall(phone_call=pcall_ev))
+            await asyncio.sleep(0.02)
+            self.assertFalse(any(c.get("type") == "call.reject" for c in self.sock.commands))
+            self.assertFalse(self.b._active_calls[cid]["terminal"])
+            self.b._active_calls[cid]["terminal"] = True
+
+    async def test_ntg_threadsafe_closed_loop_capture_filter_buffer_copy_and_reflector_servers(self):
+        import threading
+        from bridge.voip import _rtc_servers_from_connections
+
+        # 1) Reflector PhoneConnection + WebRTC PhoneConnectionWebrtc conversion
+        refl = types.PhoneConnection(
+            id=7, ip="91.108.56.1", ipv6="::1", port=599, peer_tag=b"\x01\x02\x03\x04" * 4, tcp=True
+        )
+        wrtc = types.PhoneConnectionWebrtc(
+            id=8, ip="149.154.167.2", ipv6="", port=32000, username="u", password="p", turn=True, stun=False
+        )
+        servers = _rtc_servers_from_connections(self.ntg_mod, [refl, wrtc])
+        self.assertEqual(len(servers), 2)
+        self.assertTrue(servers[0].tcp)
+        self.assertEqual(servers[0].peer_tag, b"\x01\x02\x03\x04" * 4)
+        self.assertEqual(servers[1].username, "u")
+
+        # 2) Start an active voice call to verify CAPTURE filter, buffer copy, and FAILED connection teardown
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.answer":
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": "ts-1",
+                                "revision": 2,
+                                "kind": "direct",
+                                "callType": "voice",
+                                "direction": "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "ownerToken": "ot-ts1"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {"callId": "ts-1", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+            }
+        )
+        for _ in range(40):
+            if (self.b._active_voip_call or {}).get("tg_call_id") is not None:
+                break
+            await asyncio.sleep(0.01)
+        req_c = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=req_c.random_id if False else self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c.protocol,
+                )
+            )
+        )
+        for _ in range(40):
+            if any(s.get("type") == "track.start" for s in self.media.sent):
+                break
+            await asyncio.sleep(0.015)
+
+        # CAPTURE mode callback must be ignored (never echoed to WeChat TX!)
+        self.ntg._frames_cb(
+            999,
+            self.ntg_mod.StreamMode.CAPTURE,
+            self.ntg_mod.StreamDevice.SPEAKER,
+            [self.ntg_mod.Frame(ssrc=1, data=b"\x11\x22" * 320, frame_data=self.ntg_mod.FrameData(1, 0, 0, 0))],
+        )
+        await asyncio.sleep(0.03)
+        self.assertEqual(self.media.sent_bytes, [])
+
+        # Mutable buffer overwritten immediately after PLAYBACK callback must NOT corrupt queued frame bytes!
+        backing = bytearray(b"\x34\x12" * 320)
+        self.ntg._frames_cb(
+            999,
+            self.ntg_mod.StreamMode.PLAYBACK,
+            self.ntg_mod.StreamDevice.SPEAKER,
+            [self.ntg_mod.Frame(ssrc=1, data=backing, frame_data=self.ntg_mod.FrameData(2, 0, 0, 0))],
+        )
+        backing[:] = b"\x00" * 640
+        for _ in range(40):
+            if self.media.sent_bytes:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual(len(self.media.sent_bytes), 1)
+        parsed = decode_wxcm_frame(self.media.sent_bytes[0])
+        assert parsed is not None
+        self.assertEqual(parsed["payload"], b"\x34\x12" * 320)
+
+        # ConnectionState.FAILED tears down wedged active VoIP call
+        self.ntg._conn_cb(999, SimpleNamespace(state=SimpleNamespace(name="FAILED")))
+        for _ in range(40):
+            if self.b._active_voip_call is None:
+                break
+            await asyncio.sleep(0.015)
+        self.assertIsNone(self.b._active_voip_call)
+
+        # Closed event loop must not raise RuntimeError on C++ worker thread
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        thread_errors: list[BaseException] = []
+
+        def _worker():
+            try:
+                from bridge.voip import _schedule_from_ntg
+                _schedule_from_ntg(closed_loop, lambda: None)
+            except BaseException as exc:
+                thread_errors.append(exc)
+
+        th = threading.Thread(target=_worker)
+        th.start()
+        th.join()
+        self.assertEqual(thread_errors, [])
+
+    async def test_2fa_password_with_leading_slash_and_spaces_preserved_and_deleted(self):
+        self.b._voip_login_step = "password"
+        self.voip_client.authorized = False
+        self.voip_client.expected_password = " /slash-pass "
+        deleted_ids: list[int] = []
+        ev = _private_ev(999, " /slash-pass ", deleted=deleted_ids, msg_id=91)
+        await self.b.on_bot_private(ev)
+        self.assertEqual(deleted_ids, [91])
+        self.assertTrue(self.voip_client.authorized)
+
+    async def test_decoder_stops_ffmpeg_when_switching_from_h264_to_jpeg(self):
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg or not ffmpeg_supports_libx264(ffmpeg):
+            self.skipTest("libx264 required")
+        h264_pkts: list[tuple[int, int, bytes]] = []
+        enc = FFmpegVideoEncoder(
+            codec="h264",
+            max_width=320,
+            max_height=240,
+            max_fps=15,
+            on_packet=lambda k, fl, p: self._append_async(h264_pkts, (k, fl, p)),
+            ffmpeg_path=ffmpeg,
+        )
+        dec_frames: list[int] = []
+        dec = FFmpegVideoDecoder(
+            out_width=160,
+            out_height=120,
+            on_frame=lambda raw, w, h, r: self._append_async(dec_frames, len(raw)),
+            ffmpeg_path=ffmpeg,
+        )
+        try:
+            src = _make_i420_quadrant_frame(160, 120)
+            for _ in range(3):
+                await enc.push_i420(src, 160, 120, 0)
+                await asyncio.sleep(0.05)
+            for _ in range(40):
+                if h264_pkts:
+                    break
+                await asyncio.sleep(0.03)
+            self.assertTrue(h264_pkts)
+            await dec.push_packet(h264_pkts[0][0], h264_pkts[0][1], h264_pkts[0][2])
+            for _ in range(40):
+                if dec._proc is not None:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIsNotNone(dec._proc)
+
+            # Switching to JPEG stops the FFmpeg child process immediately
+            await dec.push_packet(WXCM_KIND_JPEG, 0, _make_jpeg_bytes(160, 120))
+            for _ in range(40):
+                if dec._proc is None and len(dec_frames) >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertIsNone(dec._proc)
+        finally:
+            await enc.close()
+            await dec.close()
+
+    @staticmethod
+    async def _append_async(lst: list, item) -> None:
+        lst.append(item)
+
+    async def test_remote_camera_off_updates_ntg_capture_and_deferred_conf_invite_card_upgrades(self):
+        # 1) Remote peer camera toggle updates CAPTURE.camera on ntgcalls
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.answer":
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": "cam-state-1",
+                                "revision": 2,
+                                "kind": "direct",
+                                "callType": "video",
+                                "direction": "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "ownerToken": "ot-cam"}
+            if cmd["type"] == "call.join":
+                return {"type": "command.result", "status": "accepted", "callId": "def-conf-1", "ownerToken": "ot-dc"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {
+                    "callId": "cam-state-1",
+                    "revision": 1,
+                    "kind": "direct",
+                    "callType": "video",
+                    "callerId": "wxid_alice",
+                },
+            }
+        )
+        for _ in range(40):
+            if (self.b._active_voip_call or {}).get("tg_call_id") is not None:
+                break
+            await asyncio.sleep(0.01)
+        req_c = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c.protocol,
+                )
+            )
+        )
+        for _ in range(40):
+            if self.b.has_voip_session("cam-state-1"):
+                break
+            await asyncio.sleep(0.015)
+
+        await self.b.handle_call_event(
+            {
+                "type": "call.control",
+                "callId": "cam-state-1",
+                "participantId": "wxid_alice",
+                "control": {"kind": "camera", "enabled": False},
+            }
+        )
+        await asyncio.sleep(0.03)
+        self.assertIsNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+        await self.b.handle_call_event(
+            {
+                "type": "call.control",
+                "callId": "cam-state-1",
+                "participantId": "wxid_alice",
+                "control": {"kind": "camera", "enabled": True},
+            }
+        )
+        await asyncio.sleep(0.03)
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["cam-state-1"]["terminal"] = True
+
+        # 2) Deferred group voice invite card finishing AFTER VoIP already joined attaches to active call card
+        gate = asyncio.Event()
+        orig_ensure = self.b.ensure_chat
+
+        async def slow_ensure(thread):
+            await gate.wait()
+            return await orig_ensure(thread)
+
+        self.b.ensure_chat = slow_ensure
+        from bridge.calls import _DEFER_CALL_CARD
+
+        tok = _DEFER_CALL_CARD.set(True)
+        try:
+            await self.b.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-def-1",
+                            "revision": 1,
+                            "callType": "voice",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+        finally:
+            _DEFER_CALL_CARD.reset(tok)
+
+        for _ in range(40):
+            if (self.b._active_voip_call or {}).get("tg_call_id") is not None:
+                break
+            await asyncio.sleep(0.01)
+        req_c2 = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c2.protocol,
+                )
+            )
+        )
+        for _ in range(40):
+            if "def-conf-1" in self.b._active_calls:
+                break
+            await asyncio.sleep(0.015)
+
+        gate.set()
+        for _ in range(40):
+            if self.b._active_calls["def-conf-1"].get("msg_id") is not None:
+                break
+            await asyncio.sleep(0.015)
+        joined_entry = self.b._active_calls["def-conf-1"]
+        self.assertIsNotNone(joined_entry.get("msg_id"))
+        card = self.b.bot.sent[-1]
+        self.assertTrue(any(d.startswith(b"callhup:") for _, d in _callback_buttons(card)))
 
 
 if __name__ == "__main__":

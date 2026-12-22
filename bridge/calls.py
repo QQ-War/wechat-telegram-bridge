@@ -498,6 +498,7 @@ class CallsMixin:
             participant_id=str(event.get("participantId") or ""),
             self_wxid=self._self_wxid,
         )
+        await self.on_wx_remote_camera_changed_voip(entry)
         if self.web_app is not None:
             await self.web_app.push_state(entry)
 
@@ -1108,6 +1109,7 @@ class CallsMixin:
                     participant_id=str(item.get("participantId") or ""),
                     self_wxid=self._self_wxid,
                 )
+        await self.on_wx_remote_camera_changed_voip(entry)
         if state == "offered":
             entry["stage"] = "offered"
             entry["status_text"] = "🔔 响铃中…"
@@ -1172,7 +1174,19 @@ class CallsMixin:
 
     async def _deliver_conf_invite_card(self, inv_id: str, entry: dict, thread: dict) -> None:
         chat = await self.ensure_chat(thread)
-        if not entry["live"]:
+        if not entry["live"] and not entry.get("joined_call"):
+            return
+        if joined_cid := entry.get("joined_call"):
+            joined_entry = self._active_calls.get(joined_cid)
+            if joined_entry is not None and not joined_entry.get("msg_id"):
+                text, buttons = self._render_call(joined_entry)
+                res = await self._send_call_tg_msg(thread, text, buttons=buttons, chat=chat)
+                if res:
+                    entry["chat_id"], entry["msg_id"] = res
+                    async with joined_entry.setdefault("_msg_lock", asyncio.Lock()):
+                        joined_entry["chat_id"], joined_entry["msg_id"] = res
+                        joined_entry["_last_render"] = self._render_key(text, buttons)
+                    await self._sync_call_msg(joined_entry)
             return
         text, buttons = self._render_invite(entry)
         res = await self._send_call_tg_msg(thread, text, buttons=buttons, chat=chat)
@@ -1181,6 +1195,13 @@ class CallsMixin:
                 self._conf_invites.pop(inv_id, None)
             return
         entry["chat_id"], entry["msg_id"] = res
+        if joined_cid := entry.get("joined_call"):
+            joined_entry = self._active_calls.get(joined_cid)
+            if joined_entry is not None and not joined_entry.get("msg_id"):
+                async with joined_entry.setdefault("_msg_lock", asyncio.Lock()):
+                    joined_entry["chat_id"], joined_entry["msg_id"] = res
+                await self._sync_call_msg(joined_entry)
+            return
         if not entry["live"] and not entry.get("joined_call"):
             final_text, _ = self._render_invite(entry)
             try:
@@ -1782,7 +1803,8 @@ class CallsMixin:
             await event.answer("呼叫已开始或已结束")
             return
         if req.get("dialing"):
-            if req.get("voip_callback_ringing") and self._active_voip_call and self._active_voip_call.get("dial_req") is req:
+            active_voip = self._active_voip_call
+            if active_voip is not None and active_voip.get("dial_req") is req and not active_voip.get("accepted"):
                 req["dialing"] = False
                 req["voip_callback_ringing"] = False
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")

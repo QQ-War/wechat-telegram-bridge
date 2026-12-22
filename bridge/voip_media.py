@@ -533,6 +533,26 @@ async def _terminate_proc(proc: asyncio.subprocess.Process | None) -> None:
             proc.kill()
     with contextlib.suppress(Exception):
         await asyncio.wait_for(proc.wait(), timeout=2.0)
+    for stream in (proc.stdout, proc.stderr):
+        tr = getattr(stream, "_transport", None)
+        if tr is not None:
+            with contextlib.suppress(Exception):
+                tr.close()
+
+
+async def _drain_ffmpeg_stderr(proc: asyncio.subprocess.Process, label: str) -> None:
+    if proc.stderr is None:
+        return
+    try:
+        raw = await proc.stderr.read(8192)
+        if raw:
+            msg = raw.decode("utf-8", errors="replace").strip()
+            if msg:
+                log.warning("FFmpeg %s stderr: %s", label, msg[:400])
+    except (ConnectionError, OSError):
+        pass
+    except asyncio.CancelledError:
+        raise
 
 
 class FFmpegVideoDecoder:
@@ -558,12 +578,12 @@ class FFmpegVideoDecoder:
         self.ffmpeg_path = ffmpeg_path or find_ffmpeg()
         self._proc: asyncio.subprocess.Process | None = None
         self._cur_kind: int | None = None
+        self._cur_rot: int = 0
         self._accepted_kind: int | None = None
         self._queue: asyncio.Queue[tuple[int, int, bytes] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
-        self._rot_queue: deque[int] = deque(maxlen=64)
-        self._last_rot: int = 0
+        self._stderr_task: asyncio.Task | None = None
         self._seen_kf = False
         self._need_kf = False
         self._last_kf_req = -1e9
@@ -615,8 +635,13 @@ class FFmpegVideoDecoder:
             self._writer_task = asyncio.create_task(self._writer_loop())
         await self._queue.put((kind, flags, payload))
 
-    async def _ensure_proc(self, kind: int) -> asyncio.subprocess.Process | None:
-        if self._proc is not None and self._proc.returncode is None and self._cur_kind == kind:
+    async def _ensure_proc(self, kind: int, rot: int) -> asyncio.subprocess.Process | None:
+        if (
+            self._proc is not None
+            and self._proc.returncode is None
+            and self._cur_kind == kind
+            and self._cur_rot == rot
+        ):
             return self._proc
         await self._stop_proc()
         if not self.ffmpeg_path or self._closed:
@@ -634,6 +659,7 @@ class FFmpegVideoDecoder:
             self.ffmpeg_path,
             "-hide_banner", "-loglevel", "error",
             "-threads", "1",
+            "-flags", "low_delay",
             "-probesize", "32",
             "-analyzeduration", "0",
             "-f", demuxer,
@@ -645,12 +671,13 @@ class FFmpegVideoDecoder:
             "pipe:1",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         self._proc = proc
         self._cur_kind = kind
-        self._rot_queue.clear()
-        self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h))
+        self._cur_rot = rot
+        self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h, rot))
+        self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-decoder({demuxer})"))
         return proc
 
     async def _writer_loop(self) -> None:
@@ -661,6 +688,8 @@ class FFmpegVideoDecoder:
                     break
                 kind, flags, payload = item
                 if kind == WXCM_KIND_JPEG:
+                    if self._proc is not None:
+                        await self._stop_proc()
                     try:
                         i420 = await asyncio.to_thread(_decode_jpeg_to_i420, payload, self.out_width, self.out_height)
                     except Exception:
@@ -668,30 +697,34 @@ class FFmpegVideoDecoder:
                     if i420 is not None and not self._closed:
                         await self.on_frame(i420, self.out_width, self.out_height, 0)
                     continue
-                proc = await self._ensure_proc(kind)
+                rot = wxcm_flag_to_rotation(flags) if kind in (WXCM_KIND_H264, WXCM_KIND_H265) else 0
+                proc = await self._ensure_proc(kind, rot)
                 if proc is None or proc.stdin is None:
                     continue
-                rot = wxcm_flag_to_rotation(flags) if kind in (WXCM_KIND_H264, WXCM_KIND_H265) else 0
-                self._rot_queue.append(rot)
-                self._last_rot = rot
-                # ITU-T H.264/H.265 Annex B.1.1 allows trailing_zero_8bits (0x00) at the end of a NAL unit;
-                # padding small frames to 1024 B prevents libavformat's rawdec avio_read(1024) from waiting.
-                pad = b"\x00" * max(0, _RAW_READ_CHUNK_BYTES - len(payload))
+                # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + trailing_zero_8bits (0x00)
+                # so libavcodec's raw h264/hevc parser closes and decodes this AU immediately with zero frame lag.
+                aud = b"\x00\x00\x00\x01\x09\xf0" if kind == WXCM_KIND_H264 else b"\x00\x00\x00\x01\x46\x01\x50"
+                framed = payload + aud
+                pad = b"\x00" * max(0, _RAW_READ_CHUNK_BYTES - len(framed))
                 try:
-                    proc.stdin.write(payload + pad)
+                    proc.stdin.write(framed + pad)
                     await proc.stdin.drain()
                 except (ConnectionError, BrokenPipeError, OSError):
                     await self._stop_proc()
         except asyncio.CancelledError:
             raise
+        except Exception as e:
+            log.warning("VoIP video decoder writer failed: %s", e)
+        finally:
+            if self._writer_task is asyncio.current_task():
+                self._writer_task = None
 
-    async def _reader_loop(self, proc: asyncio.subprocess.Process, width: int, height: int) -> None:
+    async def _reader_loop(self, proc: asyncio.subprocess.Process, width: int, height: int, rot: int) -> None:
         frame_bytes = width * height * 3 // 2
         assert proc.stdout is not None
         try:
             while not self._closed:
                 raw = await proc.stdout.readexactly(frame_bytes)
-                rot = self._rot_queue.popleft() if self._rot_queue else self._last_rot
                 await self.on_frame(raw, width, height, rot)
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             pass
@@ -701,11 +734,16 @@ class FFmpegVideoDecoder:
     async def _stop_proc(self) -> None:
         proc, self._proc = self._proc, None
         reader, self._reader_task = self._reader_task, None
+        err_t, self._stderr_task = self._stderr_task, None
+        current = asyncio.current_task()
+        for t in (reader, err_t):
+            if t is not None and not t.done() and t is not current:
+                t.cancel()
         await _terminate_proc(proc)
-        if reader is not None and not reader.done() and reader is not asyncio.current_task():
-            reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await reader
+        for t in (reader, err_t):
+            if t is not None and t is not current:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
 
     async def close(self) -> None:
         if self._closed:
@@ -727,6 +765,10 @@ def _video_bitrate_kbps(width: int, height: int) -> int:
     if long_e <= 640 and short_e <= 480:
         return 600
     return max(600, min(2500, (long_e * short_e * 500) // (640 * 480)))
+
+
+_ENCODER_RESTART_DEBOUNCE_SECONDS = 0.2
+_ENCODER_PIPE_READ_BYTES = 262144
 
 
 class FFmpegVideoEncoder:
@@ -762,11 +804,15 @@ class FFmpegVideoEncoder:
         self._proc: asyncio.subprocess.Process | None = None
         self._proc_sig: tuple[int, int, int] | None = None  # (src_w, src_h, rot_for_filter)
         self._cur_rot: int = 0
+        self._rot_queue: deque[int] = deque(maxlen=64)
         self._force_kf = False
+        self._limits_dirty = False
+        self._last_restart_at: float = -1e9
         self._latest: tuple[bytes, int, int, int] | None = None
         self._wakeup = asyncio.Event()
         self._writer_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
+        self._stderr_task: asyncio.Task | None = None
         self._closed = False
 
     def force_keyframe(self) -> None:
@@ -809,6 +855,7 @@ class FFmpegVideoEncoder:
             self.bitrate_kbps = bitrate_kbps
             changed = True
         if changed:
+            self._limits_dirty = True
             self._force_kf = True
 
     def submit_i420(self, data: bytes, width: int, height: int, rotation_deg: int = 0) -> None:
@@ -832,14 +879,20 @@ class FFmpegVideoEncoder:
         # H.264 signals rotation via WXCM header flags (zero pixel transpose); JPEG rotates pixels upright.
         filter_rot = rotation_deg if self.codec == "jpeg" else 0
         sig = (src_w, src_h, filter_rot)
+        now = time.monotonic()
+        want_kf_restart = self._force_kf and (
+            self._limits_dirty or (now - self._last_restart_at) >= _ENCODER_RESTART_DEBOUNCE_SECONDS
+        )
         if (
-            not self._force_kf
+            not want_kf_restart
+            and not self._limits_dirty
             and self._proc is not None
             and self._proc.returncode is None
             and self._proc_sig == sig
         ):
             return self._proc
         self._force_kf = False
+        self._limits_dirty = False
         await self._stop_proc()
         if not self.ffmpeg_path or self._closed:
             return None
@@ -906,15 +959,17 @@ class FFmpegVideoEncoder:
             *cmd,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
         )
         self._proc = proc
         self._proc_sig = sig
+        self._rot_queue.clear()
+        self._last_restart_at = time.monotonic()
         self._reader_task = asyncio.create_task(self._reader_loop(proc, self.codec))
+        self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-encoder({self.codec})"))
         return proc
 
     async def _writer_loop(self) -> None:
-        min_interval = 1.0 / max(1, self.max_fps)
         last_sent = 0.0
         try:
             while not self._closed:
@@ -926,6 +981,7 @@ class FFmpegVideoEncoder:
                 self._latest = None
                 if item is None:
                     continue
+                min_interval = 1.0 / max(1, self.max_fps)
                 now = time.monotonic()
                 wait = min_interval - (now - last_sent)
                 if wait > 0.002:
@@ -934,10 +990,11 @@ class FFmpegVideoEncoder:
                         item = self._latest
                         self._latest = None
                 raw, sw, sh, rot = item
-                self._cur_rot = rot
                 proc = await self._ensure_proc(sw, sh, rot)
                 if proc is None or proc.stdin is None:
                     continue
+                self._cur_rot = rot
+                self._rot_queue.append(rot)
                 try:
                     proc.stdin.write(raw)
                     await proc.stdin.drain()
@@ -946,10 +1003,18 @@ class FFmpegVideoEncoder:
                     await self._stop_proc()
         except asyncio.CancelledError:
             raise
+        except Exception as e:
+            log.warning("VoIP video encoder writer failed: %s", e)
+        finally:
+            if self._writer_task is asyncio.current_task():
+                self._writer_task = None
 
     async def _emit_packet(self, kind: int, flags: int, payload: bytes) -> None:
         if payload and len(payload) <= WXCM_MAX_VIDEO_PAYLOAD and not self._closed:
             await self.on_packet(kind, flags, payload)
+
+    def _pop_frame_rot(self) -> int:
+        return self._rot_queue.popleft() if self._rot_queue else self._cur_rot
 
     async def _reader_loop(self, proc: asyncio.subprocess.Process, codec: str) -> None:
         assert proc.stdout is not None
@@ -957,32 +1022,38 @@ class FFmpegVideoEncoder:
         try:
             if codec == "h264":
                 splitter = AnnexBSplitter()
-                read_task = asyncio.create_task(proc.stdout.read(65536))
-                while not self._closed:
+                read_task = asyncio.create_task(proc.stdout.read(_ENCODER_PIPE_READ_BYTES))
+                while not self._closed and self._proc is proc:
                     chunk = await read_task
                     if not chunk:
                         read_task = None
-                        for au, is_kf in splitter.flush():
-                            fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._cur_rot)
-                            await self._emit_packet(WXCM_KIND_H264, fl, au)
+                        if not self._closed and self._proc is proc:
+                            for au, is_kf in splitter.flush():
+                                fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
+                                await self._emit_packet(WXCM_KIND_H264, fl, au)
                         break
                     for au, is_kf in splitter.feed(chunk):
-                        fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._cur_rot)
+                        fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
                         await self._emit_packet(WXCM_KIND_H264, fl, au)
                     # Start next read without cancelling on timeout (safe on Windows Proactor IOCP & Linux epoll).
-                    read_task = asyncio.create_task(proc.stdout.read(65536))
-                    done, _ = await asyncio.wait({read_task}, timeout=0.005)
-                    if not done:
-                        for au, is_kf in splitter.flush_if_vcl():
-                            fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._cur_rot)
-                            await self._emit_packet(WXCM_KIND_H264, fl, au)
+                    # Only flush a trailing single-slice VCL frame when a partial pipe chunk was followed by a full
+                    # inter-frame idle pause (>= 45 ms), so >64 KiB IDR frames written across multiple pipe chunks
+                    # coalesce completely without truncation.
+                    read_task = asyncio.create_task(proc.stdout.read(_ENCODER_PIPE_READ_BYTES))
+                    if len(chunk) < 65536:
+                        done, _ = await asyncio.wait({read_task}, timeout=0.030)
+                        if not done and not self._closed and self._proc is proc:
+                            for au, is_kf in splitter.flush_if_vcl():
+                                fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
+                                await self._emit_packet(WXCM_KIND_H264, fl, au)
             else:
                 jpg_splitter = MjpegSplitter()
-                while not self._closed:
-                    chunk = await proc.stdout.read(65536)
+                while not self._closed and self._proc is proc:
+                    chunk = await proc.stdout.read(_ENCODER_PIPE_READ_BYTES)
                     if not chunk:
                         break
                     for jpg in jpg_splitter.feed(chunk):
+                        self._pop_frame_rot()
                         await self._emit_packet(WXCM_KIND_JPEG, 0, jpg)
         except (ConnectionError, OSError):
             pass
@@ -998,11 +1069,16 @@ class FFmpegVideoEncoder:
         proc, self._proc = self._proc, None
         self._proc_sig = None
         reader, self._reader_task = self._reader_task, None
+        err_t, self._stderr_task = self._stderr_task, None
+        current = asyncio.current_task()
+        for t in (reader, err_t):
+            if t is not None and not t.done() and t is not current:
+                t.cancel()
         await _terminate_proc(proc)
-        if reader is not None and not reader.done() and reader is not asyncio.current_task():
-            reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await reader
+        for t in (reader, err_t):
+            if t is not None and t is not current:
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
 
     async def close(self) -> None:
         if self._closed:
@@ -1121,6 +1197,10 @@ class VoipCallSession:
         self._initial_kf_tasks: dict[int, asyncio.Task] = {}
 
         self.muted = False
+        self._desired_muted: bool | None = None
+        self._desired_cam: bool | None = None
+        self._ctrl_lock = asyncio.Lock()
+        self._remote_capture_cam_on: bool = bool(self.is_video)
         self._saw_remote_mic = False
         self._saw_remote_cam = False
         self.changed = asyncio.Event()
@@ -1128,66 +1208,105 @@ class VoipCallSession:
         self.ending_task: asyncio.Task | None = None
         self.closed = False
 
-    def enqueue_ntg_frames(self, device: int, frames: list[Any]) -> None:
-        """Event-loop callback delivering decoded remote PCM/I420 frames from `NTgCalls`."""
+    def enqueue_ntg_frames(self, device: int, copied_frames: list[tuple[bytes, int, int, int]]) -> None:
+        """Event-loop callback delivering thread-copied `(raw_bytes, width, height, rotation)` tuples from `NTgCalls`."""
         if self.closed or self.entry.get("terminal"):
             return
         dev = int(device)
         if dev == int(self.ntg_mod.StreamDevice.SPEAKER):
             if self.muted or self.media is None:
                 return
-            for fr in frames:
-                raw = getattr(fr, "data", None)
-                if isinstance(raw, (bytes, bytearray, memoryview)) and raw:
+            for raw, _, _, _ in copied_frames:
+                if raw:
                     if self._tx_audio_queue.full():
                         with contextlib.suppress(asyncio.QueueEmpty):
                             self._tx_audio_queue.get_nowait()
                     with contextlib.suppress(asyncio.QueueFull):
-                        self._tx_audio_queue.put_nowait(bytes(raw))
+                        self._tx_audio_queue.put_nowait(raw)
         elif dev == int(self.ntg_mod.StreamDevice.CAMERA):
             if not self.is_video or not self.camera_enabled or self.media is None or self._video_encoder is None:
                 return
-            fr = frames[-1]
-            raw = getattr(fr, "data", None)
-            fd = getattr(fr, "frame_data", None)
-            w = int(getattr(fd, "width", 0) or 0)
-            h = int(getattr(fd, "height", 0) or 0)
-            rot = int(getattr(fd, "rotation", 0) or 0)
-            if isinstance(raw, (bytes, bytearray, memoryview)) and raw and w > 0 and h > 0:
-                self._video_encoder.submit_i420(bytes(raw), w, h, rot)
+            raw, w, h, rot = copied_frames[-1]
+            if raw and w > 0 and h > 0:
+                self._video_encoder.submit_i420(raw, w, h, rot)
 
-    async def on_remote_source_change(self, remote_src: Any) -> None:
+    def note_remote_source_change(self, remote_src: Any) -> bool:
+        """Record latest desired mic/camera toggle on event-loop thread; returns True if async sync is needed."""
         if self.closed or self.entry.get("terminal"):
-            return
+            return False
         dev = int(getattr(remote_src, "device", -1))
         st = int(getattr(remote_src, "state", -1))
         ssrc = int(getattr(remote_src, "ssrc", 0) or 0)
         active_val = int(self.ntg_mod.StreamStatus.ACTIVE)
-        sock = getattr(self.bridge, "_calls_sock", None)
         if dev == int(self.ntg_mod.StreamDevice.MICROPHONE):
             if ssrc == 0 and not self._saw_remote_mic:
-                return
+                return False
             self._saw_remote_mic = True
-            want_muted = st != active_val
-            if want_muted != self.muted:
-                self.muted = want_muted
-                if sock is not None and not sock.closed:
-                    with contextlib.suppress(Exception):
-                        await sock.command({"type": "call.mute", "callId": self.call_id, "muted": want_muted})
-        elif dev == int(self.ntg_mod.StreamDevice.CAMERA) and self.is_video:
+            self._desired_muted = st != active_val
+            return True
+        if dev == int(self.ntg_mod.StreamDevice.CAMERA) and self.is_video:
             if ssrc == 0 and not self._saw_remote_cam:
-                return
+                return False
             self._saw_remote_cam = True
-            want_cam = st == active_val
-            if want_cam != self.camera_enabled:
-                self.camera_enabled = want_cam
-                if sock is not None and not sock.closed:
-                    with contextlib.suppress(Exception):
-                        await sock.command({"type": "call.camera", "callId": self.call_id, "enabled": want_cam})
-                if want_cam:
-                    if self._video_encoder is not None:
-                        self._video_encoder.force_keyframe()
-                    await self._start_video_send()
+            self._desired_cam = st == active_val
+            return True
+        return False
+
+    async def sync_remote_controls(self) -> None:
+        async with self._ctrl_lock:
+            while not self.closed and not self.entry.get("terminal"):
+                sock = getattr(self.bridge, "_calls_sock", None)
+                if self._desired_muted is not None and self._desired_muted != self.muted:
+                    want_muted = self._desired_muted
+                    self.muted = want_muted
+                    if sock is not None and not sock.closed:
+                        with contextlib.suppress(Exception):
+                            await sock.command({"type": "call.mute", "callId": self.call_id, "muted": want_muted})
+                    continue
+                if self.is_video and self._desired_cam is not None and self._desired_cam != self.camera_enabled:
+                    want_cam = self._desired_cam
+                    self.camera_enabled = want_cam
+                    if sock is not None and not sock.closed:
+                        with contextlib.suppress(Exception):
+                            await sock.command({"type": "call.camera", "callId": self.call_id, "enabled": want_cam})
+                    if want_cam:
+                        if self._video_encoder is not None:
+                            self._video_encoder.force_keyframe()
+                        await self._start_video_send()
+                    continue
+                break
+
+    async def on_remote_source_change(self, remote_src: Any) -> None:
+        if self.note_remote_source_change(remote_src):
+            await self.sync_remote_controls()
+
+    async def sync_remote_camera_capture(self, enabled: bool) -> None:
+        """Update `NTgCalls` CAPTURE video source when the remote WeChat peer enables/disables their camera."""
+        if not self.is_video or self.closed or self.entry.get("terminal"):
+            return
+        want = bool(enabled)
+        if want == self._remote_capture_cam_on:
+            return
+        self._remote_capture_cam_on = want
+        mic_desc = self.ntg_mod.AudioDescription(self.ntg_mod.MediaSource.EXTERNAL, self.rate, 1, "external", True)
+        cam_cap = (
+            self.ntg_mod.VideoDescription(
+                self.ntg_mod.MediaSource.EXTERNAL,
+                self.tg_video_width,
+                self.tg_video_height,
+                self.tg_video_fps,
+                "external",
+                True,
+            )
+            if want
+            else None
+        )
+        with contextlib.suppress(Exception):
+            await self.ntg.set_stream_sources(
+                self.user_id,
+                self.ntg_mod.StreamMode.CAPTURE,
+                self.ntg_mod.MediaDescription(microphone=mic_desc, camera=cam_cap),
+            )
 
     async def run(self) -> None:
         try:

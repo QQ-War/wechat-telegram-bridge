@@ -81,7 +81,7 @@ RUN set -eux; \
         --enable-encoder=libopus,libvpx_vp9,libx264,gif,pam,png,mjpeg,rawvideo \
         --enable-parser=hevc,h264,vp8,vp9,av1,mpeg4video,mpegaudio,aac,opus,png,gif,mjpeg,bmp \
         --enable-bsf=null,extract_extradata,vp9_superframe,vp9_superframe_split,vp9_raw_reorder \
-        --enable-filter=scale,fps,format,aformat,crop,alphamerge,split,palettegen,paletteuse,premultiply,unpremultiply,transpose,hflip,vflip,rotate,trim,atrim,null,anull,aresample; \
+        --enable-filter=scale,pad,fps,format,aformat,crop,alphamerge,split,palettegen,paletteuse,premultiply,unpremultiply,transpose,hflip,vflip,rotate,trim,atrim,null,anull,aresample; \
     make -j"$(nproc)"; \
     make install; \
     rm -rf /stage/usr/local/include /stage/usr/local/share /stage/usr/local/lib/pkgconfig /stage/usr/local/lib/*.a /tmp/ffmpeg-src; \
@@ -121,7 +121,9 @@ RUN set -eux; \
             -c:v libx264 -preset ultrafast -tune zerolatency -f h264 pipe:1 | \
             env LD_LIBRARY_PATH=/stage/usr/local/lib/ffmpeg \
             /stage/usr/local/bin/ffmpeg -loglevel error \
-            -f h264 -i pipe:0 -f rawvideo -pix_fmt yuv420p - >/dev/null; \
+            -f h264 -i pipe:0 \
+            -vf "scale=48:64:force_original_aspect_ratio=decrease,pad=48:64:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+            -f rawvideo -pix_fmt yuv420p - >/dev/null; \
         rm -f /tmp/smoke.webm /tmp/smoke.gif; \
     fi
 

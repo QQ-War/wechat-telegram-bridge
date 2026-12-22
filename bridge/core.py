@@ -886,6 +886,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             self._link_wait = None
             await self.cmd_me(event, "")
             return
+        if (
+            self._voip_login_step == "password"
+            and raw
+            and raw_s.split("@")[0].lower() not in ("/cancel", "/voip", "/voiplogin")
+        ):
+            if await self.on_voip_login_input(event, raw):
+                return
         if raw.startswith("/"):
             self._link_wait = None
             await self.on_bot_command(event)
