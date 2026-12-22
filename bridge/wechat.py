@@ -532,12 +532,16 @@ class WeChatClient:
                 return r.json() if r.content else None
             except _RETRYABLE_HTTP_ERRORS as e:
                 if attempt >= len(delays):
+                    setattr(e, "_tg_origin", False)
                     raise
                 delay = delays[attempt]
                 log.warning("WeChat %s %s failed (%s: %s); retrying in %.1fs (%d/%d)",
                             method, path, type(e).__name__, e, delay, attempt + 1, len(delays))
                 if delay > 0:
                     await asyncio.sleep(delay)
+            except httpx.HTTPError as e:
+                setattr(e, "_tg_origin", False)
+                raise
             except WeChatError as e:
                 if attempt >= len(delays) or not (e.retryable and e.status >= 500):
                     raise
@@ -589,8 +593,12 @@ class WeChatClient:
                     return sink, headers
                 except _RETRYABLE_HTTP_ERRORS as e:
                     if attempt >= len(delays):
+                        setattr(e, "_tg_origin", False)
                         raise
                     why = f"{type(e).__name__}: {e}"
+                except httpx.HTTPError as e:
+                    setattr(e, "_tg_origin", False)
+                    raise
                 except WeChatError as e:
                     if attempt >= len(delays) or not (e.retryable and (e.status >= 500 or e.status == 416)):
                         raise
@@ -1656,6 +1664,7 @@ class WeChatClient:
                 r = await ctx.__aenter__()
             except _RETRYABLE_HTTP_ERRORS as e:
                 if attempt >= len(delays):
+                    setattr(e, "_tg_origin", False)
                     raise
                 delay = delays[attempt]
                 log.warning(
@@ -1665,6 +1674,9 @@ class WeChatClient:
                 if delay > 0:
                     await asyncio.sleep(delay)
                 continue
+            except httpx.HTTPError as e:
+                setattr(e, "_tg_origin", False)
+                raise
             if r.status_code >= 400 and r.status_code != 416:
                 try:
                     await r.aread()
@@ -1863,7 +1875,11 @@ class WeChatClient:
     async def cached_avatar(self, username: str) -> bytes | None:
         """One local avatar lookup with no retries or remote refresh. Only 404 means missing."""
         url = self.base + self._a(f"avatars/{_id(username)}")
-        r = await self.http.get(url, timeout=5.0)
+        try:
+            r = await self.http.get(url, timeout=5.0)
+        except httpx.HTTPError as e:
+            setattr(e, "_tg_origin", False)
+            raise
         if r.status_code == 404:
             return None
         if r.status_code >= 400:
@@ -1966,35 +1982,39 @@ class WeChatClient:
     async def stream(self, after: str) -> AsyncIterator[dict]:
         """Server-sent events after `after`. Ends when the connection drops."""
         timeout = httpx.Timeout(10.0, read=60.0)  # server keepalives every ~15s
-        async with self.http.stream("GET", self.base + self._a("events/stream"), params={"after": after},
-                                    headers={"Accept": "text/event-stream"}, timeout=timeout) as r:
-            if r.status_code >= 400:
-                await r.aread()
-                err = _response_error(r)
-                if err.code == "event_cursor_expired":
-                    raise CursorExpired()
-                code = err.code if err.code != "request_failed" else "stream_failed"
-                raise WeChatError(err.status, code, err.retryable or err.status >= 500)
-            data: list[str] = []
-            ev_type = ev_id = ""
-            async for line in r.aiter_lines():
-                if line == "":
-                    if data:
-                        payload = json.loads("\n".join(data))
-                        if ev_type == "error":
-                            code = (payload.get("error") or {}).get("code", "stream_failed")
-                            if code == "event_cursor_expired":
-                                raise CursorExpired()
-                            raise WeChatError(500, code, True)
-                        payload.setdefault("cursor", ev_id)
-                        yield payload
-                    data, ev_type, ev_id = [], "", ""
-                elif line.startswith("data:"):
-                    data.append(line[5:].removeprefix(" "))
-                elif line.startswith("event:"):
-                    ev_type = line[6:].strip()
-                elif line.startswith("id:"):
-                    ev_id = line[3:].strip()
+        try:
+            async with self.http.stream("GET", self.base + self._a("events/stream"), params={"after": after},
+                                        headers={"Accept": "text/event-stream"}, timeout=timeout) as r:
+                if r.status_code >= 400:
+                    await r.aread()
+                    err = _response_error(r)
+                    if err.code == "event_cursor_expired":
+                        raise CursorExpired()
+                    code = err.code if err.code != "request_failed" else "stream_failed"
+                    raise WeChatError(err.status, code, err.retryable or err.status >= 500)
+                data: list[str] = []
+                ev_type = ev_id = ""
+                async for line in r.aiter_lines():
+                    if line == "":
+                        if data:
+                            payload = json.loads("\n".join(data))
+                            if ev_type == "error":
+                                code = (payload.get("error") or {}).get("code", "stream_failed")
+                                if code == "event_cursor_expired":
+                                    raise CursorExpired()
+                                raise WeChatError(500, code, True)
+                            payload.setdefault("cursor", ev_id)
+                            yield payload
+                        data, ev_type, ev_id = [], "", ""
+                    elif line.startswith("data:"):
+                        data.append(line[5:].removeprefix(" "))
+                    elif line.startswith("event:"):
+                        ev_type = line[6:].strip()
+                    elif line.startswith("id:"):
+                        ev_id = line[3:].strip()
+        except httpx.HTTPError as e:
+            setattr(e, "_tg_origin", False)
+            raise
 
     # --- sending ------------------------------------------------------------
     async def send_text(self, thread_id: str, text: str, key: str, quote_ref: dict | None = None,

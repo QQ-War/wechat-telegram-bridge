@@ -457,6 +457,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             self.user = TelegramClient(
                 str(data / "user"), tg.api_id, tg.api_hash, proxy=proxy,
                 flood_sleep_threshold=120, entity_cache_limit=TG_ENTITY_CACHE_LIMIT,
+                connection_retries=None, retry_delay=5, auto_reconnect=True,
             ) if (not self.topics and tg.has_mtproto) else None
             _tune_tg_session(self.user)
         else:
@@ -468,6 +469,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 self.bot = TelegramClient(
                     str(data / "bot"), tg.api_id, tg.api_hash, proxy=proxy,
                     flood_sleep_threshold=60, entity_cache_limit=TG_ENTITY_CACHE_LIMIT,
+                    connection_retries=None, retry_delay=5, auto_reconnect=True,
                 )
                 _tune_tg_session(self.bot)
             else:

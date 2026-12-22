@@ -5,7 +5,8 @@
 # WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
 # BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、CALL_HEVC_RECEIVE、
 # ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、
-# VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、AUTO_RELOGIN、TG_TRANSFER_WORKERS
+# VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、AUTO_RELOGIN、TG_TRANSFER_WORKERS、
+# TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
 
 [wechat]
 # agent-wechat 守护进程（wx serve）的地址。用本项目的 compose.yaml 部署时不用填
@@ -131,5 +132,10 @@ auto_relogin = false
 # auto_relogin_timeout_seconds = 60
 # 两次自动登录尝试之间的最小冷却时间（秒），默认 3600 秒（1 小时），防止短时间反复掉线触发风控
 # auto_relogin_cooldown_seconds = 3600
+# Telegram 暂时不可达期间的本地持久化待补发队列（环境变量 TG_RETRY_MAX_AGE_HOURS / TG_RETRY_MAX_ITEMS）
+#   tg_retry_max_age_hours  单条积压事件最多保留小时数，默认 72 小时
+#   tg_retry_max_items      队列最多保留事件条数，默认 2000（设为 0 可关闭持久化队列）
+# tg_retry_max_age_hours = 72
+# tg_retry_max_items = 2000
 # 不桥接的微信会话 ID，例如 ["filehelper", "weixin"]
 skip_threads = ["weixin"]

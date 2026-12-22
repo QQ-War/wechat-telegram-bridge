@@ -33,11 +33,12 @@ OFFICIAL_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # 20 MiB max getFile on api.telegram
 _UNSET = object()
 _MSG_THREAD_CACHE_MAX = 4096
 _KNOWN_TOPICS_MAX = 4096
-_RETRYABLE_HTTP_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError)
+_RETRYABLE_HTTP_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError, httpx.RemoteProtocolError)
 _ALWAYS_RETRYABLE_HTTP_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
+    httpx.ProxyError,
     httpx.RemoteProtocolError,
 )
 _IDEMPOTENT_BOT_METHODS = frozenset({
@@ -1036,6 +1037,7 @@ class BotApiClient:
                     clean_json = {k: v for k, v in (json_body or {}).items() if v is not None}
                     resp = await http.post(url, json=clean_json, **req_kw)
             except _RETRYABLE_HTTP_ERRORS as exc:
+                setattr(exc, "_tg_origin", True)
                 can_retry = isinstance(exc, _ALWAYS_RETRYABLE_HTTP_ERRORS) or _is_idempotent_bot_method(method)
                 if attempt < 2 and can_retry:
                     delay = 0.5 * (attempt + 1)

@@ -128,6 +128,9 @@ class BridgeConfig:
     auto_relogin_delay_max: float = 180.0      # maximum human-like wait (seconds) before attempting auto-relogin
     auto_relogin_timeout_seconds: float = 60.0  # how long to wait for silent auto-login to complete before giving up
     auto_relogin_cooldown_seconds: float = 3600.0  # minimum interval (seconds) between auto-relogin attempts
+    # Durable SQLite outbox for retrying WeChat -> Telegram events while Telegram is temporarily unreachable.
+    tg_retry_max_age_hours: float = 72.0
+    tg_retry_max_items: int = 2000  # 0 disables persistent queuing
     skip_threads: list[str] = field(default_factory=list)
 
     def __post_init__(self) -> None:
@@ -276,6 +279,34 @@ class BridgeConfig:
         if workers < 0 or workers > 16:
             raise ValueError(f"[bridge] tg_transfer_workers must be between 0 and 16, not {workers!r}")
         self.tg_transfer_workers = workers
+        if isinstance(self.tg_retry_max_age_hours, bool):
+            raise ValueError(
+                f"[bridge] tg_retry_max_age_hours must be a positive number, not {self.tg_retry_max_age_hours!r}"
+            )
+        try:
+            retry_age = float(self.tg_retry_max_age_hours)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"[bridge] tg_retry_max_age_hours must be a positive number, not {self.tg_retry_max_age_hours!r}"
+            ) from None
+        if not math.isfinite(retry_age) or retry_age <= 0:
+            raise ValueError(
+                f"[bridge] tg_retry_max_age_hours must be > 0 and finite, not {self.tg_retry_max_age_hours!r}"
+            )
+        self.tg_retry_max_age_hours = retry_age
+        if isinstance(self.tg_retry_max_items, bool) or isinstance(self.tg_retry_max_items, float):
+            raise ValueError(
+                f"[bridge] tg_retry_max_items must be an integer >= 0, not {self.tg_retry_max_items!r}"
+            )
+        try:
+            retry_items = int(self.tg_retry_max_items)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"[bridge] tg_retry_max_items must be an integer >= 0, not {self.tg_retry_max_items!r}"
+            ) from None
+        if retry_items < 0:
+            raise ValueError(f"[bridge] tg_retry_max_items must be >= 0, not {retry_items!r}")
+        self.tg_retry_max_items = retry_items
 
     @property
     def voice_stt_enabled(self) -> bool:
@@ -336,8 +367,11 @@ ENV = {
     "TYPING_INDICATOR": ("bridge", "typing_indicator"),
     "AUTO_RELOGIN": ("bridge", "auto_relogin"),
     "TG_TRANSFER_WORKERS": ("bridge", "tg_transfer_workers"),
+    "TG_RETRY_MAX_AGE_HOURS": ("bridge", "tg_retry_max_age_hours"),
+    "TG_RETRY_MAX_ITEMS": ("bridge", "tg_retry_max_items"),
 }
-INT_KEYS = {"api_id", "forum_chat", "official_accounts_forum_chat", "tg_transfer_workers"}
+INT_KEYS = {"api_id", "forum_chat", "official_accounts_forum_chat", "tg_transfer_workers", "tg_retry_max_items"}
+FLOAT_KEYS = {"tg_retry_max_age_hours"}
 BOOL_KEYS = {
     "auto_relogin",
     "bridge_official_accounts",
@@ -393,6 +427,11 @@ def load_config(path: str | Path, environ: dict | None = None) -> Config:
             if key in INT_KEYS:
                 try:
                     parsed: object = int(value)
+                except ValueError:
+                    raise ValueError(f"{var} must be a number, not {value!r}") from None
+            elif key in FLOAT_KEYS:
+                try:
+                    parsed = float(value)
                 except ValueError:
                     raise ValueError(f"{var} must be a number, not {value!r}") from None
             elif key in BOOL_KEYS:
