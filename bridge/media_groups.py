@@ -35,7 +35,7 @@ from . import stickers, tgtransfer
 from .botapi import AlbumMediaItem, BotApiFileTooBigError
 from .formatting import MEDIA_REASONS, TG_CAPTION_LIMIT, _chunks, _esc
 from .mem import maybe_trim_memory
-from .outbox import is_transient_tg_error
+from .outbox import SessionDeferredError, is_transient_tg_error
 from .wechat import (
     IMAGE,
     MEDIA_BATCH_MAX_ITEMS,
@@ -161,6 +161,7 @@ class MediaGroupsMixin:
         self._wx_media_groups: dict[tuple[str, str], dict] = {}
         self._wx_group_locks: dict[str, asyncio.Lock] = {}
         self._wx_group_inflight: dict[str, set[asyncio.Task]] = {}
+        self._wx_group_active_bufs: dict[int, dict] = {}
         self._buffered_wx_group_msgs: set[str] = set()
 
     # ======================================================================
@@ -698,12 +699,12 @@ class MediaGroupsMixin:
         thread_id = msg["threadId"]
         mg_info = self._extract_wx_media_group(msg)
         if mg_info is None:
-            await self._flush_wx_media_groups_for_thread(thread_id)
+            await self._flush_wx_media_groups_for_thread(thread_id, propagate_deferred=True)
             return False
 
         mg_id, expected_count = mg_info
         # Flush any DIFFERENT buffered media group in the same thread first to preserve order.
-        await self._flush_wx_media_groups_for_thread(thread_id, exclude_group_id=mg_id)
+        await self._flush_wx_media_groups_for_thread(thread_id, exclude_group_id=mg_id, propagate_deferred=True)
 
         key = (thread_id, mg_id)
         mid = str(msg.get("id") or "")
@@ -750,7 +751,14 @@ class MediaGroupsMixin:
                 if self._wx_media_groups.get(key) is b:
                     self._wx_media_groups.pop(key, None)
                     b["timer"] = None
-                    await self._run_wx_media_group_serialized(thread_id, b)
+                    cur = asyncio.current_task()
+                    if cur is not None:
+                        self._wx_group_inflight.setdefault(thread_id, set()).add(cur)
+                    try:
+                        await self._run_wx_media_group_serialized(thread_id, b)
+                    finally:
+                        if cur is not None:
+                            self._discard_wx_group_inflight(thread_id, cur)
             except asyncio.CancelledError:
                 return
             except Exception:
@@ -780,7 +788,7 @@ class MediaGroupsMixin:
                 self._wx_group_inflight.pop(thread_id, None)
 
     async def _flush_wx_media_groups_for_thread(
-        self, thread_id: str, *, exclude_group_id: str | None = None,
+        self, thread_id: str, *, exclude_group_id: str | None = None, propagate_deferred: bool = False,
     ) -> None:
         """Flush buffered and in-flight WeChat media groups for `thread_id` (preserving chat chronology)."""
         to_flush: list[dict] = []
@@ -797,11 +805,19 @@ class MediaGroupsMixin:
             buf["timer"] = None
             to_flush.append(buf)
         for buf in to_flush:
-            await self._run_wx_media_group_serialized(thread_id, buf, propagate_transient=True)
+            await self._run_wx_media_group_serialized(thread_id, buf, propagate_transient=propagate_deferred)
         if exclude_group_id is None and (inflight := list(self._wx_group_inflight.get(thread_id) or ())):
             pending = [t for t in inflight if not t.done()]
             if pending:
+                before_outbox = self.store.outbox_count() if getattr(self, "_outbox_enabled", False) else 0
                 await asyncio.gather(*(asyncio.shield(t) for t in pending), return_exceptions=True)
+                if (
+                    propagate_deferred
+                    and getattr(self, "_outbox_enabled", False)
+                    and self.store.outbox_count() > before_outbox
+                    and thread_id in getattr(self, "_dirty_outbox_sessions", ())
+                ):
+                    raise SessionDeferredError(thread_id)
 
     def _requeue_wx_media_group(
         self, ordered_msgs: list[dict], thread_id: str, *, exc: BaseException | None = None,
@@ -830,9 +846,23 @@ class MediaGroupsMixin:
             queued += 1
         return queued
 
+    def _ordered_wx_media_group_msgs(self, buf: dict) -> list[dict]:
+        raw_items: list[tuple[int, dict]] = list(buf.get("items") or [])
+        return [
+            m for _, m in sorted(
+                raw_items,
+                key=lambda pair: (
+                    _numeric_server_id_key(pair[1]),
+                    str(pair[1].get("createdAt") or ""),
+                    pair[0],
+                ),
+            )
+        ]
+
     def _persist_buffered_wx_media_groups(self) -> int:
-        """Persist all still-buffered WeChat media groups into `tg_outbox` during shutdown."""
+        """Persist all still-buffered and in-flight WeChat media groups into `tg_outbox` during shutdown."""
         total = 0
+        pending_bufs: list[dict] = []
         for key in list(self._wx_media_groups):
             buf = self._wx_media_groups.pop(key, None)
             if buf is None:
@@ -841,19 +871,15 @@ class MediaGroupsMixin:
             if old_timer is not None and not old_timer.done():
                 old_timer.cancel()
             buf["timer"] = None
-            raw_items: list[tuple[int, dict]] = list(buf.get("items") or [])
-            ordered_msgs = [
-                m for _, m in sorted(
-                    raw_items,
-                    key=lambda pair: (
-                        _numeric_server_id_key(pair[1]),
-                        str(pair[1].get("createdAt") or ""),
-                        pair[0],
-                    ),
-                )
-            ]
+            pending_bufs.append(buf)
+        for bid in list(self._wx_group_active_bufs):
+            buf = self._wx_group_active_bufs.pop(bid, None)
+            if buf is not None:
+                pending_bufs.append(buf)
+        for buf in pending_bufs:
+            ordered_msgs = self._ordered_wx_media_group_msgs(buf)
             total += self._requeue_wx_media_group(ordered_msgs, buf["thread_id"])
-            for _, m in raw_items:
+            for m in ordered_msgs:
                 if mid := str(m.get("id") or ""):
                     self._buffered_wx_group_msgs.discard(mid)
         return total
@@ -861,11 +887,18 @@ class MediaGroupsMixin:
     async def _run_wx_media_group_serialized(
         self, thread_id: str, buf: dict, *, propagate_transient: bool = False,
     ) -> None:
+        bid = id(buf)
+        self._wx_group_active_bufs[bid] = buf
         lock = self._wx_group_locks.setdefault(thread_id, asyncio.Lock())
         try:
             async with lock:
                 await self._deliver_wx_media_group(buf, propagate_transient=propagate_transient)
+        except asyncio.CancelledError:
+            if getattr(self, "_outbox_enabled", False):
+                self._requeue_wx_media_group(self._ordered_wx_media_group_msgs(buf), thread_id)
+            raise
         finally:
+            self._wx_group_active_bufs.pop(bid, None)
             if not lock.locked() and not any(tid == thread_id for tid, _ in self._wx_media_groups):
                 self._wx_group_locks.pop(thread_id, None)
 

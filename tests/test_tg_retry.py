@@ -1118,5 +1118,372 @@ class Task5AllEventsOutboxTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCas
         self.assertEqual(self.b.bot.sent, [])
 
 
+class Task6ReviewFixesTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.b.owner_id = 999
+        self.b.wx_ready = True
+        self.b.wx_state = "online"
+        self.b._outbox_probe_base = 0.01
+        self.b._outbox_probe_cap = 0.05
+        self.b._outbox_row_base = 0.01
+        self.b._outbox_row_cap = 0.05
+        self.b.store.link("wxid_alice", -1001, "Alice")
+        self.b.store.link("wxid_bob", -1002, "Bob")
+        self.b.store.link("100@chatroom", -2001, "👥 Dev")
+        self.daemon.threads["wxid_alice"] = {"id": "wxid_alice", "kind": "direct", "displayName": "Alice"}
+        self.daemon.threads["wxid_bob"] = {"id": "wxid_bob", "kind": "direct", "displayName": "Bob"}
+
+    async def _drain_all(self) -> None:
+        for _ in range(12):
+            if self.b.store.outbox_count() == 0:
+                break
+            await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+
+    async def test_finding1_mtproto_reconnecting_fails_fast_without_hanging_or_leaking_get_me(self) -> None:
+        from telethon import TelegramClient
+
+        class _FakeMTProto(TelegramClient):
+            def __init__(self, *, live: bool):
+                # Bypass real TelegramClient.__init__
+                self._sender = SimpleNamespace(
+                    _user_connected=True,
+                    _reconnecting=not live,
+                    _reconnect_task=None,
+                    _connection=SimpleNamespace(_connected=live),
+                )
+                self.get_me_calls = 0
+                self.send_calls = 0
+
+            def is_connected(self):
+                return True  # Mimics Telethon 1.45 keeping _user_connected=True during _reconnect()!
+
+            async def get_me(self):
+                self.get_me_calls += 1
+                return SimpleNamespace(username="mybot")
+
+            async def send_message(self, *a, **kw):
+                self.send_calls += 1
+                raise AssertionError("must fail fast before calling hanging MTProtoSender.send()")
+
+        mt_bot = _FakeMTProto(live=False)
+        self.b.bot = mt_bot
+        self.daemon.messages["m_mt"] = {
+            "id": "m_mt", "threadId": "wxid_alice", "serverId": "901", "type": 1,
+            "body": "mtproto msg", "direction": "incoming", "createdAt": "2026-12-22T12:00:00Z",
+        }
+
+        # Live event must fail-fast into outbox without invoking send_message
+        await self.event("m_mt", "wxid_alice")
+        self.assertEqual(mt_bot.send_calls, 0)
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        # Probe must return False without leaking get_me() into _send_queue
+        self.assertFalse(await self.b._probe_telegram_reachable())
+        self.assertEqual(mt_bot.get_me_calls, 0)
+
+        # When bot is live but user (bot_only=False) is reconnecting, probe still returns False!
+        mt_bot._sender._reconnecting = False
+        mt_bot._sender._connection._connected = True
+        mt_user = _FakeMTProto(live=False)
+        self.b.user = mt_user
+        self.b.bot_only = False
+        self.assertFalse(await self.b._probe_telegram_reachable())
+        self.assertEqual(mt_bot.get_me_calls, 0)
+
+        # Once both are live, probe succeeds
+        mt_user._sender._reconnecting = False
+        mt_user._sender._connection._connected = True
+        self.assertTrue(await self.b._probe_telegram_reachable())
+        self.assertEqual(mt_bot.get_me_calls, 1)
+
+    def test_finding2_telegram_client_sets_raise_last_call_error_and_infinite_reconnect(self) -> None:
+        calls: list[dict] = []
+
+        class _CaptureTC:
+            def __init__(self, *args, **kwargs):
+                calls.append(kwargs)
+                self.session = None
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Config(
+                WeChatConfig(token="tok"),
+                TelegramConfig(api_id=123, api_hash="abc", bot_token="1:tok"),
+                BridgeConfig(mode="groups"),
+                Path(td) / "config.toml",
+            )
+            with patch("bridge.core.TelegramClient", _CaptureTC):
+                br = Bridge(cfg)
+                br.store.close()
+        self.assertEqual(len(calls), 2)
+        for kw in calls:
+            self.assertIsNone(kw.get("connection_retries"))
+            self.assertEqual(kw.get("retry_delay"), 5)
+            self.assertIs(kw.get("auto_reconnect"), True)
+            self.assertIs(kw.get("raise_last_call_error"), True)
+
+    async def test_finding3_ensure_topic_propagates_transient_error_to_outbox(self) -> None:
+        self.b.topics = True
+        self.b.bot_only = True
+        self.b.forum_chat = -1009000000001
+        self.daemon.threads["wxid_new"] = {"id": "wxid_new", "kind": "direct", "displayName": "Brand New"}
+        self.daemon.messages["m_new"] = {
+            "id": "m_new", "threadId": "wxid_new", "serverId": "902", "type": 1,
+            "body": "first msg from new contact", "direction": "incoming", "createdAt": "2026-12-22T12:00:00Z",
+        }
+
+        tg_down = True
+        created = []
+
+        async def flaky_create_topic(forum, title, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down during createForumTopic")
+            created.append((forum, title))
+            return 555
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b._create_topic = flaky_create_topic
+        self.b.bot.get_me = flaky_get_me
+
+        await self.event("m_new", "wxid_new")
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        self.assertEqual(created, [])
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(created, [(-1009000000001, "Brand New")])
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertEqual(self.b.bot.sent[0].text, "first msg from new contact")
+
+    async def test_finding4_handle_event_respects_event_concurrency_limit(self) -> None:
+        from bridge.core import _CURRENT_EVENT_SLOT, _EventSlot
+
+        sem = asyncio.Semaphore(2)
+        active = 0
+        max_active = 0
+
+        async def slow_dispatch(ev, *, is_replay=False):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            await asyncio.sleep(0.03)
+            active -= 1
+
+        self.b._dispatch_event = slow_dispatch
+
+        async def run_one(idx: int):
+            await sem.acquire()
+            slot = _EventSlot(sem, held=True)
+            tok = _CURRENT_EVENT_SLOT.set(slot)
+            try:
+                await self.b.handle_event({
+                    "cursor": str(idx),
+                    "kind": "message.committed",
+                    "data": {"messageId": f"mc{idx}", "threadId": f"wxid_{idx}", "origin": "live"},
+                })
+            finally:
+                _CURRENT_EVENT_SLOT.reset(tok)
+                if slot.held:
+                    slot.held = False
+                    sem.release()
+
+        await asyncio.gather(*(run_one(i) for i in range(4)))
+        self.assertEqual(max_active, 2)
+
+    async def test_finding5_outbox_step_reads_fresh_merged_payload_and_refreshes_time(self) -> None:
+        # Enqueue session A (slow) and session B (contact.updated v1)
+        self.b.store.enqueue_outbox(
+            "wxid_alice", "message.committed",
+            {"kind": "message.committed", "data": {"messageId": "slow_a", "threadId": "wxid_alice", "origin": "live"}},
+            dedupe_key="msg:slow_a", created_at=100.0, next_retry_at=100.0,
+        )
+        self.b.store.enqueue_outbox(
+            "wxid_bob", "contact.updated",
+            {"kind": "contact.updated", "data": {"contactId": "wxid_bob", "version": 1}},
+            dedupe_key="contact:wxid_bob", replace_on_dedupe=True, created_at=100.0, next_retry_at=100.0,
+        )
+        self.b._dirty_outbox_sessions.update({"wxid_alice", "wxid_bob"})
+
+        dispatched: list[dict] = []
+
+        async def fake_dispatch(ev, *, is_replay=False):
+            dispatched.append(ev)
+            if ev["kind"] == "message.committed":
+                # While session A is running, session B receives a merged update (version 2)!
+                self.b.store.enqueue_outbox(
+                    "wxid_bob", "contact.updated",
+                    {"kind": "contact.updated", "data": {"contactId": "wxid_bob", "version": 2}},
+                    dedupe_key="contact:wxid_bob", replace_on_dedupe=True, created_at=101.0, next_retry_at=100.0,
+                )
+
+        self.b._dispatch_event = fake_dispatch
+        await self.b._outbox_step(now=105.0)
+        self.assertEqual(len(dispatched), 2)
+        self.assertEqual(dispatched[1]["data"]["version"], 2)
+
+    async def test_finding6_inflight_album_failure_blocks_following_text_from_overtaking(self) -> None:
+        self.b._wx_group_idle = 0.02
+        self.b._wx_group_max_wait = 0.05
+        self.b.bot.album_returns_list = True
+        for i in (1, 2):
+            self.daemon.messages[f"ord{i}"] = {
+                "id": f"ord{i}", "threadId": "wxid_alice", "serverId": str(800 + i),
+                "type": 3, "body": "", "direction": "incoming", "createdAt": "2026-12-22T12:00:00Z",
+                "mediaGroup": {"id": "grp-ord", "count": 2, "type": "image"},
+            }
+        self.daemon.messages["ord_txt"] = {
+            "id": "ord_txt", "threadId": "wxid_alice", "serverId": "803",
+            "type": 1, "body": "after-album-text", "direction": "incoming", "createdAt": "2026-12-22T12:00:01Z",
+        }
+
+        # Album hits FloodWait (NOT global outage!) so only session wxid_alice is deferred
+        orig_send_file = self.b.bot.send_file
+        fail_album = True
+
+        async def flood_album(chat, file, **kw):
+            if fail_album:
+                raise errors.FloodWaitError(request=None, capture=10)
+            return await orig_send_file(chat, file, **kw)
+
+        self.b.bot.send_file = flood_album
+
+        # Both album items arrive -> spawns background flush task; text arrives immediately right behind it
+        await self.event("ord1", "wxid_alice")
+        await self.event("ord2", "wxid_alice")
+        await self.event("ord_txt", "wxid_alice")
+
+        # Text MUST NOT have overtaken the failed album, and single-session FloodWait MUST NOT trip global outage!
+        self.assertEqual([m.text for m in self.b.bot.sent if m.text], [])
+        self.assertEqual(self.b.store.outbox_count(), 3)
+        self.assertEqual(self.b._tg_outage_streak, 0)
+
+    async def test_finding7_monitor_failed_notify_does_not_suppress_replayed_signout_alert(self) -> None:
+        acc_state = {"authenticated": False, "connection": "offline"}
+
+        async def fake_account_info():
+            return dict(acc_state)
+
+        self.b.wx.account_info = fake_account_info
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        # Event queues auth_required during outage
+        await self.b.handle_event({
+            "cursor": "20", "kind": "account.connection", "data": {"state": "auth_required"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        # Before Telegram recovers, wechat_monitor calls _on_wx_signed_out() with raise_transient=False
+        await self.b._on_wx_signed_out()
+        self.assertFalse(self.b._wx_signed_out_notified)
+
+        # Telegram recovers -> queued event MUST still deliver the sign-out alert!
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertIn("退出登录", self.b.bot.sent[0].text)
+        self.assertTrue(self.b._wx_signed_out_notified)
+
+    async def test_finding8_pending_group_card_refresh_and_remove_propagate_transient_errors(self) -> None:
+        self.b._pending_group_msgs["wxid_unbound"] = [
+            {"id": "u1", "threadId": "wxid_unbound", "serverId": "11", "type": 1, "body": "hi"},
+            {"id": "u2", "threadId": "wxid_unbound", "serverId": "12", "type": 1, "body": "yo"},
+        ]
+        self.b._pending_group_cards["wxid_unbound"] = 444
+        self.daemon.threads["wxid_unbound"] = {"id": "wxid_unbound", "kind": "direct", "displayName": "Unbound"}
+
+        async def down_edit(*a, **kw):
+            raise httpx.ConnectError("down")
+
+        self.b.bot.edit_message = down_edit
+
+        with self.assertRaises(httpx.ConnectError):
+            await self.b._refresh_pending_group_msg(
+                "wxid_unbound", {"id": "u1", "threadId": "wxid_unbound", "serverId": "11", "type": 1, "body": "hi2"},
+            )
+        # Card ID must NOT be discarded on transient error!
+        self.assertEqual(self.b._pending_group_cards.get("wxid_unbound"), 444)
+
+        with self.assertRaises(httpx.ConnectError):
+            await self.b._remove_pending_group_msg("wxid_unbound", "u1")
+        self.assertEqual(self.b._pending_group_cards.get("wxid_unbound"), 444)
+
+    async def test_finding9_group_updated_coalescing_preserves_members_refreshed_and_non_silent(self) -> None:
+        self.b._save_group_snapshot(
+            "100@chatroom", name="Dev", members={"wxid_alice": "Alice"}, in_group=True,
+        )
+        self.daemon.threads["100@chatroom"] = {
+            "id": "100@chatroom", "kind": "group", "name": "Dev", "displayName": "Dev",
+            "isInGroup": True, "memberCount": 2,
+        }
+        self.daemon.group_members["100@chatroom"] = [
+            {"id": "wxid_alice", "displayName": "Alice"},
+            {"id": "wxid_bob", "displayName": "Bob"},
+        ]
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        # First event has real member refresh; second event during outage is silent/metadata-only!
+        await self.b.handle_event({
+            "cursor": "21", "kind": "group.updated",
+            "data": {"groupId": "100@chatroom", "membersRefreshed": True, "source": "remote_sync"},
+        })
+        await self.b.handle_event({
+            "cursor": "22", "kind": "group.updated",
+            "data": {"groupId": "100@chatroom", "membersRefreshed": False, "source": "local_cache"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertIn("Bob", self.b.bot.sent[0].text)
+
+    def test_finding10_httpcore_socks_errors_classified_transient(self) -> None:
+        import httpcore
+
+        for exc in (
+            httpcore.ConnectError("socks refused"),
+            httpcore.ConnectTimeout("socks timeout"),
+            httpcore.ReadTimeout("socks read timeout"),
+            httpcore.RemoteProtocolError("socks reset"),
+        ):
+            with self.subTest(exc=type(exc).__name__):
+                self.assertTrue(is_transient_tg_error(exc))
+
+
 if __name__ == "__main__":
     unittest.main()

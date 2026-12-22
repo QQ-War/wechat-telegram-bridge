@@ -20,7 +20,9 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterable
 from urllib.parse import urlparse
 
+import httpcore
 import httpx
+from httpx._transports.default import map_httpcore_exceptions
 from telethon import errors, events, functions, types, utils
 
 log = logging.getLogger("bridge.botapi")
@@ -33,13 +35,27 @@ OFFICIAL_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # 20 MiB max getFile on api.telegram
 _UNSET = object()
 _MSG_THREAD_CACHE_MAX = 4096
 _KNOWN_TOPICS_MAX = 4096
-_RETRYABLE_HTTP_ERRORS = (httpx.TimeoutException, httpx.NetworkError, httpx.ProxyError, httpx.RemoteProtocolError)
+_RETRYABLE_HTTP_ERRORS = (
+    httpx.TimeoutException,
+    httpx.NetworkError,
+    httpx.ProxyError,
+    httpx.RemoteProtocolError,
+    httpcore.TimeoutException,
+    httpcore.NetworkError,
+    httpcore.ProxyError,
+    httpcore.RemoteProtocolError,
+)
 _ALWAYS_RETRYABLE_HTTP_ERRORS = (
     httpx.ConnectError,
     httpx.ConnectTimeout,
     httpx.PoolTimeout,
     httpx.ProxyError,
     httpx.RemoteProtocolError,
+    httpcore.ConnectError,
+    httpcore.ConnectTimeout,
+    httpcore.PoolTimeout,
+    httpcore.ProxyError,
+    httpcore.RemoteProtocolError,
 )
 _IDEMPOTENT_BOT_METHODS = frozenset({
     "getMe",
@@ -224,7 +240,8 @@ def _build_socks_http_client(proxy_url: str, timeout: httpx.Timeout) -> httpx.As
                 content=request.stream,
                 extensions=request.extensions,
             )
-            resp = await self._pool.handle_async_request(req)
+            with map_httpcore_exceptions():
+                resp = await self._pool.handle_async_request(req)
             if not (isinstance(resp.stream, Iterable) or hasattr(resp.stream, "__aiter__")):
                 raise RuntimeError(f"Expected iterable response stream, got {type(resp.stream).__name__}")
 
@@ -233,8 +250,9 @@ def _build_socks_http_client(proxy_url: str, timeout: httpx.Timeout) -> httpx.As
                     self._s = s
 
                 async def __aiter__(self):
-                    async for part in self._s:
-                        yield part
+                    with map_httpcore_exceptions():
+                        async for part in self._s:
+                            yield part
 
                 async def aclose(self) -> None:
                     if hasattr(self._s, "aclose"):

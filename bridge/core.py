@@ -124,7 +124,7 @@ from .login import LoginMixin
 from .media_groups import MediaGroupsMixin
 from .mem import schedule_trim_memory
 from .moments import MomentsMixin
-from .outbox import OutboxMixin, is_event_queueable, is_transient_tg_error
+from .outbox import OutboxMixin, SessionDeferredError, is_event_queueable, is_transient_tg_error
 from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
 from .store import Store
 from .stt import CloudflareWhisperClient, STTError
@@ -460,6 +460,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 str(data / "user"), tg.api_id, tg.api_hash, proxy=proxy,
                 flood_sleep_threshold=120, entity_cache_limit=TG_ENTITY_CACHE_LIMIT,
                 connection_retries=None, retry_delay=5, auto_reconnect=True,
+                raise_last_call_error=True,
             ) if (not self.topics and tg.has_mtproto) else None
             _tune_tg_session(self.user)
         else:
@@ -472,6 +473,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     str(data / "bot"), tg.api_id, tg.api_hash, proxy=proxy,
                     flood_sleep_threshold=60, entity_cache_limit=TG_ENTITY_CACHE_LIMIT,
                     connection_retries=None, retry_delay=5, auto_reconnect=True,
+                    raise_last_call_error=True,
                 )
                 _tune_tg_session(self.bot)
             else:
@@ -952,7 +954,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
     async def close(self) -> None:
         self._cancel_auto_relogin()
-        if self._outbox_enabled and self._wx_media_groups:
+        if self._outbox_enabled and (self._wx_media_groups or self._wx_group_active_bufs):
             self._persist_buffered_wx_media_groups()
         if self._card_cache_handle is not None:
             self._card_cache_handle.cancel()
@@ -1208,20 +1210,29 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
             return
         skey = _event_session_key(event)
-        async with _yield_event_slot():
-            async with self._session_lock(skey):
-                if skey in self._dirty_outbox_sessions or self._tg_outage_streak > 0:
-                    self._enqueue_outbox_event(event, session_key=skey)
+        async with self._session_lock(skey):
+            if skey in self._dirty_outbox_sessions or self._tg_outage_streak > 0:
+                self._enqueue_outbox_event(event, session_key=skey)
+                return
+            if not self._tg_transport_live():
+                self._enqueue_outbox_event(
+                    event,
+                    session_key=skey,
+                    exc=ConnectionError("Telegram MTProto transport is reconnecting"),
+                )
+                return
+            try:
+                await self._dispatch_event(event, is_replay=False)
+            except asyncio.CancelledError:
+                raise
+            except SessionDeferredError:
+                self._enqueue_outbox_event(event, session_key=skey)
+                return
+            except Exception as e:
+                if is_transient_tg_error(e):
+                    self._enqueue_outbox_event(event, session_key=skey, exc=e)
                     return
-                try:
-                    await self._dispatch_event(event, is_replay=False)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    if is_transient_tg_error(e):
-                        self._enqueue_outbox_event(event, session_key=skey, exc=e)
-                        return
-                    log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
+                log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
 
     def _allowed(self, thread: dict) -> bool:
         tid = thread["id"]
@@ -1564,7 +1575,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             )
         except errors.MessageNotModifiedError:
             pass
-        except Exception:
+        except Exception as e:
+            if is_transient_tg_error(e):
+                raise
             self._pending_group_cards.pop(thread_id, None)
         return True
 
@@ -1607,7 +1620,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             )
         except errors.MessageNotModifiedError:
             pass
-        except Exception:
+        except Exception as e:
+            if is_transient_tg_error(e):
+                raise
             self._pending_group_cards.pop(thread_id, None)
         return True
 
@@ -1987,6 +2002,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 topic = await self._create_topic(
                     forum, title, group=thread.get("kind") == "group", official=_is_official_account(thread))
             except Exception as e:
+                if is_transient_tg_error(e):
+                    raise
                 await self._forum_problem(
                     f"无法在话题群 {forum} 里创建话题「{title}」（{type(e).__name__}: {e}）。"
                     "请确认群已开启「话题」，我是管理员且有「管理话题」权限。")
@@ -4128,7 +4145,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             self.tg_recalls.discard((tid, str(sid)))
             return
         if tid:
-            await self._flush_wx_media_groups_for_thread(tid)
+            await self._flush_wx_media_groups_for_thread(tid, propagate_deferred=True)
         removed = data.get("removed") is True
         if queued := self._pending_group_msgs.get(tid):
             if removed:

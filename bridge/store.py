@@ -1182,6 +1182,7 @@ class Store:
         *,
         dedupe_key: str = "",
         replace_on_dedupe: bool = False,
+        merge_payload=None,
         created_at: float | None = None,
         next_retry_at: float | None = None,
         last_error: str = "",
@@ -1197,21 +1198,30 @@ class Store:
         with self._tx():
             if dk:
                 existing = self.db.execute(
-                    "SELECT id FROM tg_outbox WHERE dedupe_key=? ORDER BY id ASC LIMIT 1",
+                    "SELECT id, payload_json FROM tg_outbox WHERE dedupe_key=? ORDER BY id ASC LIMIT 1",
                     (dk,),
                 ).fetchone()
                 if existing is not None:
                     eid = int(existing[0])
                     if replace_on_dedupe:
+                        new_json = pjson
+                        if callable(merge_payload):
+                            try:
+                                old_obj = json.loads(existing[1])
+                            except (TypeError, ValueError):
+                                old_obj = {}
+                            if isinstance(old_obj, dict):
+                                merged_obj = merge_payload(old_obj, payload)
+                                new_json = json.dumps(merged_obj, ensure_ascii=False, separators=(",", ":"))
                         if err_s:
                             self.db.execute(
                                 "UPDATE tg_outbox SET kind=?, payload_json=?, last_error=? WHERE id=?",
-                                (str(kind), pjson, err_s, eid),
+                                (str(kind), new_json, err_s, eid),
                             )
                         else:
                             self.db.execute(
                                 "UPDATE tg_outbox SET kind=?, payload_json=? WHERE id=?",
-                                (str(kind), pjson, eid),
+                                (str(kind), new_json, eid),
                             )
                     return eid, 0
             cur = self.db.execute(
@@ -1249,6 +1259,15 @@ class Store:
     def outbox_count(self) -> int:
         row = self.db.execute("SELECT COUNT(*) FROM tg_outbox").fetchone()
         return int(row[0]) if row else 0
+
+    def outbox_get(self, row_id: int) -> dict | None:
+        row = self.db.execute(
+            "SELECT id, session_key, kind, dedupe_key, payload_json, "
+            "       created_at, attempts, next_retry_at, last_error "
+            "FROM tg_outbox WHERE id=?",
+            (int(row_id),),
+        ).fetchone()
+        return self._outbox_row(row)
 
     def outbox_due_heads(self, now: float, limit: int = 32) -> list[dict]:
         rows = self.db.execute(

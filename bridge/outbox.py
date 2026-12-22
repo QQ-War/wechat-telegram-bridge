@@ -7,6 +7,7 @@ import logging
 import random
 import time
 
+import httpcore
 import httpx
 from telethon import TelegramClient, errors
 
@@ -14,6 +15,14 @@ from .botapi import BotApiFileTooBigError
 from .wechat import WeChatError
 
 log = logging.getLogger("bridge.outbox")
+
+
+class SessionDeferredError(Exception):
+    """Raised when an in-flight async flush already deferred this session into `tg_outbox`."""
+
+_GROUP_SILENT_SOURCES = frozenset({"native_mutation", "metadata_refresh"})
+_GROUP_SILENT_ORIGINS = frozenset({"contact_sync", "profile_import"})
+_GROUP_MEMBER_SOURCES = frozenset({"remote_sync", "remote_sync_refresh", "native_mutation"})
 
 TG_WRITING_EVENT_KINDS = frozenset({
     "message.committed",
@@ -32,6 +41,10 @@ _HTTPX_TRANSIENT_ERRORS = (
     httpx.NetworkError,
     httpx.ProxyError,
     httpx.RemoteProtocolError,
+    httpcore.TimeoutException,
+    httpcore.NetworkError,
+    httpcore.ProxyError,
+    httpcore.RemoteProtocolError,
 )
 
 _TELETHON_TRANSIENT_ERRORS: tuple[type[BaseException], ...] = tuple(
@@ -192,6 +205,61 @@ def is_event_queueable(event: dict) -> bool:
     return True
 
 
+def _telethon_transport_live(client: object | None) -> bool:
+    """True unless `client` is a Telethon TelegramClient whose socket is disconnected or mid-reconnect."""
+    if not isinstance(client, TelegramClient):
+        return True
+    if not client.is_connected():
+        return False
+    sender = getattr(client, "_sender", None)
+    if sender is None:
+        return False
+    if getattr(sender, "_reconnecting", False):
+        return False
+    rt = getattr(sender, "_reconnect_task", None)
+    if rt is not None and not rt.done():
+        return False
+    conn = getattr(sender, "_connection", None)
+    if conn is None or not getattr(conn, "_connected", False):
+        return False
+    return True
+
+
+def _merge_outbox_payload(existing: dict, incoming: dict) -> dict:
+    """Merge a coalesced outbox payload without losing non-silent or member-refresh semantics."""
+    if str(incoming.get("kind") or "") != "group.updated" or str(existing.get("kind") or "") != "group.updated":
+        return incoming
+    old_data = existing.get("data") if isinstance(existing.get("data"), dict) else {}
+    new_data = incoming.get("data") if isinstance(incoming.get("data"), dict) else {}
+    merged_data = dict(new_data)
+    old_src = str(old_data.get("source") or "").strip()
+    old_org = str(old_data.get("origin") or "").strip()
+    new_src = str(new_data.get("source") or "").strip()
+    new_org = str(new_data.get("origin") or "").strip()
+    old_had_members = (
+        old_data.get("membersRefreshed") is True
+        or (old_data.get("membersRefreshed") is None and old_src in _GROUP_MEMBER_SOURCES)
+    )
+    if old_had_members and new_data.get("membersRefreshed") is not True:
+        merged_data["membersRefreshed"] = True
+    old_silent = old_src in _GROUP_SILENT_SOURCES or old_org in _GROUP_SILENT_ORIGINS
+    new_silent = new_src in _GROUP_SILENT_SOURCES or new_org in _GROUP_SILENT_ORIGINS
+    merged = dict(incoming)
+    if not old_silent and new_silent:
+        if old_src:
+            merged_data["source"] = old_src
+        else:
+            merged_data.pop("source", None)
+        if old_org:
+            merged_data["origin"] = old_org
+        else:
+            merged_data.pop("origin", None)
+        if existing.get("createdAt") and not merged.get("createdAt"):
+            merged["createdAt"] = existing["createdAt"]
+    merged["data"] = merged_data
+    return merged
+
+
 def _format_drop_summary(stats: dict) -> str:
     expired = max(0, int(stats.get("expired") or 0))
     overflow = max(0, int(stats.get("overflow") or 0))
@@ -241,6 +309,8 @@ class OutboxMixin:
 
     @contextlib.asynccontextmanager
     async def _session_lock(self, session_key: str):
+        from .core import _yield_event_slot
+
         key = str(session_key or "default")
         lock = self._session_locks.get(key)
         if lock is None:
@@ -248,8 +318,15 @@ class OutboxMixin:
             self._session_locks[key] = lock
         self._session_lock_refs[key] = self._session_lock_refs.get(key, 0) + 1
         try:
-            async with lock:
+            if lock.locked():
+                async with _yield_event_slot():
+                    await lock.acquire()
+            else:
+                await lock.acquire()
+            try:
                 yield
+            finally:
+                lock.release()
         finally:
             rem = self._session_lock_refs.get(key, 1) - 1
             if rem <= 0:
@@ -258,6 +335,16 @@ class OutboxMixin:
                     self._session_locks.pop(key, None)
             else:
                 self._session_lock_refs[key] = rem
+
+    def _tg_transport_live(self) -> bool:
+        """True when active MTProto TelegramClient transports are actually connected (not mid-reconnect)."""
+        bot = getattr(self, "bot", None)
+        if bot is None or not _telethon_transport_live(bot):
+            return False
+        user = getattr(self, "user", None)
+        if not getattr(self, "bot_only", True) and user is not None and not _telethon_transport_live(user):
+            return False
+        return True
 
     def _note_tg_outage(self, exc: BaseException, *, now: float | None = None) -> float:
         t = time.time() if now is None else float(now)
@@ -314,6 +401,7 @@ class OutboxMixin:
             event,
             dedupe_key=dk,
             replace_on_dedupe=replace,
+            merge_payload=_merge_outbox_payload if replace else None,
             created_at=t,
             next_retry_at=retry_at,
             last_error=err_text,
@@ -328,14 +416,9 @@ class OutboxMixin:
         return row_id
 
     async def _probe_telegram_reachable(self) -> bool:
+        if not self._tg_transport_live():
+            return False
         bot = getattr(self, "bot", None)
-        if bot is None:
-            return False
-        if isinstance(bot, TelegramClient) and not bot.is_connected():
-            return False
-        user = getattr(self, "user", None)
-        if not getattr(self, "bot_only", True) and isinstance(user, TelegramClient) and not user.is_connected():
-            return False
         get_me = getattr(bot, "get_me", None)
         if not callable(get_me):
             return True
@@ -405,18 +488,44 @@ class OutboxMixin:
 
         heads = self.store.outbox_due_heads(t, limit=32)
         for row in heads:
+            if self._tg_outage_streak > 0:
+                break
             skey = row["session_key"]
             row_id = row["id"]
             async with self._session_lock(skey):
+                if self._tg_outage_streak > 0:
+                    break
+                fresh = self.store.outbox_get(row_id)
+                if fresh is None:
+                    if not self.store.outbox_has_session(skey):
+                        self._dirty_outbox_sessions.discard(skey)
+                    continue
+                if not self._tg_transport_live():
+                    cur_t = time.time() if now is None else float(now)
+                    err = ConnectionError("Telegram MTProto transport is reconnecting")
+                    retry_at = self._note_tg_outage(err, now=cur_t)
+                    self.store.outbox_reschedule(
+                        row_id, next_retry_at=retry_at, last_error=f"{type(err).__name__}: {err}",
+                    )
+                    break
                 try:
-                    await self._dispatch_event(row["payload"], is_replay=True)
+                    await self._dispatch_event(fresh["payload"], is_replay=True)
                 except asyncio.CancelledError:
                     raise
+                except SessionDeferredError:
+                    cur_t = time.time() if now is None else float(now)
+                    next_head = self.store.outbox_next_retry_at()
+                    retry_at = max(cur_t + 0.5, next_head) if next_head is not None else cur_t + 1.0
+                    self.store.outbox_reschedule(
+                        row_id, next_retry_at=retry_at, last_error="Deferred behind media group flush",
+                    )
+                    continue
                 except Exception as e:
+                    cur_t = time.time() if now is None else float(now)
                     if not is_transient_tg_error(e):
                         log.exception(
                             "Dropping non-transient failed outbox %s event (id=%s, session=%s)",
-                            row["kind"], row_id, skey,
+                            fresh["kind"], row_id, skey,
                         )
                         self.store.outbox_complete(row_id)
                         if not self.store.outbox_has_session(skey):
@@ -424,32 +533,32 @@ class OutboxMixin:
                         continue
                     fw = flood_wait_seconds(e)
                     if fw is not None:
-                        retry_at = t + fw + 1.0
+                        retry_at = cur_t + fw + 1.0
                         self.store.outbox_reschedule(
                             row_id, next_retry_at=retry_at, last_error=f"FloodWaitError({fw:.0f}s)",
                         )
                         log.warning(
                             "Outbox %s (id=%s, session=%s) hit Telegram FloodWait %.0fs; deferring session",
-                            row["kind"], row_id, skey, fw,
+                            fresh["kind"], row_id, skey, fw,
                         )
                         continue
                     still_ok = await self._probe_telegram_reachable()
                     if not still_ok:
-                        retry_at = self._note_tg_outage(e, now=t)
+                        retry_at = self._note_tg_outage(e, now=cur_t)
                         self.store.outbox_reschedule(
                             row_id, next_retry_at=retry_at, last_error=f"{type(e).__name__}: {e}",
                         )
                         break
                     row_delay = compute_row_backoff(
-                        row["attempts"], base=self._outbox_row_base, cap=self._outbox_row_cap,
+                        fresh["attempts"], base=self._outbox_row_base, cap=self._outbox_row_cap,
                     )
                     self.store.outbox_reschedule(
-                        row_id, next_retry_at=t + row_delay, last_error=f"{type(e).__name__}: {e}",
+                        row_id, next_retry_at=cur_t + row_delay, last_error=f"{type(e).__name__}: {e}",
                     )
                     log.warning(
                         "Outbox %s (id=%s, session=%s) failed with %s while Telegram is reachable; "
                         "retrying row in %.1fs",
-                        row["kind"], row_id, skey, type(e).__name__, row_delay,
+                        fresh["kind"], row_id, skey, type(e).__name__, row_delay,
                     )
                     continue
 
@@ -462,13 +571,14 @@ class OutboxMixin:
             if stats:
                 await self._maybe_send_outbox_drop_summary(stats)
 
+        end_t = time.time() if now is None else float(now)
         if self._tg_outage_streak > 0:
-            return max(0.05, self._tg_next_probe_at - t)
-        if self.store.outbox_due_heads(t, limit=1):
+            return max(0.05, self._tg_next_probe_at - end_t)
+        if self.store.outbox_due_heads(end_t, limit=1):
             return 0.0
         next_at = self.store.outbox_next_retry_at()
         if next_at is not None:
-            return max(0.05, next_at - t)
+            return max(0.05, next_at - end_t)
         return None
 
     async def outbox_loop(self) -> None:
