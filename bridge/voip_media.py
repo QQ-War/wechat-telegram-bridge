@@ -12,14 +12,17 @@ import re
 import subprocess
 import sys
 import time
-from typing import Awaitable, Callable
+from typing import Any, Awaitable, Callable
 
 from .stickers import find_ffmpeg
 from .wechat import (
     WXCM_KIND_H264,
     WXCM_KIND_H265,
     WXCM_KIND_JPEG,
+    WXCM_KIND_PCM_S16LE,
     WXCM_MAX_VIDEO_PAYLOAD,
+    WeChatError,
+    encode_wxcm_frame,
 )
 
 log = logging.getLogger("bridge.voip")
@@ -808,7 +811,7 @@ class FFmpegVideoEncoder:
         if changed:
             self._force_kf = True
 
-    async def push_i420(self, data: bytes, width: int, height: int, rotation_deg: int = 0) -> None:
+    def submit_i420(self, data: bytes, width: int, height: int, rotation_deg: int = 0) -> None:
         if self._closed or width <= 0 or height <= 0:
             return
         expected = width * height * 3 // 2
@@ -821,6 +824,9 @@ class FFmpegVideoEncoder:
         if self._writer_task is None:
             self._writer_task = asyncio.create_task(self._writer_loop())
         self._wakeup.set()
+
+    async def push_i420(self, data: bytes, width: int, height: int, rotation_deg: int = 0) -> None:
+        self.submit_i420(data, width, height, rotation_deg)
 
     async def _ensure_proc(self, src_w: int, src_h: int, rotation_deg: int) -> asyncio.subprocess.Process | None:
         # H.264 signals rotation via WXCM header flags (zero pixel transpose); JPEG rotates pixels upright.
@@ -1009,3 +1015,672 @@ class FFmpegVideoEncoder:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await writer
         await self._stop_proc()
+
+
+# ---------------------------------------------------------------------------
+# Live WeChat <-> ntgcalls P2P Media Session
+# ---------------------------------------------------------------------------
+
+CONNECT_TIMEOUT_SECONDS = 45.0
+OUTGOING_CONNECT_TIMEOUT_SECONDS = 90.0
+MEDIA_CLOSE_GRACE_SECONDS = 5.0
+ENDING_MEDIA_GRACE_SECONDS = 5.0
+INITIAL_KEYFRAME_WAIT_SECONDS = 0.35
+KEYFRAME_REQ_COOLDOWN = 2.0
+VIDEO_WS_MAX_BUFFER = 64 * 1024
+
+
+def _find_audio_send_track(ready: dict) -> dict:
+    tracks = ready.get("sendTracks")
+    if isinstance(tracks, list):
+        for t in tracks:
+            if isinstance(t, dict) and t.get("media") == "audio" and t.get("direction") == "send":
+                return t
+    return {}
+
+
+def _find_video_send_track(ready: dict) -> dict | None:
+    tracks = ready.get("sendTracks")
+    if isinstance(tracks, list):
+        for t in tracks:
+            if isinstance(t, dict) and t.get("media") == "video" and t.get("direction") == "send":
+                return t
+    return None
+
+
+class VoipCallSession:
+    """Owns one `wx.call_media()` socket and bridges bidirectional 16 kHz PCM / mixer / 1v1 video to `NTgCalls`."""
+
+    def __init__(
+        self,
+        bridge: Any,
+        entry: dict,
+        owner_token: str,
+        readied: bool,
+        *,
+        user_id: int,
+        ntg_mod: Any,
+        ntg: Any,
+        is_video: bool = False,
+        video_codec: str = "h264",
+        tg_video_width: int = 720,
+        tg_video_height: int = 1280,
+        tg_video_fps: int = 20,
+    ) -> None:
+        self.bridge = bridge
+        self.entry = entry
+        self.call_id: str = entry["call_id"]
+        self.owner_token = owner_token
+        self.readied = bool(readied)
+        self.user_id = int(user_id)
+        self.ntg_mod = ntg_mod
+        self.ntg = ntg
+        self.is_conference = entry.get("kind") == "conference"
+        self.is_video = bool(is_video and not self.is_conference)
+        self.preferred_video_codec = "h264" if video_codec == "h264" else "jpeg"
+        self.camera_enabled = bool(self.is_video)
+        self.tg_video_width = int(tg_video_width)
+        self.tg_video_height = int(tg_video_height)
+        self.tg_video_fps = int(tg_video_fps)
+
+        self.media = None
+        afmt = getattr(bridge, "_calls_audio_format", None) or {}
+        self.rate = int(afmt.get("sampleRate") or 16000)
+        self.frame = max(1, self.rate * int(afmt.get("frameMs") or 20) // 1000)
+        self.send_track: int | None = None
+        self.send_gen: int | None = None
+        self._tx_seq = 0
+        self._tx_samples = 0
+        self._tx_last_ts = -1
+
+        self._rx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+        self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+        self._tx_trimmer = UplinkBacklogTrimmer(sample_rate=self.rate)
+        self._mixer: ConferenceAudioMixer | None = (
+            ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.frame) if self.is_conference else None
+        )
+        self._tx_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+        self._tx_audio_task: asyncio.Task | None = None
+        self._mixer_task: asyncio.Task | None = None
+
+        self._video_decoder: FFmpegVideoDecoder | None = None
+        self._video_encoder: FFmpegVideoEncoder | None = None
+        self.video_send_track: int | None = None
+        self.video_send_gen: int | None = None
+        self.video_send_format: dict | None = None
+        self.video_send_active: bool = False
+        self._video_started_key: tuple[int, int] | None = None
+        self._vtx_seq = 0
+        self._vtx_started_at = time.monotonic()
+        self._vtx_last_ts = -1
+        self._tx_need_kf = False
+        self._tx_last_kf_req = 0.0
+        self.video_rx_tracks: dict[int, dict] = {}
+        self._rx_seen_kf: set[int] = set()
+        self._rx_last_kf_req: dict[int, float] = {}
+        self._initial_kf_tasks: dict[int, asyncio.Task] = {}
+
+        self.muted = False
+        self._saw_remote_mic = False
+        self._saw_remote_cam = False
+        self.changed = asyncio.Event()
+        self.task: asyncio.Task | None = None
+        self.ending_task: asyncio.Task | None = None
+        self.closed = False
+
+    def enqueue_ntg_frames(self, device: int, frames: list[Any]) -> None:
+        """Event-loop callback delivering decoded remote PCM/I420 frames from `NTgCalls`."""
+        if self.closed or self.entry.get("terminal"):
+            return
+        dev = int(device)
+        if dev == int(self.ntg_mod.StreamDevice.SPEAKER):
+            if self.muted or self.media is None:
+                return
+            for fr in frames:
+                raw = getattr(fr, "data", None)
+                if isinstance(raw, (bytes, bytearray, memoryview)) and raw:
+                    if self._tx_audio_queue.full():
+                        with contextlib.suppress(asyncio.QueueEmpty):
+                            self._tx_audio_queue.get_nowait()
+                    with contextlib.suppress(asyncio.QueueFull):
+                        self._tx_audio_queue.put_nowait(bytes(raw))
+        elif dev == int(self.ntg_mod.StreamDevice.CAMERA):
+            if not self.is_video or not self.camera_enabled or self.media is None or self._video_encoder is None:
+                return
+            fr = frames[-1]
+            raw = getattr(fr, "data", None)
+            fd = getattr(fr, "frame_data", None)
+            w = int(getattr(fd, "width", 0) or 0)
+            h = int(getattr(fd, "height", 0) or 0)
+            rot = int(getattr(fd, "rotation", 0) or 0)
+            if isinstance(raw, (bytes, bytearray, memoryview)) and raw and w > 0 and h > 0:
+                self._video_encoder.submit_i420(bytes(raw), w, h, rot)
+
+    async def on_remote_source_change(self, remote_src: Any) -> None:
+        if self.closed or self.entry.get("terminal"):
+            return
+        dev = int(getattr(remote_src, "device", -1))
+        st = int(getattr(remote_src, "state", -1))
+        ssrc = int(getattr(remote_src, "ssrc", 0) or 0)
+        active_val = int(self.ntg_mod.StreamStatus.ACTIVE)
+        sock = getattr(self.bridge, "_calls_sock", None)
+        if dev == int(self.ntg_mod.StreamDevice.MICROPHONE):
+            if ssrc == 0 and not self._saw_remote_mic:
+                return
+            self._saw_remote_mic = True
+            want_muted = st != active_val
+            if want_muted != self.muted:
+                self.muted = want_muted
+                if sock is not None and not sock.closed:
+                    with contextlib.suppress(Exception):
+                        await sock.command({"type": "call.mute", "callId": self.call_id, "muted": want_muted})
+        elif dev == int(self.ntg_mod.StreamDevice.CAMERA) and self.is_video:
+            if ssrc == 0 and not self._saw_remote_cam:
+                return
+            self._saw_remote_cam = True
+            want_cam = st == active_val
+            if want_cam != self.camera_enabled:
+                self.camera_enabled = want_cam
+                if sock is not None and not sock.closed:
+                    with contextlib.suppress(Exception):
+                        await sock.command({"type": "call.camera", "callId": self.call_id, "enabled": want_cam})
+                if want_cam:
+                    if self._video_encoder is not None:
+                        self._video_encoder.force_keyframe()
+                    await self._start_video_send()
+
+    async def run(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            outgoing = self.entry.get("direction") == "outgoing"
+            deadline = loop.time() + (OUTGOING_CONNECT_TIMEOUT_SECONDS if outgoing else CONNECT_TIMEOUT_SECONDS)
+            ringback = RingbackToneGenerator(sample_rate=self.rate, frame_samples=self.frame) if outgoing else None
+            frame_sec = self.frame / max(1, self.rate)
+            next_tick = loop.time()
+
+            while self.entry["stage"] != "connected":
+                if self.entry["terminal"] or self.closed:
+                    return
+                now = loop.time()
+                remaining = deadline - now
+                if remaining <= 0:
+                    if outgoing:
+                        await self.bridge.voip_hangup(
+                            self.entry, quiet=True, status="⚪ 对方长时间未接听，已取消呼叫"
+                        )
+                    else:
+                        await self.bridge.voip_hangup(self.entry, quiet=True)
+                    return
+                if ringback is not None:
+                    if now >= next_tick:
+                        rb_pcm = ringback.next_frame()
+                        ts_ms = int(time.monotonic() * 1000)
+                        with contextlib.suppress(Exception):
+                            await self.ntg.send_external_frame(
+                                self.user_id,
+                                self.ntg_mod.StreamDevice.MICROPHONE,
+                                rb_pcm,
+                                self.ntg_mod.FrameData(ts_ms, 0, 0, 0),
+                            )
+                        next_tick = max(next_tick + frame_sec, loop.time())
+                    wait_s = min(remaining, max(0.004, next_tick - loop.time()))
+                else:
+                    wait_s = remaining
+                self.changed.clear()
+                if self.entry["stage"] == "connected" or self.entry["terminal"] or self.closed:
+                    break
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(self.changed.wait(), timeout=wait_s)
+
+            if self.entry["terminal"] or self.closed:
+                return
+
+            sock, ready = await self.bridge.wx.call_media(
+                self.call_id, self.bridge._calls_client_id, self.owner_token
+            )
+            self.media = sock
+            send = _find_audio_send_track(ready)
+            fmt = send.get("format") or self.bridge._calls_audio_format
+            if int(fmt.get("channels") or 1) != 1:
+                raise ValueError(f"Unsupported call audio format: {fmt}")
+            new_rate = int(fmt.get("sampleRate") or 16000)
+            new_frame = max(1, new_rate * int(fmt.get("frameMs") or 20) // 1000)
+            if (new_rate, new_frame) != (self.rate, self.frame):
+                self.rate, self.frame = new_rate, new_frame
+                self._rx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+                self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+                self._tx_trimmer = UplinkBacklogTrimmer(sample_rate=self.rate)
+                if self.is_conference:
+                    self._mixer = ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.frame)
+
+            self.send_track = send.get("id")
+            self.send_gen = send.get("generation")
+            vsend = _find_video_send_track(ready)
+            if vsend is not None:
+                self.video_send_track = vsend.get("id")
+                self.video_send_gen = vsend.get("generation")
+                self.video_send_format = vsend.get("format") if isinstance(vsend.get("format"), dict) else {}
+                self.video_send_active = bool(vsend.get("active", self.camera_enabled))
+
+            for rtrack in ready.get("receiveTracks") or ():
+                if isinstance(rtrack, dict) and rtrack.get("media") == "video":
+                    self._register_video_rx_track(rtrack)
+
+            if self.closed:
+                return
+
+            if self.is_video:
+                self._video_decoder = FFmpegVideoDecoder(
+                    out_width=self.tg_video_width,
+                    out_height=self.tg_video_height,
+                    on_frame=self._on_decoded_rx_video,
+                    on_keyframe_needed=self._on_rx_keyframe_needed,
+                    max_pending=3,
+                )
+                vfmt = self.video_send_format or {}
+                vcodec = str(vfmt.get("codec") or self.preferred_video_codec)
+                def_w, def_h, def_fps = (1280, 720, 20) if vcodec == "h264" else (640, 480, 15)
+                self._video_encoder = FFmpegVideoEncoder(
+                    codec=vcodec,
+                    max_width=int(vfmt.get("maxWidth") or def_w),
+                    max_height=int(vfmt.get("maxHeight") or def_h),
+                    max_fps=int(vfmt.get("maxFps") or def_fps),
+                    bitrate_kbps=int(vfmt["bitrateKbps"]) if vfmt.get("bitrateKbps") else None,
+                    on_packet=self._on_encoded_tx_video,
+                )
+
+            self._tx_audio_task = asyncio.create_task(self._tx_audio_loop())
+            if self.is_conference and self._mixer is not None:
+                self._mixer_task = asyncio.create_task(self._mixer_pump_loop())
+
+            await self._start_send()
+            if self.is_video:
+                if self.video_send_active and self.camera_enabled:
+                    await self._start_video_send()
+                csock = getattr(self.bridge, "_calls_sock", None)
+                if csock is not None and not csock.closed:
+                    with contextlib.suppress(Exception):
+                        await csock.command({"type": "call.watch", "callId": self.call_id, "enabled": True})
+                for tid, meta in list(self.video_rx_tracks.items()):
+                    if meta.get("active", True) and meta.get("codec") in ("h264", "h265"):
+                        self._schedule_initial_keyframe(tid)
+
+            async for ev in sock.events():
+                etype = ev.get("type")
+                if etype == "audio.chunk":
+                    await self._on_wx_audio_chunk(ev)
+                elif etype == "video.frame":
+                    await self._on_wx_video_frame(ev)
+                elif etype in ("track.added", "track.updated"):
+                    await self.on_track_event(ev)
+                elif etype == "track.removed":
+                    await self._on_track_removed(ev.get("trackId"))
+                elif etype == "video.keyframe_requested":
+                    if self._video_encoder is not None:
+                        self._video_encoder.force_keyframe()
+                elif etype in ("call.error", "protocol.error"):
+                    log.warning("VoIP call %s media error from agent-wechat: %s", self.call_id, ev.get("code") or etype)
+
+            if not self.closed and not self.entry["terminal"] and MEDIA_CLOSE_GRACE_SECONDS > 0:
+                grace_deadline = loop.time() + MEDIA_CLOSE_GRACE_SECONDS
+                while not self.closed and not self.entry["terminal"]:
+                    rem = grace_deadline - loop.time()
+                    if rem <= 0:
+                        break
+                    self.changed.clear()
+                    try:
+                        await asyncio.wait_for(self.changed.wait(), timeout=rem)
+                    except asyncio.TimeoutError:
+                        break
+            if not self.closed and not self.entry["terminal"]:
+                await self.bridge.voip_hangup(self.entry, quiet=True)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("VoIP call %s media session failed: %s", self.call_id, e)
+            if not self.entry["terminal"]:
+                await self.bridge.voip_hangup(self.entry, quiet=True)
+        finally:
+            await self.close()
+
+    def _register_video_rx_track(self, track: dict) -> None:
+        tid = track.get("id")
+        if not isinstance(tid, int) or tid <= 0:
+            return
+        fmt = track.get("format") if isinstance(track.get("format"), dict) else {}
+        prev = self.video_rx_tracks.get(tid) or {}
+        self.video_rx_tracks[tid] = {
+            "id": tid,
+            "codec": fmt.get("codec") or prev.get("codec") or "jpeg",
+            "maxWidth": int(fmt.get("maxWidth") or prev.get("maxWidth") or 640),
+            "maxHeight": int(fmt.get("maxHeight") or prev.get("maxHeight") or 480),
+            "active": bool(track.get("active", True)),
+        }
+
+    async def _start_send(self) -> None:
+        if self.media is not None and self.send_track is not None and self.send_gen is not None:
+            self._tx_seq = 0
+            self._tx_samples = 0
+            self._tx_last_ts = -1
+            self._tx_trimmer.reset()
+            await self.media.send_json(
+                {"type": "track.start", "trackId": self.send_track, "generation": self.send_gen}
+            )
+
+    async def _start_video_send(self) -> None:
+        if self.media is None or self.video_send_track is None or self.video_send_gen is None:
+            return
+        key = (self.video_send_track, self.video_send_gen)
+        if self._video_started_key == key:
+            return
+        self._vtx_seq = 0
+        self._tx_need_kf = False
+        self._video_started_key = key
+        await self.media.send_json(
+            {"type": "track.start", "trackId": self.video_send_track, "generation": self.video_send_gen}
+        )
+
+    def _schedule_initial_keyframe(self, track_id: int) -> None:
+        if self.closed or track_id <= 0 or track_id in self._rx_seen_kf or track_id in self._initial_kf_tasks:
+            return
+
+        async def _wait_req() -> None:
+            try:
+                await asyncio.sleep(INITIAL_KEYFRAME_WAIT_SECONDS)
+                if (
+                    not self.closed
+                    and not self.entry["terminal"]
+                    and track_id not in self._rx_seen_kf
+                    and self.video_rx_tracks.get(track_id, {}).get("active", True)
+                ):
+                    await self._request_keyframe(track_id)
+            finally:
+                self._initial_kf_tasks.pop(track_id, None)
+
+        self._initial_kf_tasks[track_id] = asyncio.create_task(_wait_req())
+
+    async def _request_keyframe(self, track_id: int) -> None:
+        if self.media is None or track_id <= 0:
+            return
+        now = time.monotonic()
+        if now - self._rx_last_kf_req.get(track_id, 0.0) < KEYFRAME_REQ_COOLDOWN:
+            return
+        self._rx_last_kf_req[track_id] = now
+        with contextlib.suppress(OSError, WeChatError):
+            await self.media.send_json({"type": "video.request_keyframe", "trackId": int(track_id)})
+
+    async def _on_rx_keyframe_needed(self) -> None:
+        for tid, meta in list(self.video_rx_tracks.items()):
+            if meta.get("active", True):
+                await self._request_keyframe(tid)
+
+    async def _on_wx_audio_chunk(self, ev: dict) -> None:
+        raw_pcm = ev.get("pcm")
+        if not isinstance(raw_pcm, (bytes, bytearray)) or not raw_pcm:
+            return
+        if self._mixer is not None:
+            self._mixer.push_track(int(ev.get("trackId") or 0), bytes(raw_pcm))
+            return
+        for chunk in self._rx_slicer.push(raw_pcm):
+            ts_ms = int(time.monotonic() * 1000)
+            with contextlib.suppress(Exception):
+                await self.ntg.send_external_frame(
+                    self.user_id,
+                    self.ntg_mod.StreamDevice.MICROPHONE,
+                    chunk,
+                    self.ntg_mod.FrameData(ts_ms, 0, 0, 0),
+                )
+
+    async def _mixer_pump_loop(self) -> None:
+        assert self._mixer is not None
+        loop = asyncio.get_running_loop()
+        frame_sec = self.frame / max(1, self.rate)
+        next_tick = loop.time()
+        try:
+            while not self.closed and not self.entry["terminal"]:
+                now = loop.time()
+                if now < next_tick:
+                    await asyncio.sleep(next_tick - now)
+                if self.closed or self.entry["terminal"]:
+                    break
+                mixed = self._mixer.mix_frame()
+                ts_ms = int(time.monotonic() * 1000)
+                with contextlib.suppress(Exception):
+                    await self.ntg.send_external_frame(
+                        self.user_id,
+                        self.ntg_mod.StreamDevice.MICROPHONE,
+                        mixed,
+                        self.ntg_mod.FrameData(ts_ms, 0, 0, 0),
+                    )
+                next_tick = max(next_tick + frame_sec, loop.time())
+        except asyncio.CancelledError:
+            raise
+
+    async def _tx_audio_loop(self) -> None:
+        try:
+            while not self.closed:
+                raw = await self._tx_audio_queue.get()
+                if raw is None or self.closed:
+                    break
+                if (
+                    self.muted
+                    or self.entry["terminal"]
+                    or self.media is None
+                    or self.send_track is None
+                    or self.send_gen is None
+                ):
+                    continue
+                for chunk in self._tx_slicer.push(raw):
+                    n_samples = len(chunk) // 2
+                    peak = pcm_peak(chunk)
+                    if self._tx_trimmer.should_drop(n_samples, peak):
+                        continue
+                    self._tx_seq += 1
+                    ts = self._tx_samples * 1_000_000 // max(1, self.rate)
+                    if ts <= self._tx_last_ts:
+                        ts = self._tx_last_ts + 1
+                    self._tx_last_ts = ts
+                    self._tx_samples += n_samples
+                    frame = encode_wxcm_frame(
+                        self.send_track,
+                        self.send_gen,
+                        chunk,
+                        kind=WXCM_KIND_PCM_S16LE,
+                        sequence=self._tx_seq,
+                        timestamp_micros=ts,
+                    )
+                    with contextlib.suppress(OSError, WeChatError):
+                        await self.media.send_bytes(frame)
+        except asyncio.CancelledError:
+            raise
+
+    async def _on_wx_video_frame(self, ev: dict) -> None:
+        if not self.is_video or self._video_decoder is None or self.entry.get("remote_camera") is False:
+            return
+        payload = ev.get("payload")
+        if not isinstance(payload, (bytes, bytearray)) or not payload:
+            return
+        tid = int(ev.get("trackId") or 0)
+        kind = int(ev.get("kind") or WXCM_KIND_JPEG)
+        flags = int(ev.get("flags") or 0)
+        if flags & 0x01 and tid > 0:
+            self._rx_seen_kf.add(tid)
+            if kf_t := self._initial_kf_tasks.pop(tid, None):
+                kf_t.cancel()
+        await self._video_decoder.push_packet(kind, flags, bytes(payload))
+
+    async def _on_decoded_rx_video(self, i420: bytes, width: int, height: int, rotation_deg: int) -> None:
+        if self.closed or self.entry["terminal"] or self.entry.get("remote_camera") is False:
+            return
+        ts_ms = int(time.monotonic() * 1000)
+        with contextlib.suppress(Exception):
+            await self.ntg.send_external_frame(
+                self.user_id,
+                self.ntg_mod.StreamDevice.CAMERA,
+                i420,
+                self.ntg_mod.FrameData(ts_ms, int(rotation_deg), int(width), int(height)),
+            )
+
+    async def _on_encoded_tx_video(self, kind: int, flags: int, payload: bytes) -> None:
+        if (
+            self.closed
+            or self.entry["terminal"]
+            or not self.camera_enabled
+            or not self.video_send_active
+            or self.media is None
+            or self.video_send_track is None
+            or self.video_send_gen is None
+        ):
+            return
+        inter_coded = kind in (WXCM_KIND_H264, WXCM_KIND_H265)
+        is_kf = bool(flags & 0x01)
+        buf_limit = VIDEO_WS_MAX_BUFFER * 8 if self.preferred_video_codec == "h264" else VIDEO_WS_MAX_BUFFER * 2
+        if getattr(self.media, "write_buffer_size", lambda: 0)() > buf_limit:
+            if inter_coded:
+                self._tx_need_kf = True
+                if self._video_encoder is not None:
+                    self._video_encoder.force_keyframe()
+            await self._maybe_clear_tx_video()
+            return
+        if inter_coded and self._tx_need_kf:
+            if not is_kf:
+                if self._video_encoder is not None:
+                    self._video_encoder.force_keyframe()
+                return
+            self._tx_need_kf = False
+        self._vtx_seq += 1
+        ts_us = int((time.monotonic() - self._vtx_started_at) * 1_000_000)
+        if ts_us <= self._vtx_last_ts:
+            ts_us = self._vtx_last_ts + 1
+        self._vtx_last_ts = ts_us
+        with contextlib.suppress(OSError, WeChatError, ValueError):
+            frame = encode_wxcm_frame(
+                self.video_send_track,
+                self.video_send_gen,
+                payload,
+                kind=kind,
+                flags=flags,
+                sequence=self._vtx_seq,
+                timestamp_micros=ts_us,
+            )
+            await self.media.send_bytes(frame)
+
+    async def _maybe_clear_tx_video(self) -> None:
+        now = time.monotonic()
+        if now - self._tx_last_kf_req < KEYFRAME_REQ_COOLDOWN:
+            return
+        self._tx_last_kf_req = now
+        sock = getattr(self.bridge, "_calls_sock", None)
+        if sock is not None and not sock.closed and getattr(sock, "protocol_version", 3) >= 4:
+            with contextlib.suppress(Exception):
+                await sock.command({"type": "call.clear_video", "callId": self.call_id})
+
+    async def _on_track_removed(self, track_id: Any) -> None:
+        if isinstance(track_id, int):
+            if self._mixer is not None:
+                self._mixer.remove_track(track_id)
+            if track_id in self.video_rx_tracks:
+                self.video_rx_tracks.pop(track_id, None)
+                self._rx_seen_kf.discard(track_id)
+                self._rx_last_kf_req.pop(track_id, None)
+                if kf_t := self._initial_kf_tasks.pop(track_id, None):
+                    kf_t.cancel()
+
+    async def on_track_event(self, event: dict) -> None:
+        if event.get("type") == "track.removed":
+            await self._on_track_removed(event.get("trackId"))
+            return
+        track = event.get("track")
+        if not isinstance(track, dict):
+            return
+        media = track.get("media")
+        direction = track.get("direction")
+        if media == "audio" and direction == "send" and track.get("id") == self.send_track:
+            self.send_gen = track.get("generation")
+            with contextlib.suppress(OSError, WeChatError):
+                await self._start_send()
+        elif media == "video" and self.is_video:
+            if direction == "send":
+                self.video_send_track = track.get("id")
+                self.video_send_gen = track.get("generation")
+                if isinstance(track.get("format"), dict):
+                    self.video_send_format = track["format"]
+                    if self._video_encoder is not None:
+                        vfmt = self.video_send_format
+                        self._video_encoder.update_limits(
+                            codec=vfmt.get("codec"),
+                            max_width=vfmt.get("maxWidth"),
+                            max_height=vfmt.get("maxHeight"),
+                            max_fps=vfmt.get("maxFps"),
+                            bitrate_kbps=vfmt.get("bitrateKbps"),
+                        )
+                self.video_send_active = bool(track.get("active", self.camera_enabled))
+                if self.video_send_active and self.camera_enabled:
+                    with contextlib.suppress(OSError, WeChatError):
+                        await self._start_video_send()
+            elif direction == "receive":
+                tid = track.get("id")
+                self._register_video_rx_track(track)
+                if not track.get("active", True) and isinstance(tid, int):
+                    self._rx_seen_kf.discard(tid)
+                    if kf_t := self._initial_kf_tasks.pop(tid, None):
+                        kf_t.cancel()
+                elif isinstance(tid, int) and self.video_rx_tracks.get(tid, {}).get("codec") in ("h264", "h265"):
+                    self._schedule_initial_keyframe(tid)
+
+    def schedule_ending_close(self) -> None:
+        if self.closed or (self.ending_task is not None and not self.ending_task.done()):
+            return
+        self.ending_task = asyncio.create_task(self._ending_close())
+
+    async def _ending_close(self) -> None:
+        await asyncio.sleep(ENDING_MEDIA_GRACE_SECONDS)
+        if not self.closed:
+            await self.close()
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.changed.set()
+        with contextlib.suppress(asyncio.QueueFull):
+            self._tx_audio_queue.put_nowait(None)
+
+        current = asyncio.current_task()
+        for kf_t in list(self._initial_kf_tasks.values()):
+            if not kf_t.done():
+                kf_t.cancel()
+        self._initial_kf_tasks.clear()
+
+        aux_tasks = [self._mixer_task, self._tx_audio_task, self.ending_task, self.task]
+        self._mixer_task = None
+        self._tx_audio_task = None
+        self.ending_task = None
+        for t in aux_tasks:
+            if t is not None and not t.done() and t is not current:
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+
+        if self._video_decoder is not None:
+            await self._video_decoder.close()
+            self._video_decoder = None
+        if self._video_encoder is not None:
+            await self._video_encoder.close()
+            self._video_encoder = None
+        if self._mixer is not None:
+            self._mixer.clear()
+        if self.media is not None:
+            with contextlib.suppress(Exception):
+                await self.media.close()
+            self.media = None
+
+        sessions = getattr(self.bridge, "_voip_sessions", None)
+        if isinstance(sessions, dict) and sessions.get(self.call_id) is self:
+            sessions.pop(self.call_id, None)
+        if self.readied:
+            await self.bridge._withdraw_call_readiness()
+        active_ctx = getattr(self.bridge, "_active_voip_call", None)
+        if isinstance(active_ctx, dict) and active_ctx.get("wx_call_id") == self.call_id:
+            await self.bridge._teardown_active_voip_call(discard_tg=True, reason="hangup")
+        await self.bridge._sync_call_msg(self.entry)

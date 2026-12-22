@@ -16,7 +16,8 @@ from telethon import Button, TelegramClient, errors, events, functions, types, u
 
 from .formatting import _esc
 from .login import _describe_code_delivery, build_code_keypad_buttons, qr_png
-from .voip_media import RingbackToneGenerator, ffmpeg_supports_libx264
+from .voip_media import RingbackToneGenerator, VoipCallSession, ffmpeg_supports_libx264
+from .wechat import WeChatError
 
 log = logging.getLogger("bridge.voip")
 
@@ -25,6 +26,30 @@ _PROFILE_MIN_INTERVAL_SECONDS = 20.0
 _PROFILE_RPC_TIMEOUT_SECONDS = 2.5
 _TEST_RING_TIMEOUT_SECONDS = 15.0
 _TEST_TONE_PLAY_SECONDS = 6.0
+VOIP_MAX_INVITEES = 100
+
+VOIP_CALL_ERRORS = {
+    "offer_expired": "来电已结束或已过期",
+    "stale": "来电状态已变化，请重试",
+    "already_claimed": "来电已被其他设备接听",
+    "not_owner": "通话已被其他设备接管",
+    "busy": "当前有其他未结束的通话",
+    "forbidden": "API Token 缺少 calls 权限",
+    "unsupported": "当前 agent-wechat 不支持该操作",
+    "media_not_ready": "通话音频尚未就绪",
+    "capacity": "agent-wechat 通话容量已满",
+    "outcome_unknown": "操作结果未确认，请在手机上查看",
+    "invalid_request": "请求无效",
+    "closed": "通话连接已关闭",
+}
+
+
+class VoipCallError(Exception):
+    """User-facing error raised when a VoIP call signaling action fails."""
+
+
+def _voip_err_text(code: str | None, default: str) -> str:
+    return VOIP_CALL_ERRORS.get(code or "", f"{default}（{code or 'error'}）")
 
 
 def _retain_voip_tl_requests_for_slim_telethon() -> tuple[Any, ...]:
@@ -138,6 +163,8 @@ class VoipMixin:
 
         # Active single-line P2P call context between voip_user and owner_id
         self._active_voip_call: dict[str, Any] | None = None
+        self._voip_ready_holds: int = 0
+        self._voip_sessions: dict[str, VoipCallSession] = {}
 
     # ------------------------------------------------------------------ capability & readiness
     def _get_ntg_module(self) -> Any | None:
@@ -262,6 +289,10 @@ class VoipMixin:
         self._cancel_voip_qr_task()
         if self._active_voip_call is not None:
             await self._teardown_active_voip_call(discard_tg=True, reason="shutdown")
+        for sess in list(self._voip_sessions.values()):
+            with contextlib.suppress(Exception):
+                await sess.close()
+        self._voip_sessions.clear()
         if self._voip_run_task is not None and not self._voip_run_task.done():
             if self._voip_run_task is not asyncio.current_task():
                 self._voip_run_task.cancel()
@@ -1310,3 +1341,922 @@ class VoipMixin:
                         connection_id=0,
                     )
                 )
+
+    # ------------------------------------------------------------------ WeChat <-> VoIP Call Signaling & Media Bridge
+    def has_voip_session(self, call_id: str) -> bool:
+        sess = self._voip_sessions.get(call_id)
+        return sess is not None and not sess.closed
+
+    def _has_call_readiness_hold(self) -> bool:
+        if getattr(self, "_reject_ready_holds", 0) > 0 or self._voip_ready_holds > 0:
+            return True
+        if any(s.readied and not s.closed for s in self._voip_sessions.values()):
+            return True
+        web = getattr(self, "web_app", None)
+        if web is not None:
+            if getattr(web, "_ready_holds", 0) > 0:
+                return True
+            if any(s.readied and not s.closed for s in web.sessions.values()):
+                return True
+        return False
+
+    async def _withdraw_call_readiness(self) -> None:
+        if self._has_call_readiness_hold():
+            return
+        sock = getattr(self, "_calls_sock", None)
+        if sock is None or sock.closed:
+            return
+        with contextlib.suppress(Exception):
+            await sock.command({"type": "call.ready", "ready": False, "format": self._calls_audio_format})
+
+    def voip_can_video_1v1(self) -> bool:
+        return self._effective_voip_video_codec() != "off" and bool(self._calls_caps.get("directVideo"))
+
+    def voip_can_answer(self, entry: dict) -> bool:
+        if entry.get("kind") != "direct" or not self._calls_caps.get("directAudio"):
+            return False
+        if entry.get("call_type", "voice") == "video":
+            if self.cfg.bridge.voip_video_codec == "off":
+                return False
+            return bool(self._calls_caps.get("directVideo"))
+        return True
+
+    def voip_can_join(self, inv: dict) -> bool:
+        if inv.get("call_type") == "video":
+            return False
+        return bool(self._calls_caps.get("conferenceJoin") and self._calls_caps.get("conferenceAudio"))
+
+    def voip_can_dial(self, conference: bool = False, *, video: bool = False) -> bool:
+        if conference:
+            if video:
+                return False
+            return bool(self._calls_caps.get("conferenceCreate") and self._calls_caps.get("conferenceAudio"))
+        ok = bool(self._calls_caps.get("directAudio"))
+        return ok and (not video or self.voip_can_video_1v1())
+
+    def voip_can_invite(self, entry: dict) -> bool:
+        return (
+            entry.get("kind") == "conference"
+            and entry.get("direction") == "outgoing"
+            and entry.get("stage") == "connected"
+            and not entry.get("terminal")
+            and self.has_voip_session(entry["call_id"])
+            and bool(self._calls_caps.get("conferenceInvite"))
+        )
+
+    def _voip_ready_video_caps(self) -> dict:
+        eff = self._effective_voip_video_codec()
+        hc = self._calls_video_caps or {}
+
+        def _clamp(val: Any, lo: int, hi: int, default: int) -> int:
+            try:
+                return max(lo, min(hi, int(val)))
+            except (TypeError, ValueError):
+                return default
+
+        if eff == "h264":
+            send_codecs = ["h264", "jpeg"]
+            rx_codecs = (
+                ["h265", "h264", "jpeg"]
+                if getattr(self.cfg.bridge, "call_hevc_receive", False)
+                else ["h264", "jpeg"]
+            )
+            max_w = _clamp(hc.get("maxWidth"), 64, 1280, 1280)
+            max_h = _clamp(hc.get("maxHeight"), 64, 720, 720)
+            max_fps = _clamp(hc.get("maxFps"), 5, 20, 20)
+        else:
+            send_codecs = ["jpeg"]
+            rx_codecs = ["jpeg"]
+            max_w = _clamp(hc.get("maxWidth"), 64, 640, 640)
+            max_h = _clamp(hc.get("maxHeight"), 64, 480, 480)
+            max_fps = _clamp(hc.get("maxFps"), 5, 15, 15)
+        return {
+            "sendCodecs": send_codecs,
+            "receiveCodecs": rx_codecs,
+            "maxWidth": max_w,
+            "maxHeight": max_h,
+            "maxFps": max_fps,
+        }
+
+    def _voip_ntg_video_dims(self) -> tuple[int, int, int]:
+        if self._effective_voip_video_codec() == "h264":
+            return 720, 1280, 20
+        return 480, 640, 15
+
+    async def _configure_ntg_call_streams(
+        self, ntg_mod: Any, ntg: Any, uid: int, *, is_video: bool
+    ) -> tuple[int, int, int]:
+        afmt = getattr(self, "_calls_audio_format", None) or {}
+        rate = int(afmt.get("sampleRate") or 16000)
+        mic_desc = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
+        spk_desc = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
+        vw, vh, vfps = self._voip_ntg_video_dims()
+        if is_video:
+            cam_cap = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
+            cam_play = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
+        else:
+            cam_cap = None
+            cam_play = None
+        await ntg.set_stream_sources(
+            uid,
+            ntg_mod.StreamMode.CAPTURE,
+            ntg_mod.MediaDescription(microphone=mic_desc, camera=cam_cap),
+        )
+        await ntg.set_stream_sources(
+            uid,
+            ntg_mod.StreamMode.PLAYBACK,
+            ntg_mod.MediaDescription(speaker=spk_desc, camera=cam_play),
+        )
+        return vw, vh, vfps
+
+    async def _voip_wx_command(self, payload: dict) -> dict:
+        sock = getattr(self, "_calls_sock", None)
+        if sock is None or sock.closed:
+            raise VoipCallError("通话信令未连接，请稍后重试")
+        try:
+            return await sock.command(payload)
+        except (OSError, WeChatError, asyncio.TimeoutError) as e:
+            raise VoipCallError(f"通话指令发送失败：{e}") from None
+
+    async def _voip_wx_ready(self, scope: dict, *, video: dict | None = None) -> dict:
+        cmd: dict[str, Any] = {
+            "type": "call.ready",
+            "ready": True,
+            "format": self._calls_audio_format,
+            "scope": scope,
+        }
+        if video is not None:
+            cmd["video"] = video
+        return await self._voip_wx_command(cmd)
+
+    def maybe_start_voip_for_offer(self, entry: dict) -> None:
+        if (
+            not self.voip_ready
+            or not self.owner_id
+            or self._active_voip_call is not None
+            or entry.get("terminal")
+            or entry.get("stage") not in ("pending", "offered")
+            or entry.get("claimed_by") is not None
+            or not self.voip_can_answer(entry)
+        ):
+            return
+        is_video = entry.get("call_type") == "video" and self.voip_can_video_1v1()
+        ctx: dict[str, Any] = {
+            "mode": "incoming_offer",
+            "user_id": int(self.owner_id),
+            "wx_call_id": entry["call_id"],
+            "entry": entry,
+            "video": is_video,
+            "accepted": False,
+            "started_at": time.monotonic(),
+            "tasks": set(),
+        }
+        self._active_voip_call = ctx
+        first = f"📹 {entry['caller_name']}" if is_video else f"📞 {entry['caller_name']}"
+        last = "微信视频来电" if is_video else "微信来电"
+        t = self._spawn_bg(self._ring_owner_for_ctx(ctx, first_name=first, last_name=last))
+        ctx["tasks"].add(t)
+
+    def maybe_start_voip_for_conf_invite(self, inv: dict) -> None:
+        if (
+            not self.voip_ready
+            or not self.owner_id
+            or self._active_voip_call is not None
+            or not inv.get("live")
+            or inv.get("joined_call")
+            or inv.get("claimed_by") is not None
+            or not self.voip_can_join(inv)
+        ):
+            return
+        ctx: dict[str, Any] = {
+            "mode": "incoming_invite",
+            "user_id": int(self.owner_id),
+            "invitation_id": inv["invitation_id"],
+            "invite": inv,
+            "video": False,
+            "accepted": False,
+            "started_at": time.monotonic(),
+            "tasks": set(),
+        }
+        self._active_voip_call = ctx
+        t = self._spawn_bg(
+            self._ring_owner_for_ctx(
+                ctx,
+                first_name=f"📞 {inv.get('group_name') or '微信群通话'}",
+                last_name=f"{inv.get('caller_name') or '群成员'} 发起",
+            )
+        )
+        ctx["tasks"].add(t)
+
+    async def on_voip_dial_callback(self, event, payload: str) -> None:
+        if event.sender_id != self.owner_id:
+            await event.answer("只有桥接账号本人可以操作", alert=True)
+            return
+        dial_id, _, mode_s = payload.partition(":")
+        req = self._dial_requests.get(dial_id)
+        if req is None or not req.get("live") or req.get("call_id"):
+            await event.answer("呼叫已开始或已结束")
+            return
+        if req.get("dialing"):
+            await event.answer("正在发起呼叫…")
+            return
+        if not self.voip_ready or not self.owner_id:
+            await event.answer("原生 VoIP 话务小号尚未就绪，请先在机器人私聊发送 /voip 检查", alert=True)
+            return
+        if self._active_voip_call is not None:
+            await event.answer("当前已有正在进行的原生通话，请挂断后再试", alert=True)
+            return
+        conf = req.get("kind") == "conference"
+        is_video = mode_s == "video" and not conf
+        if not self.voip_can_dial(conf, video=is_video):
+            await event.answer("当前 agent-wechat 或编码环境不支持该呼叫类型", alert=True)
+            return
+        if conf:
+            selected = list(req.get("selected") or ())
+            if not selected:
+                await event.answer("请先勾选要邀请的群成员", alert=True)
+                return
+            if len(selected) > VOIP_MAX_INVITEES:
+                await event.answer(f"一次最多邀请 {VOIP_MAX_INVITEES} 人", alert=True)
+                return
+
+        ctx: dict[str, Any] = {
+            "mode": "outgoing_dial",
+            "user_id": int(self.owner_id),
+            "dial_id": dial_id,
+            "dial_req": req,
+            "video": is_video,
+            "accepted": False,
+            "started_at": time.monotonic(),
+            "tasks": set(),
+        }
+        self._active_voip_call = ctx
+        req["dialing"] = True
+        req["voip_callback_ringing"] = True
+        req["call_type"] = "video" if is_video else "voice"
+        req["status_text"] = "🔔 正在回拨你的 Telegram，接听后立即拨出…"
+        await event.answer("正在回拨你的 Telegram，请接听…")
+        await self._sync_dial_msg(req)
+        t = self._spawn_bg(
+            self._ring_owner_for_ctx(
+                ctx,
+                first_name=f"📞 呼叫 {req.get('name') or req.get('contact_id') or ''}",
+                last_name="微信呼出",
+            )
+        )
+        ctx["tasks"].add(t)
+
+    async def _ring_owner_for_ctx(self, ctx: dict[str, Any], *, first_name: str, last_name: str) -> None:
+        uid = int(ctx["user_id"])
+        is_video = bool(ctx.get("video"))
+        created_ntg = False
+        try:
+            await self.update_voip_profile(first_name, last_name)
+            if self._active_voip_call is not ctx or self._voip_owner_peer is None:
+                return
+            ntg_mod, ntg = self._ensure_ntg()
+            await ntg.create_p2p_call(uid)
+            created_ntg = True
+            vw, vh, vfps = await self._configure_ntg_call_streams(ntg_mod, ntg, uid, is_video=is_video)
+            ctx["tg_video_dims"] = (vw, vh, vfps)
+            dh_cfg = await self._get_voip_dh_config(ntg_mod)
+            g_a_hash = await ntg.init_exchange(uid, dh_cfg, None)
+            protocol = self._build_phone_protocol(ntg)
+            ctx["protocol"] = protocol
+            if self._active_voip_call is not ctx:
+                with contextlib.suppress(Exception):
+                    await ntg.stop(uid)
+                return
+            res = await self.voip_user(
+                functions.phone.RequestCallRequest(
+                    user_id=self._voip_owner_peer,
+                    random_id=random.randint(-2**31, 2**31 - 1),
+                    g_a_hash=g_a_hash,
+                    protocol=protocol,
+                    video=is_video,
+                )
+            )
+            pcall = getattr(res, "phone_call", res)
+            cid = getattr(pcall, "id", None)
+            chash = getattr(pcall, "access_hash", None)
+            if self._active_voip_call is not ctx:
+                with contextlib.suppress(Exception):
+                    await ntg.stop(uid)
+                if cid is not None and chash is not None:
+                    with contextlib.suppress(Exception):
+                        await self.voip_user(
+                            functions.phone.DiscardCallRequest(
+                                peer=types.InputPhoneCall(id=int(cid), access_hash=int(chash)),
+                                duration=0,
+                                reason=types.PhoneCallDiscardReasonHangup(),
+                                connection_id=0,
+                            )
+                        )
+                return
+            ctx["tg_call_id"] = cid
+            ctx["tg_access_hash"] = chash
+        except asyncio.CancelledError:
+            if created_ntg and self._ntg is not None:
+                with contextlib.suppress(Exception):
+                    await self._ntg.stop(uid)
+            raise
+        except Exception as e:
+            log.warning("Could not start Telegram P2P VoIP ring (%s): %s", ctx.get("mode"), e)
+            if created_ntg and self._ntg is not None:
+                with contextlib.suppress(Exception):
+                    await self._ntg.stop(uid)
+            if self._active_voip_call is ctx:
+                self._active_voip_call = None
+            if ctx.get("mode") == "outgoing_dial":
+                req = ctx.get("dial_req")
+                if isinstance(req, dict):
+                    req["dialing"] = False
+                    req["voip_callback_ringing"] = False
+                    if req.get("live"):
+                        req["status_text"] = f"⚠️ 原生回拨失败：{_esc(str(e))}"
+                        await self._sync_dial_msg(req)
+
+    async def _confirm_and_connect_tg_p2p(self, ctx: dict[str, Any], pcall: Any) -> None:
+        ntg_mod, ntg = self._ensure_ntg()
+        uid = int(ctx["user_id"])
+        peer = types.InputPhoneCall(id=int(ctx["tg_call_id"]), access_hash=int(ctx["tg_access_hash"]))
+        auth = await ntg.exchange_keys(uid, bytes(pcall.g_b), 0)
+        g_a = bytes(getattr(auth, "g_a_or_b", None) or getattr(auth, "ga_or_b", b""))
+        confirmed = await self.voip_user(
+            functions.phone.ConfirmCallRequest(
+                peer=peer,
+                g_a=g_a,
+                key_fingerprint=int(auth.key_fingerprint),
+                protocol=ctx["protocol"],
+            )
+        )
+        inner = getattr(confirmed, "phone_call", confirmed)
+        servers = _rtc_servers_from_connections(ntg_mod, getattr(inner, "connections", None))
+        versions = list(getattr(getattr(inner, "protocol", None), "library_versions", None) or ["8.0.0"])
+        p2p_ok = bool(getattr(inner, "p2p_allowed", True))
+        await ntg.connect_p2p(uid, servers, versions, p2p_ok, None)
+        ctx["p2p_connected"] = True
+
+    async def _exchange_and_connect_reverse_tg_p2p(self, ctx: dict[str, Any], pcall: Any) -> None:
+        ntg_mod, ntg = self._ensure_ntg()
+        uid = int(ctx["user_id"])
+        await ntg.exchange_keys(uid, bytes(pcall.g_a_or_b), int(pcall.key_fingerprint))
+        servers = _rtc_servers_from_connections(ntg_mod, getattr(pcall, "connections", None))
+        versions = list(getattr(getattr(pcall, "protocol", None), "library_versions", None) or ["8.0.0"])
+        p2p_ok = bool(getattr(pcall, "p2p_allowed", True))
+        await ntg.connect_p2p(uid, servers, versions, p2p_ok, None)
+        ctx["p2p_connected"] = True
+
+    async def _claim_wechat_for_voip_ctx(self, ctx: dict[str, Any]) -> tuple[dict, str, bool]:
+        mode = ctx.get("mode")
+        is_video = bool(ctx.get("video"))
+        ready_video = self._voip_ready_video_caps() if is_video else None
+
+        if mode == "incoming_offer":
+            entry: dict = ctx["entry"]
+            readied = False
+            try:
+                call_id = entry["call_id"]
+                if entry["stage"] == "pending":
+                    entry["offered_event"].clear()
+                    res = await self._voip_wx_ready(
+                        {"kind": "offer", "callId": call_id, "expectedRevision": entry["revision"]},
+                        video=ready_video,
+                    )
+                    if res.get("status") != "error":
+                        readied = True
+                    else:
+                        code = res.get("code")
+                        if code == "offer_expired" and entry["stage"] == "pending" and not entry["terminal"]:
+                            with contextlib.suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(entry["offered_event"].wait(), timeout=2.0)
+                        if not (entry["stage"] == "offered" or entry["terminal"]):
+                            raise VoipCallError(_voip_err_text(code, "接听失败"))
+                    if entry["stage"] == "pending" and not entry["terminal"]:
+                        try:
+                            await asyncio.wait_for(entry["offered_event"].wait(), timeout=10.0)
+                        except asyncio.TimeoutError:
+                            raise VoipCallError("等待来电就绪超时") from None
+                    if not readied and ready_video is not None and entry["stage"] == "offered" and not entry["terminal"]:
+                        res = await self._voip_wx_ready({"kind": "all"}, video=ready_video)
+                        if res.get("status") != "error":
+                            readied = True
+                elif ready_video is not None:
+                    res = await self._voip_wx_ready({"kind": "all"}, video=ready_video)
+                    if res.get("status") != "error":
+                        readied = True
+
+                if entry["terminal"] or entry["stage"] != "offered":
+                    raise VoipCallError("来电已结束或已在其他设备处理")
+
+                def _ans_cmd() -> dict[str, Any]:
+                    cmd: dict[str, Any] = {
+                        "type": "call.answer",
+                        "callId": call_id,
+                        "expectedRevision": entry["revision"],
+                    }
+                    if entry.get("call_type") == "video":
+                        cmd["cameraEnabled"] = is_video
+                    return cmd
+
+                res = await self._voip_wx_command(_ans_cmd())
+                if res.get("status") == "error" and res.get("code") == "media_not_ready" and not readied:
+                    await self._voip_wx_ready({"kind": "all"}, video=ready_video)
+                    readied = True
+                    res = await self._voip_wx_command(_ans_cmd())
+                if res.get("status") == "error" and res.get("code") == "stale" and entry["stage"] == "offered":
+                    res = await self._voip_wx_command(_ans_cmd())
+                if res.get("status") not in ("accepted", "replayed"):
+                    code = res.get("code")
+                    if code in ("offer_expired", "already_claimed", "not_owner") and not entry["terminal"]:
+                        entry["terminal"] = True
+                        entry["stage"] = "ended"
+                        entry["status_text"] = f"⚪ {_voip_err_text(code, '接听失败')}"
+                        await self._sync_call_msg(entry)
+                    raise VoipCallError(_voip_err_text(code, "接听失败"))
+                owner_token = res.get("ownerToken")
+                if not owner_token:
+                    raise VoipCallError("agent-wechat 未返回通话凭证")
+                entry["claimed_by"] = "voip"
+                entry["answered_by_tg"] = True
+                entry["answered_by_voip"] = True
+                entry["status_text"] = "🟡 正在接通…"
+                if entry["stage"] == "offered":
+                    entry["stage"] = "connecting"
+                ctx["wx_readied"] = readied
+                return entry, owner_token, readied
+            except BaseException:
+                if entry.get("claimed_by") == "voip" and not entry.get("answered_by_voip"):
+                    entry["claimed_by"] = None
+                ctx["wx_readied"] = readied
+                raise
+            finally:
+                entry["answering"] = False
+
+        if mode == "incoming_invite":
+            inv: dict = ctx["invite"]
+            readied = False
+            try:
+                res = await self._voip_wx_ready({"kind": "outgoing"})
+                if res.get("status") == "error":
+                    raise VoipCallError(_voip_err_text(res.get("code"), "加入失败"))
+                readied = True
+                res = await self._voip_wx_command(
+                    {
+                        "type": "call.join",
+                        "invitationId": inv["invitation_id"],
+                        "invitationRevision": inv.get("revision", 0),
+                        "cameraEnabled": False,
+                    }
+                )
+                if res.get("status") not in ("accepted", "replayed") or not res.get("callId"):
+                    raise VoipCallError(_voip_err_text(res.get("code"), "加入失败"))
+                owner_token = res.get("ownerToken")
+                if not owner_token:
+                    raise VoipCallError("agent-wechat 未返回通话凭证")
+                call_id = res["callId"]
+                entry = self._new_call_entry(
+                    call_id,
+                    kind="conference",
+                    call_type="voice",
+                    caller_id=inv.get("caller_id") or "",
+                    caller_name=inv.get("caller_name") or "",
+                    thread_id=inv.get("group_id") or "",
+                    stage="connecting",
+                    revision=0,
+                )
+                entry.update(
+                    chat_id=inv.get("chat_id"),
+                    msg_id=inv.get("msg_id"),
+                    claimed_by="voip",
+                    answered_by_tg=True,
+                    answered_by_voip=True,
+                    status_text="🟡 正在加入…",
+                )
+                if self.web_app is not None and inv.get("web_token"):
+                    tok = inv["web_token"]
+                    entry["web_token"] = tok
+                    self.web_app.tokens[tok] = ("call", call_id)
+                inv["claimed_by"] = "voip"
+                inv["joined_call"] = call_id
+                ctx["wx_call_id"] = call_id
+                ctx["entry"] = entry
+                ctx["wx_readied"] = readied
+                return entry, owner_token, readied
+            except BaseException:
+                if inv.get("claimed_by") == "voip" and not inv.get("joined_call"):
+                    inv["claimed_by"] = None
+                ctx["wx_readied"] = readied
+                raise
+            finally:
+                inv["joining"] = False
+
+        if mode == "outgoing_dial":
+            req: dict = ctx["dial_req"]
+            conf = req.get("kind") == "conference"
+            ctype = "video" if is_video else "voice"
+            invitees = list(req.get("selected") or ()) if conf else []
+            target = (
+                {"kind": "conference", "groupId": req["thread_id"], "invitees": invitees}
+                if conf
+                else {"kind": "direct", "contactId": req["contact_id"]}
+            )
+            readied = False
+            try:
+                res = await self._voip_wx_ready({"kind": "outgoing"}, video=ready_video)
+                if res.get("status") == "error":
+                    raise VoipCallError(_voip_err_text(res.get("code"), "呼叫失败"))
+                readied = True
+                dial_cmd: dict[str, Any] = {"type": "call.dial", "callType": ctype, "target": target}
+                if is_video:
+                    dial_cmd["cameraEnabled"] = True
+                res = await self._voip_wx_command(dial_cmd)
+                if res.get("status") not in ("accepted", "replayed") or not res.get("callId"):
+                    raise VoipCallError(_voip_err_text(res.get("code"), "呼叫失败"))
+                owner_token = res.get("ownerToken")
+                if not owner_token:
+                    raise VoipCallError("agent-wechat 未返回通话凭证")
+                call_id = res["callId"]
+                entry = self._new_call_entry(
+                    call_id,
+                    kind="conference" if conf else "direct",
+                    call_type=ctype,
+                    caller_id=req["contact_id"],
+                    caller_name=req.get("name") or req["contact_id"],
+                    thread_id=req["thread_id"],
+                    stage="dialing",
+                    revision=0,
+                )
+                entry.update(
+                    direction="outgoing",
+                    chat_id=req.get("chat_id"),
+                    msg_id=req.get("msg_id"),
+                    cmd_msg_id=req.get("cmd_msg_id"),
+                    bot_cmd_msg_id=req.get("bot_cmd_msg_id"),
+                    claimed_by="voip",
+                    answered_by_tg=True,
+                    answered_by_voip=True,
+                    status_text="📞 正在发起群通话…" if conf else "📞 正在呼叫…",
+                )
+                if conf:
+                    names = req.get("names") or {}
+                    entry["invitees"] = {cid: names.get(cid) or cid for cid in invitees}
+                    entry["dial_request_id"] = res.get("requestId") or ""
+                if self.web_app is not None:
+                    for key in ("web_token", "video_web_token"):
+                        if tok := req.get(key):
+                            entry.setdefault("web_token", tok)
+                            self.web_app.tokens[tok] = ("call", call_id)
+                req["claimed_by"] = "voip"
+                req["call_id"] = call_id
+                self._finish_dial_request(req)
+                ctx["wx_call_id"] = call_id
+                ctx["entry"] = entry
+                ctx["wx_readied"] = readied
+                return entry, owner_token, readied
+            except BaseException:
+                ctx["wx_readied"] = readied
+                raise
+            finally:
+                req["dialing"] = False
+                req["voip_callback_ringing"] = False
+
+        raise VoipCallError(f"Unknown VoIP call mode: {mode}")
+
+    def _start_voip_media_session(
+        self, ctx: dict[str, Any], entry: dict, owner_token: str, readied: bool
+    ) -> VoipCallSession:
+        ntg_mod, ntg = self._ensure_ntg()
+        vw, vh, vfps = ctx.get("tg_video_dims") or self._voip_ntg_video_dims()
+        sess = VoipCallSession(
+            self,
+            entry,
+            owner_token,
+            readied,
+            user_id=int(ctx["user_id"]),
+            ntg_mod=ntg_mod,
+            ntg=ntg,
+            is_video=bool(ctx.get("video")),
+            video_codec=self._effective_voip_video_codec(),
+            tg_video_width=vw,
+            tg_video_height=vh,
+            tg_video_fps=vfps,
+        )
+        self._voip_sessions[entry["call_id"]] = sess
+        ctx["media_session"] = sess
+        ctx["wx_call_id"] = entry["call_id"]
+        sess.task = self._spawn_bg(sess.run())
+        return sess
+
+    async def _finalize_parallel_voip_handshake(
+        self, ctx: dict[str, Any], tg_coro, wx_coro
+    ) -> None:
+        self._voip_ready_holds += 1
+        session_started = False
+        try:
+            tg_res, wx_res = await asyncio.gather(tg_coro, wx_coro, return_exceptions=True)
+            wx_ok = not isinstance(wx_res, BaseException)
+            tg_ok = not isinstance(tg_res, BaseException)
+            if not (tg_ok and wx_ok) or self._active_voip_call is not ctx:
+                if wx_ok:
+                    entry, _, _ = wx_res
+                    with contextlib.suppress(Exception):
+                        await self._voip_send_end_call(entry)
+                elif isinstance(wx_res, Exception):
+                    log.warning("WeChat call claim for VoIP failed: %s", wx_res)
+                    if ctx.get("mode") == "outgoing_dial" and isinstance(ctx.get("dial_req"), dict):
+                        req = ctx["dial_req"]
+                        if req.get("live"):
+                            await self._close_dial_request(req, f"⚠️ {_esc(str(wx_res))}")
+                if isinstance(tg_res, Exception):
+                    log.warning("Telegram P2P VoIP confirm failed: %s", tg_res)
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+                return
+            entry, owner_token, readied = wx_res
+            self._start_voip_media_session(ctx, entry, owner_token, readied)
+            session_started = True
+        finally:
+            self._voip_ready_holds = max(0, self._voip_ready_holds - 1)
+            if ctx.get("wx_readied") and not session_started:
+                await self._withdraw_call_readiness()
+
+        await self._replay_orphan_call_state(entry["call_id"])
+        await self._sync_call_msg(entry)
+
+    async def _on_wx_voip_accepted(self, ctx: dict[str, Any], pcall: Any) -> None:
+        mode = ctx.get("mode")
+        if mode == "incoming_offer":
+            entry = ctx["entry"]
+            if (
+                entry.get("terminal")
+                or entry.get("stage") not in ("pending", "offered")
+                or entry.get("claimed_by") not in (None, "voip")
+                or entry.get("answering")
+                or entry.get("rejecting")
+            ):
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+                return
+            entry["claimed_by"] = "voip"
+            entry["answering"] = True
+        elif mode == "incoming_invite":
+            inv = ctx["invite"]
+            if (
+                not inv.get("live")
+                or inv.get("joined_call")
+                or inv.get("claimed_by") not in (None, "voip")
+                or inv.get("joining")
+            ):
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+                return
+            inv["claimed_by"] = "voip"
+            inv["joining"] = True
+        elif mode == "outgoing_dial":
+            req = ctx["dial_req"]
+            if not req.get("live") or req.get("call_id"):
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+                return
+            req["voip_callback_ringing"] = False
+            req["claimed_by"] = "voip"
+        else:
+            await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+            return
+
+        await self._finalize_parallel_voip_handshake(
+            ctx,
+            self._confirm_and_connect_tg_p2p(ctx, pcall),
+            self._claim_wechat_for_voip_ctx(ctx),
+        )
+
+    async def _on_wx_voip_discarded(
+        self, ctx: dict[str, Any], *, was_accepted: bool, reason_obj: Any
+    ) -> None:
+        mode = ctx.get("mode")
+        if not was_accepted:
+            is_missed = isinstance(reason_obj, types.PhoneCallDiscardReasonMissed)
+            if mode == "incoming_offer":
+                entry = ctx.get("entry")
+                if (
+                    isinstance(entry, dict)
+                    and not is_missed
+                    and not entry.get("terminal")
+                    and entry.get("stage") in ("pending", "offered")
+                    and entry.get("claimed_by") is None
+                    and not entry.get("rejecting")
+                    and not entry.get("answering")
+                ):
+                    await self._reject_call(entry)
+            elif mode == "outgoing_dial":
+                req = ctx.get("dial_req")
+                if isinstance(req, dict):
+                    req["dialing"] = False
+                    req["voip_callback_ringing"] = False
+                    if req.get("live") and not req.get("call_id"):
+                        await self._close_dial_request(req, "⚪ 已在 Telegram 取消呼叫")
+            return
+
+        entry = ctx.get("entry")
+        if isinstance(entry, dict) and not entry.get("terminal"):
+            await self.voip_hangup(entry, quiet=True)
+
+    @staticmethod
+    def _voip_ringing_out(entry: dict) -> bool:
+        return entry.get("direction") == "outgoing" and entry.get("stage") in ("dialing", "ringing")
+
+    async def _voip_send_end_call(self, entry: dict) -> dict:
+        cmd = "call.cancel" if self._voip_ringing_out(entry) else "call.hangup"
+        return await self._voip_wx_command(
+            {"type": cmd, "callId": entry["call_id"], "expectedRevision": entry["revision"]}
+        )
+
+    async def voip_hangup(self, entry: dict, *, quiet: bool = False, status: str | None = None) -> None:
+        cid = entry["call_id"]
+        active = self._active_voip_call
+        if active is not None and active.get("wx_call_id") == cid:
+            await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+        if sess := self._voip_sessions.get(cid):
+            await sess.close()
+        if entry.get("terminal"):
+            return
+        if status is None:
+            status = "📴 已在 Telegram 取消呼叫" if self._voip_ringing_out(entry) else "📴 已在 Telegram 挂断"
+        try:
+            res = await self._voip_send_end_call(entry)
+            if res.get("status") == "error" and res.get("code") == "stale" and not entry["terminal"]:
+                res = await self._voip_send_end_call(entry)
+        except VoipCallError:
+            if quiet:
+                return
+            raise
+        if res.get("status") in ("accepted", "replayed"):
+            if not entry["terminal"]:
+                entry["hungup_by_tg"] = True
+                entry["status_text"] = status
+            await self._sync_call_msg(entry)
+            return
+        if quiet:
+            log.info("VoIP hangup of %s failed: %s", cid, res.get("code"))
+            return
+        raise VoipCallError(_voip_err_text(res.get("code"), "挂断失败"))
+
+    async def voip_invite(self, entry: dict, contact_ids: list[str], names: dict[str, str]) -> None:
+        if not self.voip_can_invite(entry):
+            raise VoipCallError("群通话已结束，或当前 agent-wechat 不支持追加邀请")
+        if not contact_ids:
+            raise VoipCallError("还没有选择要邀请的群成员")
+        if len(contact_ids) > VOIP_MAX_INVITEES:
+            raise VoipCallError(f"一次最多邀请 {VOIP_MAX_INVITEES} 人")
+        res = await self._voip_wx_command(
+            {"type": "call.invite", "callId": entry["call_id"], "contactIds": contact_ids}
+        )
+        if res.get("status") not in ("accepted", "replayed"):
+            raise VoipCallError(_voip_err_text(res.get("code"), "agent-wechat 拒绝了邀请"))
+        invitees = entry.setdefault("invitees", {})
+        failed = entry.setdefault("invite_failed", {})
+        for cid in contact_ids:
+            invitees[cid] = names.get(cid) or invitees.get(cid) or cid
+            failed.pop(cid, None)
+        await self._sync_call_msg(entry)
+
+    async def on_wx_call_entry_changed_voip(self, entry: dict) -> None:
+        cid = entry["call_id"]
+        sess = self._voip_sessions.get(cid)
+        if sess is not None:
+            sess.changed.set()
+            if entry.get("terminal") and not sess.closed:
+                if entry.get("stage") == "ending":
+                    sess.schedule_ending_close()
+                    return
+                await sess.close()
+        ctx = self._active_voip_call
+        if ctx is not None and ctx.get("wx_call_id") == cid:
+            should_stop = (
+                (bool(entry.get("terminal")) and entry.get("stage") != "ending")
+                or entry.get("claimed_by") == "webapp"
+                or (not ctx.get("accepted") and entry.get("stage") not in ("pending", "offered"))
+            )
+            if should_stop:
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+
+    async def on_wx_conf_invite_changed_voip(self, inv: dict) -> None:
+        ctx = self._active_voip_call
+        if (
+            ctx is not None
+            and ctx.get("mode") == "incoming_invite"
+            and ctx.get("invitation_id") == inv.get("invitation_id")
+        ):
+            if (
+                (not inv.get("live") and not inv.get("joined_call"))
+                or inv.get("claimed_by") == "webapp"
+                or inv.get("call_type") == "video"
+            ):
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+
+    async def on_wx_track_event_voip(self, event: dict) -> None:
+        sess = self._voip_sessions.get(event.get("callId") or "")
+        if sess is not None and not sess.closed:
+            await sess.on_track_event(event)
+
+    # ------------------------------------------------------------------ Reverse incoming Telegram -> VoIP call
+    def _find_reverse_tg_target(self) -> tuple[str, dict] | None:
+        for entry in reversed(list(self._active_calls.values())):
+            if (
+                not entry.get("terminal")
+                and entry.get("kind") == "direct"
+                and entry.get("stage") in ("pending", "offered")
+                and entry.get("claimed_by") is None
+                and not entry.get("answering")
+                and not entry.get("rejecting")
+                and self.voip_can_answer(entry)
+            ):
+                return "incoming_offer", entry
+        for req in reversed(list(self._dial_requests.values())):
+            if (
+                req.get("live")
+                and not req.get("dialing")
+                and not req.get("call_id")
+                and not req.get("invite_call")
+            ):
+                conf = req.get("kind") == "conference"
+                if conf and not req.get("selected"):
+                    continue
+                if self.voip_can_dial(conf):
+                    return "outgoing_dial", req
+        return None
+
+    async def _bridge_reverse_tg_call(self, pcall: Any) -> bool:
+        if (
+            not self.voip_enabled
+            or not self._voip_ntg_available()
+            or self._calls_sock is None
+            or self._calls_sock.closed
+            or not self.owner_id
+        ):
+            return False
+        found = self._find_reverse_tg_target()
+        if found is None:
+            return False
+        tmode, target_obj = found
+        pcall_video = bool(getattr(pcall, "video", False))
+        if tmode == "incoming_offer":
+            is_video = pcall_video and target_obj.get("call_type") == "video" and self.voip_can_video_1v1()
+            target_obj["claimed_by"] = "voip"
+            target_obj["answering"] = True
+        else:
+            conf = target_obj.get("kind") == "conference"
+            is_video = pcall_video and not conf and self.voip_can_dial(False, video=True)
+            target_obj["claimed_by"] = "voip"
+            target_obj["dialing"] = True
+            target_obj["call_type"] = "video" if is_video else "voice"
+
+        uid = int(self.owner_id)
+        peer = types.InputPhoneCall(id=pcall.id, access_hash=pcall.access_hash)
+        ctx: dict[str, Any] = {
+            "mode": tmode,
+            "reverse_incoming": True,
+            "user_id": uid,
+            "tg_call_id": pcall.id,
+            "tg_access_hash": pcall.access_hash,
+            "video": is_video,
+            "accepted": True,
+            "p2p_connected": False,
+            "started_at": time.monotonic(),
+            "connected_at": time.monotonic(),
+            "tasks": set(),
+        }
+        if tmode == "incoming_offer":
+            ctx["entry"] = target_obj
+            ctx["wx_call_id"] = target_obj["call_id"]
+        else:
+            ctx["dial_req"] = target_obj
+            ctx["dial_id"] = target_obj["dial_id"]
+        self._active_voip_call = ctx
+
+        try:
+            ntg_mod, ntg = self._ensure_ntg()
+            await self.voip_user(functions.phone.ReceivedCallRequest(peer=peer))
+            await ntg.create_p2p_call(uid)
+            vw, vh, vfps = await self._configure_ntg_call_streams(ntg_mod, ntg, uid, is_video=is_video)
+            ctx["tg_video_dims"] = (vw, vh, vfps)
+            dh_cfg = await self._get_voip_dh_config(ntg_mod)
+            g_b = await ntg.init_exchange(uid, dh_cfg, bytes(pcall.g_a_hash))
+            protocol = self._build_phone_protocol(ntg)
+            ctx["protocol"] = protocol
+            await self.voip_user(functions.phone.AcceptCallRequest(peer=peer, g_b=g_b, protocol=protocol))
+            return True
+        except Exception as e:
+            log.warning("Could not accept reverse Telegram VoIP call: %s", e)
+            if tmode == "incoming_offer":
+                target_obj["answering"] = False
+                target_obj["claimed_by"] = None
+            else:
+                target_obj["dialing"] = False
+                target_obj["claimed_by"] = None
+            await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+            return True
+
+    async def _complete_reverse_tg_call(self, ctx: dict[str, Any], pcall: Any) -> None:
+        await self._finalize_parallel_voip_handshake(
+            ctx,
+            self._exchange_and_connect_reverse_tg_p2p(ctx, pcall),
+            self._claim_wechat_for_voip_ctx(ctx),
+        )

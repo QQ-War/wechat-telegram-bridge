@@ -958,6 +958,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if data.startswith(b"voip:"):
             await self.on_voip_callback(event, data[5:].decode("utf-8", errors="ignore"))
             return
+        if data.startswith(b"voipd:"):
+            await self.on_voip_dial_callback(event, data[6:].decode("utf-8", errors="ignore"))
+            return
         await event.answer()
 
     def _spawn_bg(self, coro) -> asyncio.Task:

@@ -1182,20 +1182,12 @@ class CallsWebMixin:
         return await self._command(cmd)
 
     async def withdraw_readiness(self) -> None:
-        if self._ready_holds > 0 or getattr(self.bridge, "_reject_ready_holds", 0) > 0:
-            return
-        if any(s.readied and not s.closed for s in self.sessions.values()):
-            return  # another live call still needs it
-        sock = self.bridge._calls_sock
-        if sock is None or sock.closed:
-            return
-        try:
-            await sock.command({"type": "call.ready", "ready": False, "format": self.bridge._calls_audio_format})
-        except Exception:
-            pass
+        await self.bridge._withdraw_call_readiness()
 
     async def answer(self, entry: dict, ws: web.WebSocketResponse | None, *,
                      video_caps: dict | None = None, camera_enabled: bool | None = None) -> None:
+        if entry.get("claimed_by") == "voip":
+            raise CallActionError("已在 Telegram 原生通话中接听")
         if entry.get("answering") or entry.get("rejecting") or self.has_session(entry["call_id"]):
             raise CallPending("正在处理中…")
         if entry["terminal"] or entry["stage"] not in ("pending", "offered"):
@@ -1277,6 +1269,7 @@ class CallsWebMixin:
             if not owner_token:
                 raise CallActionError("agent-wechat 未返回通话凭证，无法接管音频")
             claimed = True
+            entry["claimed_by"] = "webapp"
             entry["answered_by_tg"] = True
             entry["status_text"] = "🟡 正在接通…"
             if entry["stage"] == "offered":
@@ -1292,6 +1285,8 @@ class CallsWebMixin:
 
     async def join(self, inv: dict, ws: web.WebSocketResponse | None, *,
                    video_caps: dict | None = None, camera_enabled: bool | None = None) -> None:
+        if inv.get("claimed_by") == "voip":
+            raise CallActionError("已在 Telegram 原生通话中加入")
         if inv.get("joining") or inv.get("joined_call"):
             raise CallPending("正在加入中…")
         if not self.can_join():
@@ -1334,12 +1329,14 @@ class CallsWebMixin:
                 caller_name=inv.get("caller_name") or "", thread_id=inv.get("group_id") or "",
                 stage="connecting", revision=0,
             )
-            entry.update(chat_id=inv.get("chat_id"), msg_id=inv.get("msg_id"), answered_by_tg=True,
-                         status_text="🟡 正在加入…")
+            entry.update(chat_id=inv.get("chat_id"), msg_id=inv.get("msg_id"), claimed_by="webapp",
+                         answered_by_tg=True, status_text="🟡 正在加入…")
             token = self.token_for_invite(inv)
             entry["web_token"] = token
             self.tokens[token] = ("call", call_id)
+            inv["claimed_by"] = "webapp"
             inv["joined_call"] = call_id
+            await self.bridge.on_wx_conf_invite_changed_voip(inv)
             self._start_session(entry, owner_token, readied, ws, camera_enabled=want_cam,
                                 video_receive=ready_video is not None)
             await self.bridge._replay_orphan_call_state(call_id)
@@ -1354,6 +1351,8 @@ class CallsWebMixin:
                    call_type: str | None = None, video_caps: dict | None = None,
                    camera_enabled: bool | None = None) -> None:
         """Place the call a /call request asked for (one contact, or a group call)."""
+        if req.get("claimed_by") == "voip":
+            raise CallActionError("已在 Telegram 原生通话中发起")
         if req.get("dialing") or req.get("call_id"):
             raise CallPending("正在呼叫…")
         if not req.get("live"):
@@ -1414,7 +1413,8 @@ class CallsWebMixin:
             )
             entry.update(direction="outgoing", chat_id=req.get("chat_id"), msg_id=req.get("msg_id"),
                          cmd_msg_id=req.get("cmd_msg_id"), bot_cmd_msg_id=req.get("bot_cmd_msg_id"),
-                         answered_by_tg=True, status_text="📞 正在发起群通话…" if conf else "📞 正在呼叫…")
+                         claimed_by="webapp", answered_by_tg=True,
+                         status_text="📞 正在发起群通话…" if conf else "📞 正在呼叫…")
             if conf:
                 names = req.get("names") or {}
                 entry["invitees"] = {cid: names.get(cid) or cid for cid in invitees}
@@ -1670,11 +1670,18 @@ class CallsWebMixin:
         if kind == "invite":
             inv = self.bridge._conf_invites.get(ref)
             if inv is not None:
-                st.update(phase="invite", direction="incoming",
-                          title="微信群通话邀请" if self.can_video(True) else "微信群语音通话邀请",
-                          name=inv.get("group_name") or "", caller=inv.get("caller_name") or "",
-                          status=inv.get("status_text") or "🔔 邀请中…",
-                          joinable=self.can_join(), videoEnabled=self.can_video(True), group=True)
+                if inv.get("claimed_by") == "voip":
+                    st.update(phase="elsewhere", direction="incoming",
+                              title="微信群通话邀请" if self.can_video(True) else "微信群语音通话邀请",
+                              name=inv.get("group_name") or "", caller=inv.get("caller_name") or "",
+                              status="已在 Telegram 原生通话中加入",
+                              joinable=False, videoEnabled=self.can_video(True), group=True)
+                else:
+                    st.update(phase="invite", direction="incoming",
+                              title="微信群通话邀请" if self.can_video(True) else "微信群语音通话邀请",
+                              name=inv.get("group_name") or "", caller=inv.get("caller_name") or "",
+                              status=inv.get("status_text") or "🔔 邀请中…",
+                              joinable=self.can_join(), videoEnabled=self.can_video(True), group=True)
             return st
         entry = self.bridge._active_calls.get(ref) if kind == "call" else None
         if entry is None:
@@ -1726,6 +1733,8 @@ class CallsWebMixin:
                 videoSend=sess.video_send_state(), videoTracks=sess.video_tracks_state(),
                 videoCall=bool(is_video or sess.camera_enabled or sess.video_send_track is not None or sess.video_rx_tracks),
             )
+        elif entry.get("claimed_by") == "voip":
+            st.update(phase="elsewhere", answerable=False, status="已在 Telegram 原生通话中接听")
         elif entry["stage"] in ("pending", "offered"):
             st.update(phase="ringing", answerable=self.can_answer(entry))
         else:

@@ -67,6 +67,8 @@ _CALL_DURATION_RE = re.compile(
     re.IGNORECASE,
 )
 _CALL_BACKOFF_RESET_UPTIME = 5.0
+_MAX_INVITEES = 100
+_DIAL_REQUEST_TTL = 600.0
 _UNSET = object()
 _DEFER_CALL_CARD: ContextVar[bool] = ContextVar("bridge_defer_call_card", default=False)
 
@@ -129,6 +131,24 @@ def _webapp():
     """Lazily import bridge.webapp (and aiohttp) only when the Web App / Mini App is used."""
     from . import webapp
     return webapp
+
+
+def _dial_request_ttl() -> float:
+    import sys
+
+    mod = sys.modules.get("bridge.webapp.calls")
+    if mod is not None and hasattr(mod, "DIAL_REQUEST_TTL"):
+        return float(mod.DIAL_REQUEST_TTL)
+    return _DIAL_REQUEST_TTL
+
+
+def _max_invitees() -> int:
+    import sys
+
+    mod = sys.modules.get("bridge.webapp.calls")
+    if mod is not None and hasattr(mod, "MAX_INVITEES"):
+        return int(mod.MAX_INVITEES)
+    return _MAX_INVITEES
 
 
 class CallsMixin:
@@ -292,6 +312,7 @@ class CallsMixin:
         elif etype in ("track.added", "track.updated", "track.removed"):
             if self.web_app is not None:
                 await self.web_app.on_track_event(event)
+            await self.on_wx_track_event_voip(event)
         elif etype == "call.control":
             await self._on_call_control(event)
         elif etype == "call.peer_status":
@@ -391,9 +412,14 @@ class CallsMixin:
         if not entry["terminal"]:
             # One button per row: full-width buttons are much easier to hit on a phone.
             if entry["stage"] in ("pending", "offered"):
-                if web is not None and web.can_answer(entry):
+                if web is not None and web.can_answer(entry) and entry.get("claimed_by") != "voip":
                     rows.append([Button.url("📹 接听" if video else "📞 接听", web.link(web.token_for_call(entry)))])
                 rows.append([Button.inline("📵 拒接", f"callrej:{entry['token']}".encode())])
+            elif entry.get("answered_by_voip") and self.has_voip_session(entry["call_id"]):
+                if self.voip_can_invite(entry):
+                    rows.append([Button.inline("➕ 邀请更多人", f"callinv:{entry['token']}".encode())])
+                label = "📴 取消呼叫" if outgoing and entry["stage"] in ("dialing", "ringing") else "📴 挂断"
+                rows.append([Button.inline(label, f"callhup:{entry['token']}".encode())])
             elif web is not None and entry.get("answered_by_tg") and web.has_session(entry["call_id"]):
                 rows.append([Button.url("📹 通话界面" if video else "🎧 通话界面", web.link(web.token_for_call(entry)))])
                 if web.can_invite(entry):
@@ -627,6 +653,10 @@ class CallsMixin:
                 await self.web_app.on_entry_changed(entry)
             except Exception:
                 log.exception("Could not update the call page for %s", entry.get("call_id"))
+        try:
+            await self.on_wx_call_entry_changed_voip(entry)
+        except Exception:
+            log.exception("Could not update native VoIP state for %s", entry.get("call_id"))
         if entry["terminal"] and entry.get("direction") == "outgoing" and entry["kind"] == "conference":
             await self._close_call_invites(entry)
         if entry["terminal"] and not entry.get("terminal_at"):
@@ -676,7 +706,11 @@ class CallsMixin:
         if len(self._active_calls) <= 200:
             return
         for cid, entry in list(self._active_calls.items()):
-            if entry["terminal"] and not (self.web_app and self.web_app.has_session(cid)):
+            if (
+                entry["terminal"]
+                and not (self.web_app and self.web_app.has_session(cid))
+                and not self.has_voip_session(cid)
+            ):
                 self._active_calls.pop(cid, None)
                 self._call_tokens.pop(entry["token"], None)
             if len(self._active_calls) <= 150:
@@ -947,7 +981,9 @@ class CallsMixin:
             "rejected_by_tg": False,
             "rejecting": False,
             "answering": False,
+            "claimed_by": None,
             "answered_by_tg": False,
+            "answered_by_voip": False,
             "hungup_by_tg": False,
             "was_connected": False,
             "connected_at": None,
@@ -1007,6 +1043,7 @@ class CallsMixin:
             revision=offer.get("revision", 0),
             phase=offer.get("phase"),
         )
+        self.maybe_start_voip_for_offer(entry)
         if _DEFER_CALL_CARD.get():
             self._spawn_bg(self._deliver_call_card(entry, thread))
         else:
@@ -1092,9 +1129,14 @@ class CallsMixin:
             entry["stage"] = "connected"
             entry["was_connected"] = True
             entry["connected_at"] = entry.get("connected_at") or time.time()
-            entry["status_text"] = ("🟢 群通话中（Telegram 发起）" if group_out else
-                                    "🟢 通话中（Telegram 发起）" if outgoing else
-                                    "🟢 通话中（Telegram 接听）" if entry.get("answered_by_tg") else "🟢 通话中")
+            entry["status_text"] = (
+                "🟢 群通话中（Telegram 原生发起）" if (group_out and entry.get("answered_by_voip")) else
+                "🟢 群通话中（Telegram 发起）" if group_out else
+                "🟢 通话中（Telegram 原生发起）" if (outgoing and entry.get("answered_by_voip")) else
+                "🟢 通话中（Telegram 发起）" if outgoing else
+                "🟢 通话中（Telegram 原生接听）" if entry.get("answered_by_voip") else
+                "🟢 通话中（Telegram 接听）" if entry.get("answered_by_tg") else "🟢 通话中"
+            )
             entry["offered_event"].set()
         elif state in ("ending", "ended"):
             entry["stage"] = state
@@ -1161,6 +1203,7 @@ class CallsMixin:
             old["status_text"] = "⚪ 邀请已结束或已过期"
             if self.web_app is not None:
                 await self.web_app.on_invite_changed(old)
+            await self.on_wx_conf_invite_changed_voip(old)
             if not old.get("chat_id") or not old.get("msg_id"):
                 continue
             text, _ = self._render_invite(old)
@@ -1179,6 +1222,7 @@ class CallsMixin:
                 known["revision"] = inv.get("revision", known.get("revision", 0))
                 if inv.get("callType") in ("voice", "video"):
                     known["call_type"] = inv["callType"]
+                await self.on_wx_conf_invite_changed_voip(known)
                 continue
             if not group_id:
                 continue
@@ -1195,10 +1239,12 @@ class CallsMixin:
                 "caller_name": caller_name,
                 "status_text": "🔔 邀请中…",
                 "live": True,
+                "claimed_by": None,
                 "chat_id": None,
                 "msg_id": None,
             }
             self._conf_invites[inv_id] = entry
+            self.maybe_start_voip_for_conf_invite(entry)
             if _DEFER_CALL_CARD.get():
                 self._spawn_bg(self._deliver_conf_invite_card(inv_id, entry, thread))
             else:
@@ -1232,12 +1278,23 @@ class CallsMixin:
             return
         call_id = self._call_tokens.get(token)
         entry = self._active_calls.get(call_id) if call_id else None
-        if not entry or entry["terminal"] or self.web_app is None:
+        is_voip_call = bool(
+            entry and (entry.get("answered_by_voip") or self.has_voip_session(entry["call_id"]))
+        )
+        if not entry or entry["terminal"] or (not is_voip_call and self.web_app is None):
             await event.answer("通话已结束")
             if entry:
                 await self._sync_call_msg(entry)
             return
         await event.answer("正在挂断…")
+        if is_voip_call:
+            from .voip import VoipCallError
+
+            try:
+                await self.voip_hangup(entry)
+            except VoipCallError as e:
+                await self._report_call_reject_failure(entry, str(e))
+            return
         try:
             await self.web_app.hangup(entry)
         except _webapp().CallActionError as e:
@@ -1318,17 +1375,7 @@ class CallsMixin:
             if held:
                 self._reject_ready_holds = max(0, getattr(self, "_reject_ready_holds", 1) - 1)
             if readied and not sock.closed:
-                if self.web_app is not None:
-                    await self.web_app.withdraw_readiness()
-                elif getattr(self, "_reject_ready_holds", 0) == 0:
-                    try:
-                        await sock.command({
-                            "type": "call.ready",
-                            "ready": False,
-                            "format": self._calls_audio_format,
-                        })
-                    except Exception:
-                        pass
+                await self._withdraw_call_readiness()
 
     async def _finish_reject_error(self, entry: dict, code: str) -> None:
         reasons = {
@@ -1359,14 +1406,17 @@ class CallsMixin:
         conf = is_group_id(thread_id)
         if thread_id == "filehelper" or thread_id.startswith("gh_"):
             return "文件传输助手和公众号不能接听微信电话。"
-        if self.web_app is None:
-            return ("没有配置 Mini App 服务地址（<code>WEB_APP_URL</code>），无法在 Telegram 打微信电话。"
-                    "配置方法见 README「配置 Telegram Mini App 与网页服务」。")
+        has_web = self.web_app is not None
+        has_voip = self.voip_ready
+        if not has_web and not has_voip:
+            return ("没有配置 Mini App 服务地址（<code>WEB_APP_URL</code>），也未绑定原生 VoIP 话务小号（<code>/voip</code>），无法在 Telegram 打微信电话。"
+                    "配置方法见 README「配置 Telegram Mini App 与网页服务」或私聊机器人发送 <code>/voip</code>。")
         if not self.wx_ready:
             return "🔐 微信尚未登录，登录后再打电话。"
         if self._calls_sock is None or self._calls_sock.closed:
             return "通话信令未连接（agent-wechat 通话功能不可用或正在重连），请稍后重试。"
-        if not self.web_app.can_dial(conf):
+        can_dial = (has_web and self.web_app.can_dial(conf)) or (has_voip and self.voip_can_dial(conf))
+        if not can_dial:
             what = "群语音通话" if conf else "语音通话"
             return f"当前 agent-wechat 不支持发起微信{what}，请检查 daemon 版本或通话能力。"
         return ""
@@ -1377,15 +1427,22 @@ class CallsMixin:
         text = _card("📞 <b>微信语音通话</b>",
                      [f"呼叫：<b>{_esc(req['name'])}</b>", f"状态：{req['status_text']}"])
         web = self.web_app
-        if not req["live"] or web is None:
+        has_voip = self.voip_ready
+        if not req["live"] or (web is None and not has_voip):
             return text, None
-        if web.can_dial(False, video=True):
-            rows = [
-                [Button.url("📞 语音呼叫", web.link(web.token_for_dial(req, video=False)))],
-                [Button.url("📹 视频呼叫", web.link(web.token_for_dial(req, video=True)))],
-            ]
-        else:
-            rows = [[Button.url("📞 开始呼叫", web.link(web.token_for_dial(req)))]]
+        rows: list[list] = []
+        if has_voip and self.voip_can_dial(False, video=False):
+            rows.append([Button.inline("📞 原生语音呼叫", f"voipd:{req['dial_id']}:voice".encode())])
+            if self.voip_can_dial(False, video=True):
+                rows.append([Button.inline("📹 原生视频呼叫", f"voipd:{req['dial_id']}:video".encode())])
+        if web is not None:
+            if web.can_dial(False, video=True):
+                rows.append([Button.url("📞 语音呼叫", web.link(web.token_for_dial(req, video=False)))])
+                rows.append([Button.url("📹 视频呼叫", web.link(web.token_for_dial(req, video=True)))])
+            else:
+                rows.append([Button.url("📞 开始呼叫", web.link(web.token_for_dial(req)))])
+        if not rows:
+            return text, None
         rows.append([Button.inline("✖️ 取消", f"dialx:{req['dial_id']}".encode())])
         return text, rows
 
@@ -1408,7 +1465,8 @@ class CallsMixin:
         lines.append(f"状态：{req['status_text']}")
         text = _card(title, lines)
         web = self.web_app
-        if not req["live"] or web is None:
+        has_voip = self.voip_ready
+        if not req["live"] or (web is None and not has_voip and not inviting):
             return text, None
         did = req["dial_id"]
         members = req["members"]
@@ -1430,16 +1488,20 @@ class CallsMixin:
         rows.append([Button.inline("☑️ 全选", f"dialp:{did}:a".encode()),
                      Button.inline("🔄 清空", f"dialp:{did}:c".encode())])
         if selected and inviting:
-            # The call page already has the microphone: inviting is a plain command, no page needed.
+            # The call page / native VoIP session already has the microphone: inviting is a plain command.
             rows.append([Button.inline(f"➕ 发送邀请（{len(selected)} 人）", f"dialp:{did}:go".encode())])
         elif selected:
-            if web.can_dial(True, video=True):
-                rows.append([Button.url(f"📞 语音呼叫（{len(selected)} 人）",
-                                        web.link(web.token_for_dial(req, video=False)))])
-                rows.append([Button.url(f"📹 视频呼叫（{len(selected)} 人）",
-                                        web.link(web.token_for_dial(req, video=True)))])
-            else:
-                rows.append([Button.url(f"📞 开始呼叫（{len(selected)} 人）", web.link(web.token_for_dial(req)))])
+            if has_voip and self.voip_can_dial(True, video=False):
+                rows.append([Button.inline(f"📞 原生群语音呼叫（{len(selected)} 人）",
+                                           f"voipd:{did}:voice".encode())])
+            if web is not None:
+                if web.can_dial(True, video=True):
+                    rows.append([Button.url(f"📞 语音呼叫（{len(selected)} 人）",
+                                            web.link(web.token_for_dial(req, video=False)))])
+                    rows.append([Button.url(f"📹 视频呼叫（{len(selected)} 人）",
+                                            web.link(web.token_for_dial(req, video=True)))])
+                else:
+                    rows.append([Button.url(f"📞 开始呼叫（{len(selected)} 人）", web.link(web.token_for_dial(req)))])
         rows.append([Button.inline("✖️ 取消", f"dialx:{did}".encode())])
         return text, rows
 
@@ -1480,9 +1542,14 @@ class CallsMixin:
             "msg_id": None,
             "cmd_msg_id": cmd_msg_id if cmd_msg_id is not None else reply_to,
             "bot_cmd_msg_id": reply_to,
-            "status_text": "点击下方按钮，在通话页面授权设备后拨出",
+            "status_text": (
+                "点击下方按钮，话务小号将立即回拨你的 Telegram，接听即拨出"
+                if self.web_app is None
+                else "点击下方按钮，在通话页面授权设备后拨出"
+            ),
             "live": True,
             "dialing": False,
+            "claimed_by": None,
             "call_id": None,
             "expire_task": None,
         }
@@ -1502,7 +1569,7 @@ class CallsMixin:
                 await self.bot.send_message(chat_id, f"没有匹配「{_esc(query)}」的群成员", parse_mode="html",
                                             reply_to=reply_to)
                 return
-            picked = picked[:_webapp().MAX_INVITEES]
+            picked = picked[:_max_invitees()]
             ids = {m["id"] for m in picked}
             req.update(
                 members=picked + [m for m in members if m["id"] not in ids],  # matches first
@@ -1567,7 +1634,13 @@ class CallsMixin:
             return
         if req.get("invite_call"):
             entry = self._active_calls.get(req["invite_call"])
-            if entry is None or self.web_app is None or not self.web_app.can_invite(entry):
+            can_inv = bool(
+                entry and (
+                    (self.web_app is not None and self.web_app.can_invite(entry))
+                    or self.voip_can_invite(entry)
+                )
+            )
+            if not can_inv:
                 await event.answer("群通话已结束")
                 await self._close_dial_request(req, "⚪ 群通话已结束，无法再邀请")
                 return
@@ -1576,7 +1649,7 @@ class CallsMixin:
                 return
         selected: list[str] = req["selected"]
         members: list[dict] = req["members"]
-        limit = _webapp().MAX_INVITEES
+        limit = _max_invitees()
         note = None
         if op.startswith("t") and op[1:].isdigit() and int(op[1:]) < len(members):
             cid = members[int(op[1:])]["id"]
@@ -1606,7 +1679,7 @@ class CallsMixin:
         await self._sync_dial_msg(req)
 
     async def _expire_dial(self, req: dict) -> None:
-        await asyncio.sleep(_webapp().calls.DIAL_REQUEST_TTL)
+        await asyncio.sleep(_dial_request_ttl())
         while req.get("dialing"):
             await asyncio.sleep(1.0)
         if req["live"] and not req.get("call_id"):
@@ -1709,8 +1782,13 @@ class CallsMixin:
             await event.answer("呼叫已开始或已结束")
             return
         if req.get("dialing"):
-            await event.answer("正在呼叫，请在通话界面取消")
-            return
+            if req.get("voip_callback_ringing") and self._active_voip_call and self._active_voip_call.get("dial_req") is req:
+                req["dialing"] = False
+                req["voip_callback_ringing"] = False
+                await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
+            else:
+                await event.answer("正在呼叫，请在通话界面取消")
+                return
         await event.answer("已取消")
         await self._close_dial_request(req, "⚪ 已取消", delete_msgs=True)
 
@@ -1722,7 +1800,10 @@ class CallsMixin:
         call_id = self._call_tokens.get(token)
         entry = self._active_calls.get(call_id) if call_id else None
         web = self.web_app
-        if not entry or web is None or not web.can_invite(entry):
+        can_inv = bool(
+            entry and ((web is not None and web.can_invite(entry)) or self.voip_can_invite(entry))
+        )
+        if not can_inv:
             await event.answer("群通话已结束，或当前 agent-wechat 不支持追加邀请", alert=True)
             if entry:
                 await self._sync_call_msg(entry)
@@ -1774,12 +1855,22 @@ class CallsMixin:
             return
         req["dialing"] = True  # before the first await: a double tap must not invite twice
         await event.answer("正在发送邀请…")
-        try:
-            await self.web_app.invite(entry, selected, req["names"])
-        except _webapp().CallActionError as e:
-            req["dialing"] = False
-            await self._report(req["chat_id"], req["msg_id"], f"邀请失败：{e}")
-            return
+        if self.voip_can_invite(entry):
+            from .voip import VoipCallError
+
+            try:
+                await self.voip_invite(entry, selected, req["names"])
+            except VoipCallError as e:
+                req["dialing"] = False
+                await self._report(req["chat_id"], req["msg_id"], f"邀请失败：{e}")
+                return
+        else:
+            try:
+                await self.web_app.invite(entry, selected, req["names"])
+            except _webapp().CallActionError as e:
+                req["dialing"] = False
+                await self._report(req["chat_id"], req["msg_id"], f"邀请失败：{e}")
+                return
         req["dialing"] = False
         await self._close_dial_request(req, f"✅ 已邀请 {len(selected)} 人，结果见通话消息")
 
