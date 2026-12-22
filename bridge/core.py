@@ -952,6 +952,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
     async def close(self) -> None:
         self._cancel_auto_relogin()
+        if self._outbox_enabled and self._wx_media_groups:
+            self._persist_buffered_wx_media_groups()
         if self._card_cache_handle is not None:
             self._card_cache_handle.cancel()
             self._card_cache_handle = None

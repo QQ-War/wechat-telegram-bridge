@@ -558,5 +558,155 @@ class Task3OutboxOrchestrationTests(BridgeTestMixin, unittest.IsolatedAsyncioTes
         self.assertIn("from phone", self.b.bot.sent[0].text)
 
 
+class Task4MediaGroupOutboxTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.b.owner_id = 999
+        self.b._outbox_probe_base = 0.01
+        self.b._outbox_probe_cap = 0.05
+        self.b._wx_group_idle = 0.02
+        self.b._wx_group_max_wait = 0.05
+        self.b.bot.album_returns_list = True
+        self.b.store.link("wxid_alice", -1001, "Alice")
+        self.daemon.threads["wxid_alice"] = {"id": "wxid_alice", "kind": "direct", "displayName": "Alice"}
+
+    def _add_grouped_image(self, mid: str, server_id: str, mg_id: str, count: int) -> None:
+        self.daemon.messages[mid] = {
+            "id": mid,
+            "threadId": "wxid_alice",
+            "serverId": server_id,
+            "type": 3,
+            "body": "",
+            "direction": "incoming",
+            "createdAt": "2026-12-22T12:00:00Z",
+            "mediaGroup": {"id": mg_id, "count": count, "type": "image"},
+        }
+
+    async def test_media_group_flush_failure_requeues_and_replays_as_album(self) -> None:
+        self._add_grouped_image("mg1", "101", "grp-a", 2)
+        self._add_grouped_image("mg2", "102", "grp-a", 2)
+
+        tg_down = True
+        orig_send_file = self.b.bot.send_file
+
+        async def flaky_send_file(chat, file, **kw):
+            if tg_down:
+                raise httpx.ConnectError("tg down during album flush")
+            return await orig_send_file(chat, file, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("tg down")
+            return self.b.bot_me
+
+        self.b.bot.send_file = flaky_send_file
+        self.b.bot.get_me = flaky_get_me
+
+        await self.event("mg1", "wxid_alice")
+        await self.event("mg2", "wxid_alice")
+        await self.b._flush_wx_media_groups_for_thread("wxid_alice")
+
+        # Both members must be persisted into tg_outbox after failed flush (not lost!)
+        self.assertEqual(self.b.store.outbox_count(), 2)
+        self.assertEqual(self.b.bot.sent, [])
+
+        # Recover and replay outbox -> delivered without duplicates
+        tg_down = False
+        for _ in range(6):
+            await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+            if self.b.store.outbox_count() == 0:
+                break
+        await self.b._flush_wx_media_groups_for_thread("wxid_alice")
+
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertTrue(self.b.store.seen_wx_msg("mg1"))
+        self.assertTrue(self.b.store.seen_wx_msg("mg2"))
+        self.assertEqual(len(self.b.bot.sent), 2)
+
+    async def test_media_group_partial_chunk_failure_requeues_only_unsent_chunk(self) -> None:
+        # 12 photos -> Telegram splits into chunk 0 (10 items) and chunk 1 (2 items)
+        for i in range(1, 13):
+            self._add_grouped_image(f"big{i}", str(200 + i), "grp-big", 12)
+
+        orig_send_file = self.b.bot.send_file
+        album_calls = 0
+
+        async def fail_second_chunk(chat, file, **kw):
+            nonlocal album_calls
+            album_calls += 1
+            if album_calls == 2:
+                raise httpx.ConnectError("proxy died on chunk 2")
+            return await orig_send_file(chat, file, **kw)
+
+        async def healthy_get_me():
+            return self.b.bot_me
+
+        self.b.bot.send_file = fail_second_chunk
+        self.b.bot.get_me = healthy_get_me
+
+        for i in range(1, 13):
+            await self.event(f"big{i}", "wxid_alice")
+        # Wait for the triggered flush task to settle
+        await asyncio.sleep(0.05)
+        await self.b._flush_wx_media_groups_for_thread("wxid_alice")
+
+        # Chunk 0 (10 items) succeeded and is mapped; ONLY the 2 unsent items from chunk 1 are in outbox
+        self.assertEqual(len(self.b.bot.sent), 10)
+        self.assertEqual(self.b.store.outbox_count(), 2)
+
+        # Replay outbox -> only the 2 remaining items are sent (total 12, zero duplicates!)
+        for _ in range(6):
+            await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+            if self.b.store.outbox_count() == 0:
+                break
+        await self.b._flush_wx_media_groups_for_thread("wxid_alice")
+
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 12)
+        for i in range(1, 13):
+            self.assertTrue(self.b.store.seen_wx_msg(f"big{i}"))
+
+    async def test_media_group_502_does_not_fallback_to_individual_sends(self) -> None:
+        self._add_grouped_image("mg502_1", "301", "grp-502", 2)
+        self._add_grouped_image("mg502_2", "302", "grp-502", 2)
+
+        send_file_calls = 0
+
+        async def rpc_502(chat, file, **kw):
+            nonlocal send_file_calls
+            send_file_calls += 1
+            raise errors.RPCError(request=None, message="Bad Gateway", code=502)
+
+        self.b.bot.send_file = rpc_502
+        await self.event("mg502_1", "wxid_alice")
+        await self.event("mg502_2", "wxid_alice")
+        await asyncio.sleep(0.05)
+        await self.b._flush_wx_media_groups_for_thread("wxid_alice")
+
+        # Must NOT have fallen back to individual sends (only 1 album call, then requeued)
+        self.assertEqual(send_file_calls, 1)
+        self.assertEqual(self.b.store.outbox_count(), 2)
+
+    async def test_close_persists_buffered_media_group_to_outbox(self) -> None:
+        self.b._wx_group_idle = 60.0
+        self.b._wx_group_max_wait = 60.0
+        self._add_grouped_image("shut1", "401", "grp-shut", 3)
+        self._add_grouped_image("shut2", "402", "grp-shut", 3)
+
+        await self.event("shut1", "wxid_alice")
+        await self.event("shut2", "wxid_alice")
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b._wx_media_groups), 1)
+
+        db_path = self.b.cfg.data_dir / "bridge.db"
+        await self.b.close()
+
+        reopened = Store(db_path)
+        try:
+            self.assertEqual(reopened.outbox_count(), 2)
+        finally:
+            reopened.close()
+
+
 if __name__ == "__main__":
     unittest.main()

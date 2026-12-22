@@ -35,6 +35,7 @@ from . import stickers, tgtransfer
 from .botapi import AlbumMediaItem, BotApiFileTooBigError
 from .formatting import MEDIA_REASONS, TG_CAPTION_LIMIT, _chunks, _esc
 from .mem import maybe_trim_memory
+from .outbox import is_transient_tg_error
 from .wechat import (
     IMAGE,
     MEDIA_BATCH_MAX_ITEMS,
@@ -796,17 +797,74 @@ class MediaGroupsMixin:
             buf["timer"] = None
             to_flush.append(buf)
         for buf in to_flush:
-            await self._run_wx_media_group_serialized(thread_id, buf)
+            await self._run_wx_media_group_serialized(thread_id, buf, propagate_transient=True)
         if exclude_group_id is None and (inflight := list(self._wx_group_inflight.get(thread_id) or ())):
             pending = [t for t in inflight if not t.done()]
             if pending:
                 await asyncio.gather(*(asyncio.shield(t) for t in pending), return_exceptions=True)
 
-    async def _run_wx_media_group_serialized(self, thread_id: str, buf: dict) -> None:
+    def _requeue_wx_media_group(
+        self, ordered_msgs: list[dict], thread_id: str, *, exc: BaseException | None = None,
+    ) -> int:
+        """Persist every still-unmapped member of a failed/pending WeChat media group to `tg_outbox`."""
+        if not getattr(self, "_outbox_enabled", False):
+            return 0
+        queued = 0
+        first_exc = exc
+        for m in ordered_msgs:
+            mid = str(m.get("id") or "").strip()
+            if not mid or self.store.seen_wx_msg(mid):
+                continue
+            ev = {
+                "kind": "message.committed",
+                "createdAt": m.get("createdAt"),
+                "data": {
+                    "messageId": mid,
+                    "threadId": thread_id,
+                    "origin": "live",
+                    "direction": m.get("direction") or "incoming",
+                },
+            }
+            self._enqueue_outbox_event(ev, session_key=thread_id, exc=first_exc)
+            first_exc = None
+            queued += 1
+        return queued
+
+    def _persist_buffered_wx_media_groups(self) -> int:
+        """Persist all still-buffered WeChat media groups into `tg_outbox` during shutdown."""
+        total = 0
+        for key in list(self._wx_media_groups):
+            buf = self._wx_media_groups.pop(key, None)
+            if buf is None:
+                continue
+            old_timer = buf.get("timer")
+            if old_timer is not None and not old_timer.done():
+                old_timer.cancel()
+            buf["timer"] = None
+            raw_items: list[tuple[int, dict]] = list(buf.get("items") or [])
+            ordered_msgs = [
+                m for _, m in sorted(
+                    raw_items,
+                    key=lambda pair: (
+                        _numeric_server_id_key(pair[1]),
+                        str(pair[1].get("createdAt") or ""),
+                        pair[0],
+                    ),
+                )
+            ]
+            total += self._requeue_wx_media_group(ordered_msgs, buf["thread_id"])
+            for _, m in raw_items:
+                if mid := str(m.get("id") or ""):
+                    self._buffered_wx_group_msgs.discard(mid)
+        return total
+
+    async def _run_wx_media_group_serialized(
+        self, thread_id: str, buf: dict, *, propagate_transient: bool = False,
+    ) -> None:
         lock = self._wx_group_locks.setdefault(thread_id, asyncio.Lock())
         try:
             async with lock:
-                await self._deliver_wx_media_group(buf)
+                await self._deliver_wx_media_group(buf, propagate_transient=propagate_transient)
         finally:
             if not lock.locked() and not any(tid == thread_id for tid, _ in self._wx_media_groups):
                 self._wx_group_locks.pop(thread_id, None)
@@ -885,7 +943,7 @@ class MediaGroupsMixin:
             extra_bufs,
         )
 
-    async def _deliver_wx_media_group(self, buf: dict) -> None:
+    async def _deliver_wx_media_group(self, buf: dict, *, propagate_transient: bool = False) -> None:
         chat: int = buf["chat"]
         thread: dict = buf["thread"]
         raw_items: list[tuple[int, dict]] = list(buf.get("items") or [])
@@ -1018,6 +1076,21 @@ class MediaGroupsMixin:
                 "Forwarded WeChat media group %s (%d items, %d ok, %d failed) from %s to Telegram %s",
                 buf["mg_id"], len(ordered_msgs), len(ok_entries), len(failed_entries), thread["id"], chat,
             )
+        except asyncio.CancelledError:
+            if getattr(self, "_outbox_enabled", False):
+                self._requeue_wx_media_group(ordered_msgs, thread["id"])
+            raise
+        except Exception as e:
+            if getattr(self, "_outbox_enabled", False) and is_transient_tg_error(e):
+                queued = self._requeue_wx_media_group(ordered_msgs, thread["id"], exc=e)
+                log.warning(
+                    "WeChat media group %s flush hit transient Telegram error (%s); requeued %d item(s)",
+                    buf["mg_id"], type(e).__name__, queued,
+                )
+                if propagate_transient:
+                    raise
+                return
+            raise
         finally:
             for med in downloaded_media:
                 med.close()
@@ -1065,7 +1138,7 @@ class MediaGroupsMixin:
                 log.info("Grouped WeChat media chunk exceeded Bot API size limit; falling back to individual sends")
                 return None
             except errors.RPCError as e:
-                if _dead_chat(e) or _topic_gone(e):
+                if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e):
                     raise
                 log.info("Telegram refused grouped WeChat media album (%s); falling back to individual sends", e)
                 return None
