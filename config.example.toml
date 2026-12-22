@@ -4,9 +4,9 @@
 # 环境变量（.env）会覆盖这里的同名设置：TG_API_ID、TG_API_HASH、TG_BOT_TOKEN、TG_PROXY、TG_BOT_API_URL、
 # WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
 # BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、CALL_HEVC_RECEIVE、
-# ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、
-# VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、AUTO_RELOGIN、TG_TRANSFER_WORKERS、
-# TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
+# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_DYNAMIC_NAME、ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、
+# VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、
+# AUTO_RELOGIN、TG_TRANSFER_WORKERS、TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
 
 [wechat]
 # agent-wechat 守护进程（wx serve）的地址。用本项目的 compose.yaml 部署时不用填
@@ -68,6 +68,13 @@ call_notifications = true
 # 可选：在微信视频通话中启用 H.265/HEVC 直通接收（环境变量 CALL_HEVC_RECEIVE，默认关闭）
 #   开启后，支持 WebCodecs HEVC 硬件解码的浏览器（非 iOS/Safari）可直接接收微信 HEVC 视频流免服务端转码
 call_hevc_receive = false
+# 原生 Telegram P2P VoIP 话务桥接（需配置 api_id / api_hash，并在机器人私聊发送 /voip 登录第二个 Telegram 话务小号）：
+#   voip_calls         是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音与 1v1 原生视频）
+#   voip_video_codec   1v1 原生视频编码："h264"（默认，最高 720p@20fps，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
+#   voip_dynamic_name  呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（内置防 FloodWait 限流，挂断不还原）
+voip_calls = true
+voip_video_codec = "h264"
+voip_dynamic_name = true
 # Telegram Mini App 与网页服务：承载微信音视频通话、合并聊天记录预览、朋友圈/收藏夹浏览与链接阅读器
 # （环境变量 WEB_APP_URL / WEB_APP_LISTEN / WEB_APP_NAME，向下兼容旧版 CALL_WEB_URL / CALL_WEB_LISTEN / CALL_WEB_APP）：
 #   web_app_url    服务的公网 HTTPS 地址（反向代理到 web_app_listen），留空 = 关闭网页/Mini App 功能

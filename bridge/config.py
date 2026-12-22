@@ -54,6 +54,7 @@ class TelegramConfig:
 
 
 MODES = {"groups": "groups", "group": "groups", "topics": "topics", "topic": "topics", "forum": "topics"}
+VOIP_VIDEO_CODECS = {"h264": "h264", "jpeg": "jpeg", "mjpeg": "jpeg", "off": "off"}
 
 
 @dataclass
@@ -78,6 +79,10 @@ class BridgeConfig:
     max_media_mb: int = 512  # MiB; matches agent-wechat's 512 MiB max file/video limit
     tg_transfer_workers: int = 0  # 0 = auto (4-8 parallel 512 KiB MTProto connections), 1 = stock Telethon, 2-16 = cap
     call_notifications: bool = True
+    # Native Telegram P2P VoIP bridge via a secondary Telegram user account (/voip) + ntgcalls:
+    voip_calls: bool = True
+    voip_video_codec: str = "h264"  # "h264" (up to 720p20, falls back to jpeg), "jpeg" (640x480@15), or "off"
+    voip_dynamic_name: bool = True  # dynamically set secondary VoIP account name to caller/group before ringing
     # Optional opt-in HEVC (H.265) passthrough video receive in call Mini App (default false for broadest compatibility).
     call_hevc_receive: bool = False
     # Telegram Mini App / web server (calls, chat history, Moments, Favorites, link readers; empty URL = off):
@@ -154,6 +159,8 @@ class BridgeConfig:
             "sync_avatar",
             "mark_read_on_reply",
             "call_notifications",
+            "voip_calls",
+            "voip_dynamic_name",
             "call_hevc_receive",
             "link_card_images",
             "article_reader",
@@ -173,6 +180,16 @@ class BridgeConfig:
         ):
             if not isinstance(getattr(self, name), bool):
                 raise ValueError(f"[bridge] {name} must be true or false, not {getattr(self, name)!r}")
+        if not isinstance(self.voip_video_codec, str):
+            raise ValueError(
+                f"[bridge] voip_video_codec must be \"h264\", \"jpeg\", or \"off\", not {self.voip_video_codec!r}"
+            )
+        vcodec = VOIP_VIDEO_CODECS.get(self.voip_video_codec.strip().lower())
+        if vcodec is None:
+            raise ValueError(
+                f"[bridge] voip_video_codec must be \"h264\", \"jpeg\", or \"off\", not {self.voip_video_codec!r}"
+            )
+        self.voip_video_codec = vcodec
         if isinstance(self.max_media_mb, bool) or isinstance(self.max_media_mb, float):
             raise ValueError(f"[bridge] max_media_mb must be a positive integer, not {self.max_media_mb!r}")
         try:
@@ -353,6 +370,9 @@ ENV = {
     "WEB_APP_LISTEN": ("bridge", "web_app_listen"),
     "WEB_APP_NAME": ("bridge", "web_app_name"),
     "CALL_HEVC_RECEIVE": ("bridge", "call_hevc_receive"),
+    "VOIP_CALLS": ("bridge", "voip_calls"),
+    "VOIP_VIDEO_CODEC": ("bridge", "voip_video_codec"),
+    "VOIP_DYNAMIC_NAME": ("bridge", "voip_dynamic_name"),
     "ARTICLE_PROXY": ("bridge", "article_proxy"),
     "XHS_DIRECT_MEDIA": ("bridge", "xhs_direct_media"),
     "CF_ACCOUNT_ID": ("bridge", "cf_account_id"),
@@ -380,6 +400,8 @@ BOOL_KEYS = {
     "group_system_notices",
     "moment_notifications",
     "typing_indicator",
+    "voip_calls",
+    "voip_dynamic_name",
     "xhs_direct_media",
 }
 _LEGACY_BRIDGE_KEYS = {

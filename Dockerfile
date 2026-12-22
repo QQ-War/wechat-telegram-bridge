@@ -20,7 +20,7 @@ RUN set -eux; \
         apt-get update; \
         apt-get install -y --no-install-recommends \
             binutils ca-certificates curl gcc libc6-dev make pkgconf xz-utils $asm_pkg \
-            libdav1d-dev libopus-dev libvpx-dev zlib1g-dev; \
+            libdav1d-dev libopus-dev libvpx-dev libx264-dev zlib1g-dev; \
         cross_args=""; \
         strip_bin="strip"; \
         readelf_bin="readelf"; \
@@ -30,7 +30,7 @@ RUN set -eux; \
         apt-get install -y --no-install-recommends \
             "binutils-${gnu_host}" ca-certificates curl gcc "gcc-${gnu_host}" libc6-dev make pkgconf xz-utils $asm_pkg \
             "libc6-dev:${target_arch}" "libdav1d-dev:${target_arch}" \
-            "libopus-dev:${target_arch}" "libvpx-dev:${target_arch}" "zlib1g-dev:${target_arch}"; \
+            "libopus-dev:${target_arch}" "libvpx-dev:${target_arch}" "libx264-dev:${target_arch}" "zlib1g-dev:${target_arch}"; \
         cross_args="--enable-cross-compile --arch=${ff_arch} --target-os=linux --cross-prefix=${gnu_host}-"; \
         strip_bin="${gnu_host}-strip"; \
         readelf_bin="${gnu_host}-readelf"; \
@@ -69,14 +69,16 @@ RUN set -eux; \
         --enable-swscale \
         --enable-swresample \
         --enable-zlib \
+        --enable-gpl \
         --enable-libopus \
         --enable-libvpx \
+        --enable-libx264 \
         --enable-libdav1d \
         --enable-protocol=file,pipe \
         --enable-demuxer=hevc,h264,mov,matroska,gif,wav,pcm_s16le,ogg,mp3,aac,amr,avi,flv,mpegts,image2,image2pipe,rawvideo \
-        --enable-muxer=ogg,webm,gif,image2,image2pipe,rawvideo,null \
+        --enable-muxer=ogg,webm,gif,h264,mjpeg,image2,image2pipe,rawvideo,null \
         --enable-decoder=hevc,h264,vp8,vp9,libvpx_vp8,libvpx_vp9,libdav1d,mpeg4,h263,mpeg2video,mpeg1video,gif,png,pam,mjpeg,webp,bmp,rawvideo,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s32le,pcm_u8,pcm_f32le,pcm_f64le,pcm_alaw,pcm_mulaw,adpcm_ima_wav,adpcm_ms,mp3,aac,opus,vorbis,amrnb,amrwb \
-        --enable-encoder=libopus,libvpx_vp9,gif,pam,png,mjpeg,rawvideo \
+        --enable-encoder=libopus,libvpx_vp9,libx264,gif,pam,png,mjpeg,rawvideo \
         --enable-parser=hevc,h264,vp8,vp9,av1,mpeg4video,mpegaudio,aac,opus,png,gif,mjpeg,bmp \
         --enable-bsf=null,extract_extradata,vp9_superframe,vp9_superframe_split,vp9_raw_reorder \
         --enable-filter=scale,fps,format,aformat,crop,alphamerge,split,palettegen,paletteuse,premultiply,unpremultiply,transpose,hflip,vflip,rotate,trim,atrim,null,anull,aresample; \
@@ -87,6 +89,7 @@ RUN set -eux; \
         "/usr/lib/${gnu_host}"/libdav1d.so.* \
         "/usr/lib/${gnu_host}"/libopus.so.* \
         "/usr/lib/${gnu_host}"/libvpx.so.* \
+        "/usr/lib/${gnu_host}"/libx264.so.* \
         /stage/usr/local/lib/ffmpeg/; \
     "$strip_bin" --strip-unneeded /stage/usr/local/bin/ffmpeg; \
     find /stage/usr/local/lib/ffmpeg -type f -exec "$strip_bin" --strip-unneeded {} +; \
@@ -112,6 +115,13 @@ RUN set -eux; \
             /stage/usr/local/bin/ffmpeg -loglevel error -y \
             -f rawvideo -pix_fmt rgba -s 32x32 -r 10 -i pipe:0 \
             -vf "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse" /tmp/smoke.gif; \
+        head -c 6144 /dev/zero | env LD_LIBRARY_PATH=/stage/usr/local/lib/ffmpeg \
+            /stage/usr/local/bin/ffmpeg -loglevel error \
+            -f rawvideo -pix_fmt yuv420p -s 64x64 -r 15 -i pipe:0 \
+            -c:v libx264 -preset ultrafast -tune zerolatency -f h264 pipe:1 | \
+            env LD_LIBRARY_PATH=/stage/usr/local/lib/ffmpeg \
+            /stage/usr/local/bin/ffmpeg -loglevel error \
+            -f h264 -i pipe:0 -f rawvideo -pix_fmt yuv420p - >/dev/null; \
         rm -f /tmp/smoke.webm /tmp/smoke.gif; \
     fi
 

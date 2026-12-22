@@ -14,6 +14,7 @@ dependencies = [
     "segno>=1.6",
     "Pillow>=11",
     "rlottie-python>=1.3.8",
+    "ntgcalls>=3.0,<4",
 ]
 
 [project.scripts]
