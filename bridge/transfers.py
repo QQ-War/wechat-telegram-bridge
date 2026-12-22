@@ -210,12 +210,18 @@ class TransfersMixin:
             return None
         return _persistent_transfer_buttons(str(msg.get("id") or ""))
 
-    async def _edit_transfer_msg_buttons(self, chat_id: int, msg_id: int, buttons) -> None:
+    async def _edit_transfer_msg_buttons(
+        self, chat_id: int, msg_id: int, buttons, *, raise_transient: bool = False,
+    ) -> None:
         try:
             await self.bot.edit_message(chat_id, msg_id, None, buttons=buttons)
         except errors.MessageNotModifiedError:
             pass
         except Exception as e:
+            if raise_transient:
+                from .outbox import is_transient_tg_error
+                if is_transient_tg_error(e):
+                    raise
             log.debug("Could not update transfer buttons %s/%s: %s", chat_id, msg_id, e)
 
     async def _render_transfer_card_media(self, msg: dict) -> Media | None:
@@ -293,6 +299,7 @@ class TransfersMixin:
         res: dict | None = None,
         chat_id: int | None = None,
         msg_id: int | None = None,
+        raise_transient: bool = False,
     ) -> None:
         """Refresh a bridged Telegram transfer message (card photo or text) and buttons in place."""
         if msg is None:
@@ -302,7 +309,9 @@ class TransfersMixin:
                 msg = None
         if msg is None:
             if chat_id is not None and msg_id is not None:
-                await self._edit_transfer_msg_buttons(chat_id, msg_id, None)
+                await self._edit_transfer_msg_buttons(
+                    chat_id, msg_id, None, raise_transient=raise_transient,
+                )
             return
 
         updated_msg = dict(msg)
@@ -353,6 +362,10 @@ class TransfersMixin:
                         except errors.MessageNotModifiedError:
                             pass
                         except Exception as e:
+                            if raise_transient:
+                                from .outbox import is_transient_tg_error
+                                if is_transient_tg_error(e):
+                                    raise
                             log.debug("Could not edit user-sent transfer card %s/%s: %s", target_chat, msg_ids[0], e)
                     continue
 
@@ -371,7 +384,9 @@ class TransfersMixin:
                             buttons=buttons if is_single else None,
                         )
                         if not is_single:
-                            await self._edit_transfer_msg_buttons(target_chat, msg_ids[-1], buttons)
+                            await self._edit_transfer_msg_buttons(
+                                target_chat, msg_ids[-1], buttons, raise_transient=raise_transient,
+                            )
                         if edited is not None and hasattr(self, "_index_tg_fwd_msg"):
                             self._index_tg_fwd_msg(
                                 target_chat, "bot", edited, thread_id,
@@ -379,9 +394,15 @@ class TransfersMixin:
                             )
                         continue
                     except errors.MessageNotModifiedError:
-                        await self._edit_transfer_msg_buttons(target_chat, msg_ids[-1], buttons)
+                        await self._edit_transfer_msg_buttons(
+                            target_chat, msg_ids[-1], buttons, raise_transient=raise_transient,
+                        )
                         continue
                     except Exception as e:
+                        if raise_transient:
+                            from .outbox import is_transient_tg_error
+                            if is_transient_tg_error(e):
+                                raise
                         log.debug(
                             "Could not edit transfer card media %s/%s (%s); falling back to text edit",
                             target_chat, target_mid, e,
@@ -402,11 +423,19 @@ class TransfersMixin:
                             )
                     except errors.MessageNotModifiedError:
                         if is_last:
-                            await self._edit_transfer_msg_buttons(target_chat, tid_msg, buttons)
+                            await self._edit_transfer_msg_buttons(
+                                target_chat, tid_msg, buttons, raise_transient=raise_transient,
+                            )
                     except Exception as e:
+                        if raise_transient:
+                            from .outbox import is_transient_tg_error
+                            if is_transient_tg_error(e):
+                                raise
                         log.debug("Could not refresh bridged transfer message %s/%s: %s", target_chat, tid_msg, e)
                         if is_last:
-                            await self._edit_transfer_msg_buttons(target_chat, tid_msg, buttons)
+                            await self._edit_transfer_msg_buttons(
+                                target_chat, tid_msg, buttons, raise_transient=raise_transient,
+                            )
         finally:
             if card_media is not None:
                 card_media.close()

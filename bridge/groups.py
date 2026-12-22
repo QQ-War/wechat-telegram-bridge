@@ -1192,7 +1192,7 @@ class GroupsMixin:
             if self.web_app is not None:
                 self.web_app.invalidate_group(None, keep_meta=True)
             return
-        await self.on_wx_profile_changed(gid)
+        await self.on_wx_profile_changed(gid, raise_transient=True)
         if not self.cfg.bridge.group_system_notices or not self.wx_ready or not is_group_id(gid):
             return
         dest = self._dest_for_thread(gid)
@@ -1234,6 +1234,9 @@ class GroupsMixin:
                         silent=True, reply_to=topic_id, link_preview=False,
                     )
                 except Exception as e:
+                    from .outbox import is_transient_tg_error
+                    if is_transient_tg_error(e):
+                        raise
                     log.debug("Could not send left-group notice for %s: %s", gid, e)
             self._save_group_snapshot(gid, name=prev_name, members=prev_members, in_group=False)
             if self.web_app is not None and hasattr(self.web_app, "mark_group_left"):
@@ -1282,8 +1285,6 @@ class GroupsMixin:
                         names_s = _format_member_names(left, prev_members)
                         lines.append(f"<i>👥 {_esc(replace_wx_emojis(names_s))} 离开了群聊</i>")
 
-        self._save_group_snapshot(gid, name=new_name or prev_name, members=next_members, in_group=True)
-
         if lines:
             chat_id, topic_id = dest
             try:
@@ -1292,7 +1293,12 @@ class GroupsMixin:
                     silent=True, reply_to=topic_id, link_preview=False,
                 )
             except Exception as e:
+                from .outbox import is_transient_tg_error
+                if is_transient_tg_error(e):
+                    raise
                 log.debug("Could not send group system notice for %s: %s", gid, e)
+
+        self._save_group_snapshot(gid, name=new_name or prev_name, members=next_members, in_group=True)
 
     async def seed_group_snapshots(self) -> int:
         """Silently build baseline snapshots for bridged groups that do not have one yet."""

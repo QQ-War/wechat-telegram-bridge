@@ -1182,7 +1182,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             cid = data.get("contactId")
             if not cid and self.web_app is not None:
                 self.web_app.invalidate_contact(None)
-            await self.on_wx_profile_changed(cid)
+            await self.on_wx_profile_changed(cid, raise_transient=True)
         elif kind == "group.updated":
             await self.on_wx_group_updated(data, event_created_at=event.get("createdAt"))
         elif kind == "thread.updated":
@@ -1197,7 +1197,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         elif kind == "account.connection":
             if self.web_app is not None and data.get("state") == "connected":
                 self.web_app.maybe_prewarm_directory(only_if_active=True)
-            await self.on_wx_connection_event(data)
+            await self.on_wx_connection_event(data, is_replay=is_replay)
 
     async def handle_event(self, event: dict) -> None:
         kind = event.get("kind")
@@ -2121,7 +2121,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             log.info("Could not set group avatar for %s: %s", thread_id, e)
             return f"{type(e).__name__}: {e}"
 
-    async def sync_title(self, chat_id: int, thread_id: str) -> tuple[str | None, str]:
+    async def sync_title(self, chat_id: int, thread_id: str, *, raise_transient: bool = False) -> tuple[str | None, str]:
         """Update Telegram group (or topic) title from WeChat display name. Returns (new_title, error_or_status)."""
         try:
             try:
@@ -2166,6 +2166,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             )
             return title, ""
         except Exception as e:
+            if raise_transient and is_transient_tg_error(e):
+                raise
             log.info("Could not sync group title for %s: %s", thread_id, e)
             return None, f"{type(e).__name__}: {e}"
 
@@ -3932,10 +3934,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             rp_summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
             if str(rp_summary.get("status") or "").strip() in SETTLED_RED_PACKET_STATUSES:
                 self._red_packet_uncertain.discard(str(message_id))
-            await self._sync_bridged_red_packet_msg(str(message_id), msg)
+            await self._sync_bridged_red_packet_msg(str(message_id), msg, raise_transient=True)
             return
         if is_transfer_message(msg):
-            await self._sync_bridged_transfer_msg(str(message_id), msg)
+            await self._sync_bridged_transfer_msg(str(message_id), msg, raise_transient=True)
             return
         dest = self._dest_for_thread(thread_id)
         hit = self.store.tg_msgs_for_wx(thread_id, message_id, msg.get("serverId"), tg_chat=dest[0] if dest else None)
@@ -4017,9 +4019,13 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     except errors.MessageNotModifiedError:
                         pass
                     except Exception as e:
+                        if is_transient_tg_error(e):
+                            raise
                         log.debug("Could not update buttons on %s/%s: %s", chat_id, msg_id, e)
                 continue
             except Exception as e:
+                if is_transient_tg_error(e):
+                    raise
                 log.info("Could not update Telegram message %s/%s for WeChat %s: %s", chat_id, msg_id, message_id, e)
                 return
             if edited is not None:
@@ -4034,6 +4040,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     buttons=edit_buttons if (edit_buttons is not None and idx == len(extra_parts) - 1) else None,
                 )
             except Exception as e:
+                if is_transient_tg_error(e):
+                    raise
                 log.info("Could not send overflow chunk for updated WeChat %s: %s", message_id, e)
                 break
             self._record_bridged_tg_msgs(chat_id, [sent], thread_id, msg["id"], msg.get("serverId"), pair=False)
@@ -4068,7 +4076,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if isinstance(media, str):
             log.info("Updated WeChat voice %s still could not be downloaded: %s", message_id, media)
             if media in ("voice_cancelled", "media_cancelled"):
-                self._failed_voice_msgs.pop(message_id, None)
                 if media != prev_reason:
                     text = header + prefix + _media_failure_text(msg, media)
                     try:
@@ -4076,9 +4083,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     except errors.MessageNotModifiedError:
                         pass
                     except Exception as e:
+                        if is_transient_tg_error(e):
+                            raise
                         log.info("Could not update cancelled voice placeholder %s/%s: %s", chat_id, msg_ids[0], e)
+                self._failed_voice_msgs.pop(message_id, None)
             return
-        self._failed_voice_msgs.pop(message_id, None)
         voice_meta: tuple[int, bytes] | None = None
         should_trim = media.path is not None or media.size >= TRIM_MEDIA_BYTES
         silent = msg.get("direction") == "outgoing" and self.cfg.bridge.outgoing_silent
@@ -4100,6 +4109,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             media.close()
             if should_trim:
                 self._trim_idle_memory()
+        self._failed_voice_msgs.pop(message_id, None)
         if not sent:
             return
         try:
@@ -4137,6 +4147,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             try:
                 await self.bot.delete_messages(chat_id, msg_ids)
             except Exception as e:
+                if is_transient_tg_error(e):
+                    raise
                 log.info("Could not delete removed recalled message %s/%s: %s", chat_id, msg_ids, e)
             else:
                 self.store.unmap_messages(chat_id, msg_ids)
@@ -4150,6 +4162,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         try:
             await self.bot.send_message(hit[0], text, reply_to=hit[1], parse_mode="html", silent=True)
         except Exception as e:
+            if is_transient_tg_error(e):
+                raise
             log.info("Could not mark recall: %s", e)
 
 

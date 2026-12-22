@@ -708,5 +708,415 @@ class Task4MediaGroupOutboxTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCa
             reopened.close()
 
 
+class Task5AllEventsOutboxTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self.b.owner_id = 999
+        self.b.wx_ready = True
+        self.b.wx_state = "online"
+        self.b._outbox_probe_base = 0.01
+        self.b._outbox_probe_cap = 0.05
+        self.b.store.link("wxid_alice", -1001, "Alice")
+        self.b.store.link("100@chatroom", -2001, "👥 Dev")
+        self.daemon.threads["wxid_alice"] = {"id": "wxid_alice", "kind": "direct", "displayName": "Alice"}
+        self.daemon.threads["100@chatroom"] = {"id": "100@chatroom", "kind": "group", "displayName": "Dev"}
+
+    async def _drain_all(self) -> None:
+        for _ in range(12):
+            if self.b.store.outbox_count() == 0:
+                break
+            await self.b._outbox_step(now=max(time.time(), self.b._tg_next_probe_at) + 1.0)
+
+    async def test_message_committed_then_recalled_replays_in_order(self) -> None:
+        self.daemon.messages["m_rec"] = {
+            "id": "m_rec",
+            "threadId": "wxid_alice",
+            "serverId": "501",
+            "type": 1,
+            "body": "oops typo",
+            "direction": "incoming",
+            "createdAt": "2026-12-22T12:00:00Z",
+        }
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        await self.event("m_rec", "wxid_alice")
+        await self.b.handle_event({
+            "cursor": "2",
+            "kind": "message.recalled",
+            "data": {"threadId": "wxid_alice", "messageId": "m_rec", "serverId": "501"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 2)
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 2)
+        self.assertEqual(self.b.bot.sent[0].text, "oops typo")
+        self.assertIn("撤回", self.b.bot.sent[1].text)
+        self.assertEqual(self.b.bot.sent[1].kwargs.get("reply_to"), self.b.bot.sent[0].id)
+
+    async def test_recall_alone_and_removed_delete_retry_on_outage(self) -> None:
+        # Pre-existing mapped message
+        self.b.store.map_message(-1001, "bot", 77, "wxid_alice", "m_pat", "601")
+        tg_down = True
+        orig_del = self.b.bot.delete_messages
+
+        async def flaky_del(chat, ids):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_del(chat, ids)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.delete_messages = flaky_del
+        self.b.bot.get_me = flaky_get_me
+
+        await self.b.handle_event({
+            "cursor": "3",
+            "kind": "message.recalled",
+            "data": {"threadId": "wxid_alice", "messageId": "m_pat", "serverId": "601", "removed": True},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        # Mapping must NOT be deleted until delete_messages succeeds
+        self.assertIsNotNone(self.b.store.tg_msgs_for_wx("wxid_alice", "m_pat", "601", tg_chat=-1001))
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertIn(77, self.b.bot.deleted)
+        self.assertIsNone(self.b.store.tg_msgs_for_wx("wxid_alice", "m_pat", "601", tg_chat=-1001))
+
+    async def test_message_updated_text_edit_retries_on_outage(self) -> None:
+        self.daemon.messages["m_upd"] = {
+            "id": "m_upd",
+            "threadId": "wxid_alice",
+            "serverId": "701",
+            "type": 1,
+            "body": "v1",
+            "direction": "incoming",
+            "createdAt": "2026-12-22T12:00:00Z",
+        }
+        await self.event("m_upd", "wxid_alice")
+        self.assertEqual(len(self.b.bot.sent), 1)
+
+        self.daemon.messages["m_upd"]["body"] = "v2 updated"
+        tg_down = True
+        orig_edit = self.b.bot.edit_message
+
+        async def flaky_edit(chat, msg_id, text=None, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_edit(chat, msg_id, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.edit_message = flaky_edit
+        self.b.bot.get_me = flaky_get_me
+
+        await self.b.handle_event({
+            "cursor": "4",
+            "kind": "message.updated",
+            "data": {"threadId": "wxid_alice", "messageId": "m_upd"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        self.assertEqual(self.b.bot.edited, [])
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.edited), 1)
+        self.assertIn("v2 updated", self.b.bot.edited[0][2])
+
+    async def test_friend_request_updated_retries_and_does_not_mark_seen_early(self) -> None:
+        self.daemon.requests["req-1"] = {
+            "id": "req-1",
+            "direction": "incoming",
+            "actionable": True,
+            "state": "pending",
+            "version": "v1",
+            "displayName": "Charlie",
+            "message": "hi add me",
+        }
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        await self.b.handle_event({
+            "cursor": "5",
+            "kind": "friend_request.updated",
+            "data": {"requestId": "req-1"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        self.assertIsNone(self.b.store.get("friend_request:req-1"))
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(self.b.store.get("friend_request:req-1"), "v1")
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertIn("Charlie", self.b.bot.sent[0].text)
+
+    async def test_moment_notice_committed_and_removed_preserve_db_state_and_retry(self) -> None:
+        async def fake_moment(mid, *, refresh=False):
+            return {"id": mid, "text": "hello world"}
+
+        self.b.wx.moment = fake_moment
+        tg_down = True
+        orig_send = self.b.bot.send_message
+        orig_edit = self.b.bot.edit_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_edit(chat, msg_id, text=None, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_edit(chat, msg_id, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.edit_message = flaky_edit
+        self.b.bot.get_me = flaky_get_me
+
+        # Both committed and removed arrive while Telegram is unreachable
+        await self.b.handle_event({
+            "cursor": "6",
+            "kind": "moment_notice.committed",
+            "data": {
+                "id": "mn-1",
+                "momentId": "post-1",
+                "commentId": "c-1",
+                "kind": "comment",
+                "from": "wxid_alice",
+                "fromName": "Alice",
+                "text": "nice pic!",
+                "unread": True,
+            },
+        })
+        await self.b.handle_event({
+            "cursor": "7",
+            "kind": "moment_notice.removed",
+            "data": {"id": "mn-1", "momentId": "post-1", "commentId": "c-1"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 2)
+        self.assertIsNone(self.b.store.get_moment_notice("mn-1"))
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertEqual(len(self.b.bot.edited), 1)
+        self.assertIn("已被删除", self.b.bot.edited[0][2])
+        rec = self.b.store.get_moment_notice("mn-1")
+        self.assertIsNotNone(rec)
+        self.assertTrue(rec["removed"])
+
+        # Now test moment_notice.removed failing standalone on an already-delivered notice
+        self.b.store.save_moment_notice("mn-2", "post-2", "c-2", 999, 88, "💬 Alice 评论了你")
+        tg_down = True
+        await self.b.handle_event({
+            "cursor": "8",
+            "kind": "moment_notice.removed",
+            "data": {"id": "mn-2", "momentId": "post-2", "commentId": "c-2"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        # MUST NOT be marked removed in DB before edit_message succeeds!
+        self.assertFalse(self.b.store.get_moment_notice("mn-2")["removed"])
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertTrue(self.b.store.get_moment_notice("mn-2")["removed"])
+
+    async def test_contact_updated_retries_title_sync_and_coalesces(self) -> None:
+        self.daemon.threads["wxid_alice"]["displayName"] = "Alice New"
+        tg_down = True
+        orig_user_call = type(self.b.user).__call__
+
+        async def flaky_user_call(user_self, req):
+            if tg_down:
+                raise ConnectionResetError("mtproto down")
+            return await orig_user_call(user_self, req)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise ConnectionResetError("mtproto down")
+            return self.b.bot_me
+
+        self.b.bot.get_me = flaky_get_me
+        with patch.object(type(self.b.user), "__call__", flaky_user_call):
+            await self.b.handle_event({"cursor": "9", "kind": "contact.updated", "data": {"contactId": "wxid_alice"}})
+            self.daemon.threads["wxid_alice"]["displayName"] = "Alice Final"
+            await self.b.handle_event({"cursor": "10", "kind": "contact.updated", "data": {"contactId": "wxid_alice"}})
+            # Coalesced into 1 pending outbox entry
+            self.assertEqual(self.b.store.outbox_count(), 1)
+
+            tg_down = False
+            await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(self.b._link_title("wxid_alice"), "Alice Final")
+
+    async def test_group_updated_defers_snapshot_so_cumulative_diff_is_preserved(self) -> None:
+        # Seed baseline snapshot: Alice was in the group
+        self.b._save_group_snapshot(
+            "100@chatroom", name="Dev", members={"wxid_alice": "Alice"}, in_group=True,
+        )
+        self.daemon.threads["100@chatroom"] = {
+            "id": "100@chatroom",
+            "kind": "group",
+            "name": "Dev",
+            "displayName": "Dev",
+            "isInGroup": True,
+            "memberCount": 2,
+        }
+        self.daemon.group_members["100@chatroom"] = [
+            {"id": "wxid_alice", "displayName": "Alice"},
+            {"id": "wxid_bob", "displayName": "Bob"},
+        ]
+
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        # Event 1: Bob joined during outage
+        await self.b.handle_event({
+            "cursor": "11",
+            "kind": "group.updated",
+            "data": {"groupId": "100@chatroom", "membersRefreshed": True},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        # Snapshot MUST still reflect only Alice so Bob's join is not lost!
+        self.assertEqual(set(self.b._load_group_snapshot("100@chatroom")["members"]), {"wxid_alice"})
+
+        # Event 2: Charlie also joined while still offline -> coalesces into 1 outbox row
+        self.daemon.threads["100@chatroom"]["memberCount"] = 3
+        self.daemon.group_members["100@chatroom"].append({"id": "wxid_charlie", "displayName": "Charlie"})
+        await self.b.handle_event({
+            "cursor": "12",
+            "kind": "group.updated",
+            "data": {"groupId": "100@chatroom", "membersRefreshed": True},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        # Recover -> 1 cumulative notice mentioning BOTH Bob and Charlie, and snapshot updated!
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertIn("Bob", self.b.bot.sent[0].text)
+        self.assertIn("Charlie", self.b.bot.sent[0].text)
+        self.assertEqual(
+            set(self.b._load_group_snapshot("100@chatroom")["members"]),
+            {"wxid_alice", "wxid_bob", "wxid_charlie"},
+        )
+
+    async def test_account_connection_signed_out_retries_and_skips_if_recovered_online(self) -> None:
+        # Case A: WeChat signs out while Telegram is down, and is STILL signed out when Telegram recovers
+        acc_state = {"authenticated": False, "connection": "offline"}
+
+        async def fake_account_info():
+            return dict(acc_state)
+
+        self.b.wx.account_info = fake_account_info
+        tg_down = True
+        orig_send = self.b.bot.send_message
+
+        async def flaky_send(chat, text, **kw):
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return await orig_send(chat, text, **kw)
+
+        async def flaky_get_me():
+            if tg_down:
+                raise httpx.ConnectError("down")
+            return self.b.bot_me
+
+        self.b.bot.send_message = flaky_send
+        self.b.bot.get_me = flaky_get_me
+
+        await self.b.handle_event({
+            "cursor": "13",
+            "kind": "account.connection",
+            "data": {"state": "auth_required"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+        self.assertEqual(self.b.bot.sent, [])
+
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(len(self.b.bot.sent), 1)
+        self.assertIn("退出登录", self.b.bot.sent[0].text)
+
+        # Case B: WeChat signs out while Telegram is down, then recovers online BEFORE Telegram comes back
+        self.b._mark_wx_online()
+        self.b.bot.sent.clear()
+        tg_down = True
+        await self.b.handle_event({
+            "cursor": "14",
+            "kind": "account.connection",
+            "data": {"state": "auth_required"},
+        })
+        self.assertEqual(self.b.store.outbox_count(), 1)
+
+        # WeChat is back online by the time Telegram recovers -> stale signed-out alert MUST be skipped!
+        acc_state["authenticated"] = True
+        acc_state["connection"] = "online"
+        tg_down = False
+        await self._drain_all()
+        self.assertEqual(self.b.store.outbox_count(), 0)
+        self.assertEqual(self.b.bot.sent, [])
+
+
 if __name__ == "__main__":
     unittest.main()

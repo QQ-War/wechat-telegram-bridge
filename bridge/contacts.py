@@ -290,10 +290,14 @@ class ContactsMixin:
         if self.store.get(key) == version:
             return
         text, buttons = self._request_card(req, new=True)
-        if await self.notify(text, parse_mode="html", buttons=buttons, link_preview=False) is not None:
+        if await self.notify(
+            text, parse_mode="html", buttons=buttons, link_preview=False, raise_transient=True,
+        ) is not None:
             self.store.set(key, version)
 
-    async def on_wx_profile_changed(self, wx_id: str | None, *, asked: bool = False) -> bool:
+    async def on_wx_profile_changed(
+        self, wx_id: str | None, *, asked: bool = False, raise_transient: bool = False,
+    ) -> bool:
         """A contact's remark/nickname or a group's name changed in WeChat: follow it in Telegram.
         asked: the owner made this change here (/remark), so follow it even right after a /syncnames.
         True when a Telegram title was changed."""
@@ -313,7 +317,7 @@ class ContactsMixin:
         dest = self._dest_for_thread(wx_id)
         if dest is None or await self._outdated_title(wx_id) is None:
             return False
-        title, status = await self.sync_title(dest[0], wx_id)
+        title, status = await self.sync_title(dest[0], wx_id, raise_transient=raise_transient)
         if status and status != "unchanged":
             log.info("Could not follow the WeChat name of %s: %s", wx_id, status)
             return False

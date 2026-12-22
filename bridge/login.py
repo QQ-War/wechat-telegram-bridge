@@ -145,6 +145,7 @@ class LoginMixin:
         self._wx_auto_relogin_phase = ""  # "" / "waiting" / "running"
         self._wx_auto_relogin_attempted = False
         self._wx_auto_relogin_due_at: float | None = None
+        self._wx_signed_out_notified = False
 
     # ======================================================================
     # Telegram account login, driven from the bot's private chat
@@ -631,6 +632,7 @@ class LoginMixin:
     def _mark_wx_online(self) -> None:
         self.wx_state = "online"
         self._wx_auto_relogin_attempted = False
+        self._wx_signed_out_notified = False
 
     def _last_auto_relogin_at(self) -> float:
         store = getattr(self, "store", None)
@@ -1083,7 +1085,7 @@ class LoginMixin:
                 f"⚠️ 微信登录出错：{e}。点击下方按钮重新登录，也可以发送 /wxlogin 重试（/wxlogin qr 改用扫码）。",
                 buttons=self._wx_login_buttons(include_qr=True))
 
-    async def on_wx_connection_event(self, data: dict) -> None:
+    async def on_wx_connection_event(self, data: dict, *, is_replay: bool = False) -> None:
         """Handle agent-wechat `account.connection` SSE events (scheduled & `-13` session renewal, sign-out)."""
         if not isinstance(data, dict):
             return
@@ -1114,7 +1116,11 @@ class LoginMixin:
                     self._mark_wx_online()
             return
         if state == "auth_required":
-            if self.wx_login_lock.locked() or self.wx_state == "signed_out":
+            if self.wx_login_lock.locked():
+                return
+            if not is_replay and self.wx_state == "signed_out":
+                return
+            if is_replay and self._wx_signed_out_notified:
                 return
             try:
                 info = await self.wx.account_info()
@@ -1124,13 +1130,19 @@ class LoginMixin:
             if info.get("authenticated") or _is_wx_restoring(info):
                 log.debug("Ignoring stale account.connection auth_required event (account is currently online/restoring)")
                 return
-            if self.wx_login_lock.locked() or self.wx_state == "signed_out":
+            if self.wx_login_lock.locked():
+                return
+            if not is_replay and self.wx_state == "signed_out":
+                return
+            if is_replay and self._wx_signed_out_notified:
                 return
             self.wx_state = "signed_out"
             renewal = data.get("renewal") if isinstance(data.get("renewal"), dict) else None
-            await self._on_wx_signed_out(renewal=renewal)
+            await self._on_wx_signed_out(renewal=renewal, raise_transient=True, is_replay=is_replay)
 
-    async def _on_wx_signed_out(self, *, renewal: dict | None = None) -> None:
+    async def _on_wx_signed_out(
+        self, *, renewal: dict | None = None, raise_transient: bool = False, is_replay: bool = False,
+    ) -> None:
         """Handle transition into signed_out: optionally schedule a single delayed auto-relogin."""
         if self.wx_login_lock.locked():
             return
@@ -1148,18 +1160,31 @@ class LoginMixin:
                 msg = (
                     f"⚠️ 微信已退出登录（{renewal_note}）。如需切回这里，请点击下方按钮或发送 /wxlogin 重新登录。"
                 )
-            await self.notify(msg, buttons=self._wx_login_buttons(include_qr=True))
+            await self.notify(msg, buttons=self._wx_login_buttons(include_qr=True), raise_transient=raise_transient)
+            self._wx_signed_out_notified = True
             return
         if not self.cfg.bridge.auto_relogin:
             cause = renewal_note or "可能在手机上移除了这台设备"
             await self.notify(
                 f"⚠️ 微信已退出登录（{cause}），点击下方按钮或发送 /wxlogin 重新登录。",
-                buttons=self._wx_login_buttons(include_qr=True))
+                buttons=self._wx_login_buttons(include_qr=True), raise_transient=raise_transient)
+            self._wx_signed_out_notified = True
+            return
+        if is_replay and self._wx_auto_relogin_phase == "waiting":
+            rem_wait = max(0.0, (self._wx_auto_relogin_due_at or 0.0) - time.monotonic())
+            when = f"约 {_fmt_zh_seconds(rem_wait)}后" if rem_wait >= 1 else "稍后"
+            await self.notify(
+                f"⚠️ 微信已退出登录{reason_part}，将在{when}自动尝试重新登录一次"
+                "（需手机微信已开启「自动登录该设备」；失败则不再自动重试）。\n"
+                "你也可以点击下方按钮立即手动登录，或取消本次自动登录。",
+                buttons=self._wx_auto_relogin_buttons(), raise_transient=raise_transient)
+            self._wx_signed_out_notified = True
             return
         if self._wx_auto_relogin_attempted:
             await self.notify(
                 f"⚠️ 微信已退出登录{reason_part}。本次掉线已尝试过自动登录，请点击下方按钮或发送 /wxlogin 手动登录。",
-                buttons=self._wx_login_buttons(include_qr=True))
+                buttons=self._wx_login_buttons(include_qr=True), raise_transient=raise_transient)
+            self._wx_signed_out_notified = True
             return
         rem = self._auto_relogin_cooldown_remaining()
         if rem > 0:
@@ -1170,7 +1195,8 @@ class LoginMixin:
                 f"⚠️ 微信已退出登录{reason_part}。距离上次自动登录不足 {_fmt_zh_seconds(cooldown)}"
                 f"（冷却剩余约 {_fmt_zh_seconds(rem)}），为避免触发风控，本次不会自动登录。"
                 "请点击下方按钮或发送 /wxlogin 手动登录。",
-                buttons=self._wx_login_buttons(include_qr=True))
+                buttons=self._wx_login_buttons(include_qr=True), raise_transient=raise_transient)
+            self._wx_signed_out_notified = True
             return
         self._wx_auto_relogin_attempted = True
         delay = self._pick_auto_relogin_delay()
@@ -1179,16 +1205,17 @@ class LoginMixin:
         self._wx_auto_relogin_due_at = time.monotonic() + delay
         when = f"约 {_fmt_zh_seconds(delay)}后" if delay >= 1 else "稍后"
         log.info("WeChat signed out; scheduling one-shot auto-relogin in %.1fs", delay)
+        self._wx_auto_relogin_task = asyncio.create_task(self._run_auto_relogin(delay))
         await self.notify(
             f"⚠️ 微信已退出登录{reason_part}，将在{when}自动尝试重新登录一次"
             "（需手机微信已开启「自动登录该设备」；失败则不再自动重试）。\n"
             "你也可以点击下方按钮立即手动登录，或取消本次自动登录。",
-            buttons=self._wx_auto_relogin_buttons())
+            buttons=self._wx_auto_relogin_buttons(), raise_transient=raise_transient)
+        self._wx_signed_out_notified = True
         if self._wx_auto_relogin_cancel.is_set():
             self._wx_auto_relogin_phase = ""
             self._wx_auto_relogin_due_at = None
             return
-        self._wx_auto_relogin_task = asyncio.create_task(self._run_auto_relogin(delay))
 
     async def _run_auto_relogin(self, delay: float) -> None:
         """Wait a human-like randomized delay, re-verify signed-out state, then try auto-login once."""

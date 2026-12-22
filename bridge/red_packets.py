@@ -567,10 +567,18 @@ class RedPacketsMixin:
         return [[detail_btn("🧧 查看红包详情")]]
 
     async def _edit_red_packet_msg_buttons(
-        self, chat_id: int | None, msg_id: int | None, buttons, *, inline_msg_id=None,
+        self,
+        chat_id: int | None,
+        msg_id: int | None,
+        buttons,
+        *,
+        inline_msg_id=None,
+        raise_transient: bool = False,
     ) -> None:
         if inline_msg_id is not None:
-            await self._edit_inline_red_packet_msg(inline_msg_id, buttons=buttons)
+            await self._edit_inline_red_packet_msg(
+                inline_msg_id, buttons=buttons, raise_transient=raise_transient,
+            )
             return
         if chat_id is None or msg_id is None:
             return
@@ -579,6 +587,10 @@ class RedPacketsMixin:
         except errors.MessageNotModifiedError:
             pass
         except Exception as e:
+            if raise_transient:
+                from .outbox import is_transient_tg_error
+                if is_transient_tg_error(e):
+                    raise
             log.debug("Could not update red-packet buttons %s/%s: %s", chat_id, msg_id, e)
 
     async def _edit_inline_red_packet_msg(
@@ -589,6 +601,7 @@ class RedPacketsMixin:
         caption_html: str = "",
         buttons=None,
         chat_hint: int = 0,
+        raise_transient: bool = False,
     ) -> bool:
         """Edit a right-aligned `via @bot` inline red-packet message (photo + buttons, or buttons only)."""
         bot = getattr(self, "bot", None)
@@ -629,9 +642,17 @@ class RedPacketsMixin:
                 except errors.MessageNotModifiedError:
                     pass
                 except Exception as e:
+                    if raise_transient:
+                        from .outbox import is_transient_tg_error
+                        if is_transient_tg_error(e):
+                            raise
                     log.debug("Could not refresh inline red-packet buttons: %s", e)
             return True
         except Exception as e:
+            if raise_transient:
+                from .outbox import is_transient_tg_error
+                if is_transient_tg_error(e):
+                    raise
             log.debug("Could not edit inline red-packet message: %s", e)
             return False
 
@@ -778,6 +799,7 @@ class RedPacketsMixin:
         chat_id: int | None = None,
         msg_id: int | None = None,
         inline_msg_id=None,
+        raise_transient: bool = False,
     ) -> bool:
         """Refresh a bridged Telegram red-packet message (inline right-aligned card, bot card photo, or text) in place.
 
@@ -832,11 +854,15 @@ class RedPacketsMixin:
                 else:
                     fallback_btns = None
                 if eff_inline is not None:
-                    await self._edit_red_packet_msg_buttons(None, None, fallback_btns, inline_msg_id=eff_inline)
+                    await self._edit_red_packet_msg_buttons(
+                        None, None, fallback_btns, inline_msg_id=eff_inline, raise_transient=raise_transient,
+                    )
                 else:
                     for target_chat, target_ids in fallback_targets:
                         if target_ids:
-                            await self._edit_red_packet_msg_buttons(target_chat, target_ids[-1], fallback_btns)
+                            await self._edit_red_packet_msg_buttons(
+                                target_chat, target_ids[-1], fallback_btns, raise_transient=raise_transient,
+                            )
             return False
 
         updated_msg = dict(msg)
@@ -890,6 +916,7 @@ class RedPacketsMixin:
                     caption_html=inline_cap,
                     buttons=buttons,
                     chat_hint=chat_hint,
+                    raise_transient=raise_transient,
                 ):
                     return True
 
@@ -924,6 +951,10 @@ class RedPacketsMixin:
                         except errors.MessageNotModifiedError:
                             updated_as_card = True
                         except Exception as e:
+                            if raise_transient:
+                                from .outbox import is_transient_tg_error
+                                if is_transient_tg_error(e):
+                                    raise
                             log.debug("Could not edit user-sent red-packet card %s/%s: %s", target_chat, msg_ids[0], e)
                     continue
 
@@ -942,7 +973,9 @@ class RedPacketsMixin:
                             buttons=buttons if is_single else None,
                         )
                         if not is_single:
-                            await self._edit_red_packet_msg_buttons(target_chat, msg_ids[-1], buttons)
+                            await self._edit_red_packet_msg_buttons(
+                                target_chat, msg_ids[-1], buttons, raise_transient=raise_transient,
+                            )
                         if edited is not None and hasattr(self, "_index_tg_fwd_msg"):
                             self._index_tg_fwd_msg(
                                 target_chat, "bot", edited, thread_id,
@@ -951,10 +984,16 @@ class RedPacketsMixin:
                         updated_as_card = True
                         continue
                     except errors.MessageNotModifiedError:
-                        await self._edit_red_packet_msg_buttons(target_chat, msg_ids[-1], buttons)
+                        await self._edit_red_packet_msg_buttons(
+                            target_chat, msg_ids[-1], buttons, raise_transient=raise_transient,
+                        )
                         updated_as_card = True
                         continue
                     except Exception as e:
+                        if raise_transient:
+                            from .outbox import is_transient_tg_error
+                            if is_transient_tg_error(e):
+                                raise
                         # Legacy plain-text red-packet messages cannot be edited into photo media on Telegram;
                         # fall through to the plain-text editor below.
                         log.debug(
@@ -977,11 +1016,19 @@ class RedPacketsMixin:
                             )
                     except errors.MessageNotModifiedError:
                         if is_last:
-                            await self._edit_red_packet_msg_buttons(target_chat, tid_msg, buttons)
+                            await self._edit_red_packet_msg_buttons(
+                                target_chat, tid_msg, buttons, raise_transient=raise_transient,
+                            )
                     except Exception as e:
+                        if raise_transient:
+                            from .outbox import is_transient_tg_error
+                            if is_transient_tg_error(e):
+                                raise
                         log.debug("Could not refresh bridged red-packet message %s/%s: %s", target_chat, tid_msg, e)
                         if is_last:
-                            await self._edit_red_packet_msg_buttons(target_chat, tid_msg, buttons)
+                            await self._edit_red_packet_msg_buttons(
+                                target_chat, tid_msg, buttons, raise_transient=raise_transient,
+                            )
         finally:
             if card_media is not None:
                 card_media.close()

@@ -331,7 +331,9 @@ class MomentsMixin:
             kind, from_name, comment_text, reply_target, post_snippet, with_open_prompt=bool(buttons),
         )
 
-        sent = await self.notify(msg_html, parse_mode="html", buttons=buttons, link_preview=False)
+        sent = await self.notify(
+            msg_html, parse_mode="html", buttons=buttons, link_preview=False, raise_transient=True,
+        )
         if sent is not None and getattr(sent, "id", None) is not None and self.owner_id:
             self.store.save_moment_notice(
                 nid, mid, str(data.get("commentId") or "").strip(), self.owner_id, int(sent.id), msg_html,
@@ -371,6 +373,9 @@ class MomentsMixin:
         except errors.MessageNotModifiedError:
             pass
         except Exception as e:
+            from .outbox import is_transient_tg_error
+            if is_transient_tg_error(e):
+                raise
             log.info("Could not mark removed moment notice %s: %s", rec["notice_id"], e)
         self.store.mark_moment_notice_removed(rec["notice_id"], updated_html)
 
