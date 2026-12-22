@@ -532,7 +532,7 @@ class WeChatClient:
                 return r.json() if r.content else None
             except _RETRYABLE_HTTP_ERRORS as e:
                 if attempt >= len(delays):
-                    setattr(e, "_tg_origin", False)
+                    e._tg_origin = False
                     raise
                 delay = delays[attempt]
                 log.warning("WeChat %s %s failed (%s: %s); retrying in %.1fs (%d/%d)",
@@ -540,7 +540,7 @@ class WeChatClient:
                 if delay > 0:
                     await asyncio.sleep(delay)
             except httpx.HTTPError as e:
-                setattr(e, "_tg_origin", False)
+                e._tg_origin = False
                 raise
             except WeChatError as e:
                 if attempt >= len(delays) or not (e.retryable and e.status >= 500):
@@ -593,11 +593,11 @@ class WeChatClient:
                     return sink, headers
                 except _RETRYABLE_HTTP_ERRORS as e:
                     if attempt >= len(delays):
-                        setattr(e, "_tg_origin", False)
+                        e._tg_origin = False
                         raise
                     why = f"{type(e).__name__}: {e}"
                 except httpx.HTTPError as e:
-                    setattr(e, "_tg_origin", False)
+                    e._tg_origin = False
                     raise
                 except WeChatError as e:
                     if attempt >= len(delays) or not (e.retryable and (e.status >= 500 or e.status == 416)):
@@ -1664,7 +1664,7 @@ class WeChatClient:
                 r = await ctx.__aenter__()
             except _RETRYABLE_HTTP_ERRORS as e:
                 if attempt >= len(delays):
-                    setattr(e, "_tg_origin", False)
+                    e._tg_origin = False
                     raise
                 delay = delays[attempt]
                 log.warning(
@@ -1675,7 +1675,7 @@ class WeChatClient:
                     await asyncio.sleep(delay)
                 continue
             except httpx.HTTPError as e:
-                setattr(e, "_tg_origin", False)
+                e._tg_origin = False
                 raise
             if r.status_code >= 400 and r.status_code != 416:
                 try:
@@ -1878,7 +1878,7 @@ class WeChatClient:
         try:
             r = await self.http.get(url, timeout=5.0)
         except httpx.HTTPError as e:
-            setattr(e, "_tg_origin", False)
+            e._tg_origin = False
             raise
         if r.status_code == 404:
             return None
@@ -2013,7 +2013,7 @@ class WeChatClient:
                     elif line.startswith("id:"):
                         ev_id = line[3:].strip()
         except httpx.HTTPError as e:
-            setattr(e, "_tg_origin", False)
+            e._tg_origin = False
             raise
 
     # --- sending ------------------------------------------------------------

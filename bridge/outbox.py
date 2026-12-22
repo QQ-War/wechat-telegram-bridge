@@ -439,7 +439,7 @@ class OutboxMixin:
             sent = await self.notify(text, parse_mode="html", link_preview=False, raise_transient=True)
         except Exception as e:
             if is_transient_tg_error(e):
-                if (fw := flood_wait_seconds(e)) is None:
+                if flood_wait_seconds(e) is None:
                     self._note_tg_outage(e)
                 return
             log.warning("Could not deliver outbox drop summary (%s); clearing stats", e)

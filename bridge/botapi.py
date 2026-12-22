@@ -1055,7 +1055,7 @@ class BotApiClient:
                     clean_json = {k: v for k, v in (json_body or {}).items() if v is not None}
                     resp = await http.post(url, json=clean_json, **req_kw)
             except _RETRYABLE_HTTP_ERRORS as exc:
-                setattr(exc, "_tg_origin", True)
+                exc._tg_origin = True
                 can_retry = isinstance(exc, _ALWAYS_RETRYABLE_HTTP_ERRORS) or _is_idempotent_bot_method(method)
                 if attempt < 2 and can_retry:
                     delay = 0.5 * (attempt + 1)

@@ -25,7 +25,7 @@ from bridge.outbox import (
 )
 from bridge.store import Store
 from bridge.wechat import WeChatClient, WeChatError
-from tests.fakes import BridgeTestMixin, FakeBot, FakeDaemon
+from tests.fakes import BridgeTestMixin
 
 
 class Task1ClassifierAndConfigTests(unittest.TestCase):
@@ -60,7 +60,7 @@ class Task1ClassifierAndConfigTests(unittest.TestCase):
 
         # Explicitly non-transient errors (must never poison queue or trip probe)
         wx_httpx = httpx.ConnectError("agent-wechat restarting")
-        setattr(wx_httpx, "_tg_origin", False)
+        wx_httpx._tg_origin = False
         for exc in (
             wx_httpx,
             WeChatError(503, "temporarily_unavailable", True),
