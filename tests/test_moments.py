@@ -3109,6 +3109,146 @@ assert.strictEqual(coverOffsetPercent(NaN), 50);
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    async def test_v414_moment_published_sse_self_wakeup_and_friend_feed_isolation(self):
+        from bridge.core import _event_session_key
+        from bridge.web import load_text
+
+        # 1) SSE session key serializes moment.published alongside moment_feed.updated / moment_feed.read
+        self.assertEqual(
+            _event_session_key({"kind": "moment.published", "data": {"momentId": "10000000000500", "origin": "remote"}}),
+            "moment_feed",
+        )
+        self.assertEqual(
+            _event_session_key({"kind": "moment.published", "data": {"momentId": "10000000000500", "origin": "local"}}),
+            _event_session_key({"kind": "moment_feed.updated", "data": {"latestMomentId": "300"}}),
+        )
+
+        now_ts = int(time.time())
+        self_id = self.b._self_wxid or "wxid_me"
+        self.b._self_wxid = self_id
+        self.daemon.add_post("10000000000100", ALICE, author_name="Alice", text="旧动态", created_at=now_ts - 600)
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 2) Remote moment.published (e.g. posted from phone) records self wakeup without pushing Telegram chat
+        #    and leaves friend-only feed wakeup / feed_indicator completely untouched.
+        sent_before = len(self.b.bot.sent)
+        await self.b.handle_event({
+            "cursor": "901",
+            "kind": "moment.published",
+            "data": {
+                "momentId": "10000000000501",
+                "author": self_id,
+                "authorName": "我自己[呲牙]",
+                "createdAt": now_ts - 10,
+                "origin": "remote",
+            },
+        })
+        self.assertEqual(len(self.b.bot.sent), sent_before)
+        self.assertIsNone(self.b._moment_feed_wakeup)
+        self.assertIsNotNone(self.b._moment_self_published)
+        self.assertEqual(self.b._moment_self_published["momentId"], "10000000000501")
+        self.assertEqual(self.b._moment_self_published["origin"], "remote")
+
+        # 3) Cached Feed load returns selfPublished (not in page 1), keeps feedUpdate None, does NOT call moments/read
+        self.daemon.calls.clear()
+        async with self.http.post(f"{self.base}/moments/feed/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            f1 = await r.json()
+        ticket = f1["ticket"]
+        self.assertIsNone(f1["feedUpdate"])
+        sp = f1["selfPublished"]
+        self.assertIsInstance(sp, dict)
+        self.assertEqual(sp["momentId"], "10000000000501")
+        self.assertEqual(sp["author"], self_id)
+        self.assertEqual(sp["origin"], "remote")
+        self.assertTrue(sp["authorAvatarUrl"])
+        self.assertFalse(any(ep == "moments/read" for _, ep, _ in self.daemon.calls))
+
+        # Author avatar in selfPublished is authorized for this Mini App session
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{sp['authorAvatarUrl']}") as rav:
+            self.assertEqual(rav.status, 200)
+
+        # 4) Lightweight feed_status poll returns selfPublished alongside friend-only feedUpdate
+        self.daemon.calls.clear()
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "action": "feed_status"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            st = await r.json()
+        self.assertTrue(st["supported"])
+        self.assertIsNone(st["feedUpdate"])
+        self.assertEqual(st["selfPublished"]["momentId"], "10000000000501")
+        self.assertFalse(any(ep == "moments" for _, ep, _ in self.daemon.calls))
+
+        # 5) Another friend's album never surfaces selfPublished; own album DOES surface it and clears on refresh
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "author": ALICE, "refresh": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            alb_friend = await r.json()
+        self.assertIsNone(alb_friend["selfPublished"])
+
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "author": self_id, "refresh": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            alb_self_cached = await r.json()
+        self.assertEqual(alb_self_cached["selfPublished"]["momentId"], "10000000000501")
+
+        self.daemon.add_post("10000000000501", self_id, author_name="我", text="手机发的", created_at=now_ts - 10)
+        self.daemon.calls.clear()
+        async with self.http.post(
+            f"{self.base}/moments/feed/data", json={"ticket": ticket, "author": self_id, "refresh": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            alb_self_refreshed = await r.json()
+        self.assertIsNone(alb_self_refreshed["selfPublished"])
+        self.assertIsNone(self.b._moment_self_published)
+        # Clearing selfPublished NEVER calls POST /moments/read (strictly friend-only)
+        self.assertFalse(any(ep == "moments/read" for _, ep, _ in self.daemon.calls))
+
+        # 6) Stale older moment.published and Mini App's own create_post SSE echo are suppressed
+        await self.b.handle_event({
+            "cursor": "902",
+            "kind": "moment.published",
+            "data": {
+                "momentId": "10000000000499",
+                "author": self_id,
+                "authorName": "我",
+                "createdAt": now_ts - 20,
+                "origin": "remote",
+            },
+        })
+        self.assertIsNone(self.b._moment_self_published)
+
+        async with self.http.post(
+            f"{self.base}/moments/feed/data",
+            json={"ticket": ticket, "action": "create_post", "content": {"kind": "text", "text": "Mini App 发的动态"}},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            created = await r.json()
+        created_mid = created["momentId"]
+        self.assertTrue(created_mid)
+        # Local SSE echo for the post just created by Mini App does NOT trigger a redundant wakeup pill
+        await self.b.handle_event({
+            "cursor": "903",
+            "kind": "moment.published",
+            "data": {
+                "momentId": created_mid,
+                "author": self_id,
+                "authorName": "我",
+                "createdAt": now_ts + 30,
+                "origin": "local",
+                "operationId": "op-local-1",
+            },
+        })
+        self.assertIsNone(self.b._moment_self_published)
+
+        # 7) moments.html wires selfPublished cleanly
+        html_src = load_text("moments.html")
+        for needle in ("selfPublished", "applySelfPublished", "isPollableMomentsView"):
+            self.assertIn(needle, html_src)
+
     def test_moments_edge_swipe_touchcancel_and_back_fallback_in_node(self):
         """Regression test: iOS touchcancel must not commit swipe-back, and stuck history.back falls back to prevUrl."""
         import re

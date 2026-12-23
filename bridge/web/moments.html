@@ -4021,6 +4021,7 @@
     unreadNotices: 0,
     latestNoticeAvatarUrl: '',
     feedUpdate: null,
+    selfPublished: null,
     feedStatusSupported: null,
     feedRefreshing: false,
     notices: [],
@@ -5665,7 +5666,7 @@
       renderAll();
       window.scrollTo(0, prev.scrollY || 0);
       updateNavbar();
-      if (state.mode === 'feed') pollFeedStatus({force: false});
+      if (isPollableMomentsView()) pollFeedStatus({force: false});
       return;
     }
     if (backToPrev) {
@@ -6227,7 +6228,7 @@
   noticePill.addEventListener('click', function () { openNoticesView(true); });
   if (feedPill) {
     feedPill.addEventListener('click', async function () {
-      if (loading || state.feedRefreshing || state.mode !== 'feed') return;
+      if (loading || state.feedRefreshing || !isPollableMomentsView()) return;
       state.feedRefreshing = true;
       renderHeader();
       try {
@@ -10017,19 +10018,29 @@
       noticePillText.textContent = state.unreadNotices + ' 条新互动';
     }
 
-    var fu = state.feedUpdate;
-    var showFeedPill = !!(state.mode === 'feed' && (state.feedRefreshing || (fu && fu.hasUnread)));
+    var isOwnAlbum = !!(state.mode === 'album' && state.selfId && state.author === state.selfId);
+    var fu = state.mode === 'feed' ? state.feedUpdate : null;
+    var sp = (state.mode === 'feed' || isOwnAlbum) ? state.selfPublished : null;
+    var hasFriendUpdate = !!(fu && fu.hasUnread);
+    var hasSelfUpdate = !!(sp && sp.momentId);
+    var showFeedPill = !!((state.mode === 'feed' || isOwnAlbum) && (state.feedRefreshing || hasFriendUpdate || hasSelfUpdate));
     if (feedPillWrap) {
       feedPillWrap.hidden = !showFeedPill;
       if (showFeedPill) {
-        var fuName = (fu && fu.authorName) ? String(fu.authorName).trim() : '';
-        var fuAv = (fu && fu.authorAvatarUrl) ? String(fu.authorAvatarUrl) : '';
-        var avKey = (fuName || '新') + '|' + fuAv;
+        var pillItem = hasFriendUpdate ? fu : sp;
+        var fuName = (pillItem && pillItem.authorName) ? String(pillItem.authorName).trim() : '';
+        var fuAv = (pillItem && pillItem.authorAvatarUrl) ? String(pillItem.authorAvatarUrl) : '';
+        var avFallback = (hasSelfUpdate && !hasFriendUpdate) ? '我' : '新';
+        var avKey = (fuName || avFallback) + '|' + fuAv;
         if (avKey !== lastFeedPillAvatarKey) {
           lastFeedPillAvatarKey = avKey;
-          fillAvatar(feedPillAv, fuName || '新', fuAv);
+          fillAvatar(feedPillAv, fuName || avFallback, fuAv);
         }
-        feedPillText.textContent = fuName ? ('有新动态 · ' + fuName) : '有新朋友圈动态';
+        if (hasFriendUpdate) {
+          feedPillText.textContent = fuName ? ('有新动态 · ' + fuName) : '有新朋友圈动态';
+        } else if (hasSelfUpdate) {
+          feedPillText.textContent = '已发布新动态 · 点此刷新';
+        }
         feedPill.disabled = !!state.feedRefreshing;
         feedPill.classList.toggle('is-refreshing', !!state.feedRefreshing);
       }
@@ -10396,11 +10407,23 @@
     return false;
   }
 
+  function isPollableMomentsView() {
+    return state.mode === 'feed' || !!(state.mode === 'album' && state.selfId && state.author === state.selfId);
+  }
+
   function applyFeedUpdate(fu) {
     if (fu && fu.hasUnread && fu.latestMomentId && !feedHasPostId(fu.latestMomentId)) {
       state.feedUpdate = fu;
     } else {
       state.feedUpdate = null;
+    }
+  }
+
+  function applySelfPublished(sp) {
+    if (sp && sp.momentId && !feedHasPostId(sp.momentId)) {
+      state.selfPublished = sp;
+    } else {
+      state.selfPublished = null;
     }
   }
 
@@ -10420,7 +10443,7 @@
 
   async function pollFeedStatus(opts) {
     if (
-      state.mode !== 'feed'
+      !isPollableMomentsView()
       || !state.hasLoaded
       || loading
       || state.feedRefreshing
@@ -10436,11 +10459,12 @@
     feedStatusInflight = true;
     try {
       var data = await apiFetch({action: 'feed_status'});
-      if (epoch !== feedStatusEpoch || state.mode !== 'feed') return;
+      if (epoch !== feedStatusEpoch || !isPollableMomentsView()) return;
       feedStatusLastAt = Date.now();
       if (data && data.supported === false) {
         state.feedStatusSupported = false;
         state.feedUpdate = null;
+        state.selfPublished = null;
         stopFeedStatusPoll();
         renderHeader();
         return;
@@ -10451,6 +10475,7 @@
         state.latestNoticeAvatarUrl = data.latestNoticeAvatarUrl || '';
       }
       applyFeedUpdate(data ? (data.feedUpdate || null) : null);
+      applySelfPublished(data ? (data.selfPublished || null) : null);
       renderHeader();
     } catch (e) {
       // Quietly ignore transient status poll errors; next tick or visibility restore retries.
@@ -10472,7 +10497,7 @@
     }
     if (loading) return;
     loading = true;
-    if (opts.reset && state.mode === 'feed') {
+    if (opts.reset && isPollableMomentsView()) {
       feedStatusEpoch += 1;
     }
     if (opts.reset) {
@@ -10515,11 +10540,14 @@
           state.posts.forEach(function (p) { seen[p.id] = true; });
           incoming.forEach(function (p) { if (!seen[p.id]) state.posts.push(p); });
         }
-        if (state.mode === 'feed' && opts.reset) {
-          if (typeof data.feedStatusSupported === 'boolean') {
-            state.feedStatusSupported = data.feedStatusSupported;
+        if (opts.reset && isPollableMomentsView()) {
+          if (state.mode === 'feed') {
+            if (typeof data.feedStatusSupported === 'boolean') {
+              state.feedStatusSupported = data.feedStatusSupported;
+            }
+            applyFeedUpdate(data.feedUpdate || null);
           }
-          applyFeedUpdate(data.feedUpdate || null);
+          applySelfPublished(data.selfPublished || null);
           feedStatusLastAt = Date.now();
           if (state.feedStatusSupported === false) {
             stopFeedStatusPoll();

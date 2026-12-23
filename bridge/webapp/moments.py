@@ -1761,6 +1761,8 @@ class MomentsWebMixin:
                 prof_err = str(res_obj.get("profileError") or "").strip()
                 new_post_out = None
                 if new_mid and _MOMENT_ID_RE.fullmatch(new_mid):
+                    if hasattr(self.bridge, "_mark_self_moment_seen"):
+                        self.bridge._mark_self_moment_seen(moment_id=new_mid)
                     try:
                         raw_new = await self.bridge.wx.moment(new_mid)
                         if raw_new.get("id"):
@@ -1787,6 +1789,8 @@ class MomentsWebMixin:
                         {"error": "朋友圈动态 ID 无效"}, status=400, headers={"Cache-Control": "no-store"},
                     )
                 res = await self.bridge.wx.delete_moment(moment_id)
+                if hasattr(self.bridge, "_mark_self_moment_seen"):
+                    self.bridge._mark_self_moment_seen(moment_id=moment_id)
                 if eid in self._moments_allowed_posts:
                     self._moments_allowed_posts[eid].discard(moment_id)
                 self._evict_moment_media(moment_id)
@@ -1844,12 +1848,17 @@ class MomentsWebMixin:
                 supported, feed_update, unread_notices, latest_notice_avatar = (
                     await self._moments_feed_status_snapshot(eid, ticket, seen_uids)
                 )
+                self_published = (
+                    await self._moments_self_published_snapshot(eid, ticket, seen_uids)
+                    if supported else None
+                )
                 self._note_moments_allowed(eid, seen_uids, seen_pids)
                 return web.json_response(
                     {
                         "ticket": ticket,
                         "supported": supported,
                         "feedUpdate": feed_update,
+                        "selfPublished": self_published,
                         "unreadNotices": unread_notices,
                         "latestNoticeAvatarUrl": latest_notice_avatar,
                     },
@@ -1897,6 +1906,9 @@ class MomentsWebMixin:
             latest_notice_avatar = ""
             feed_status_supported = False
             feed_update: dict | None = None
+            self_published: dict | None = None
+            page_ids = {str(p.get("id") or "") for p in raw_items if isinstance(p, dict)}
+            is_own_album = bool(author and self_id and author == self_id)
             if not author and not before:
                 feed_status_supported, feed_update, unread_notices, latest_notice_avatar = (
                     await self._moments_feed_status_snapshot(eid, ticket, seen_uids)
@@ -1905,7 +1917,6 @@ class MomentsWebMixin:
                     if feed_update is not None:
                         latest_id = str(feed_update.get("latestMomentId") or "")
                         feed_ts = int(feed_update.get("createdAt") or 0)
-                        page_ids = {str(p.get("id") or "") for p in raw_items if isinstance(p, dict)}
                         if refresh or (latest_id and latest_id in page_ids):
                             up_to_arg = feed_ts if 1 <= feed_ts <= 0x7FFF_FFFE else None
                             try:
@@ -1932,6 +1943,16 @@ class MomentsWebMixin:
                     except WeChatError:
                         pass
 
+            if not before and (not author or is_own_album):
+                self_published = await self._moments_self_published_snapshot(eid, ticket, seen_uids)
+                if self_published is not None:
+                    sp_id = str(self_published.get("momentId") or "")
+                    sp_ts = int(self_published.get("createdAt") or 0)
+                    if refresh or (sp_id and sp_id in page_ids):
+                        if hasattr(self.bridge, "_mark_self_moment_seen"):
+                            self.bridge._mark_self_moment_seen(moment_id=sp_id, up_to=sp_ts)
+                        self_published = None
+
             share_draft_out = None
             if not before and eid.startswith("s_"):
                 if draft_obj := self._get_share_draft(eid[2:]):
@@ -1953,6 +1974,7 @@ class MomentsWebMixin:
                     "latestNoticeAvatarUrl": latest_notice_avatar,
                     "feedStatusSupported": feed_status_supported,
                     "feedUpdate": feed_update,
+                    "selfPublished": self_published,
                     "shareDraft": share_draft_out,
                 },
                 headers={"Cache-Control": "no-store"},
@@ -1974,6 +1996,47 @@ class MomentsWebMixin:
         w_ts = int(wakeup.get("createdAt") or 0)
         if (latest_id and w_id == latest_id) or (up_to > 0 and (w_ts <= 0 or up_to >= w_ts)):
             self.bridge._moment_feed_wakeup = None
+
+    async def _moments_self_published_snapshot(
+        self,
+        eid: str,
+        ticket: str,
+        seen_uids: set[str],
+    ) -> dict | None:
+        """Build an enriched Mini App wakeup hint from live `moment.published` SSE state (v4.14.0+)."""
+        pub = getattr(self.bridge, "_moment_self_published", None)
+        if not isinstance(pub, dict):
+            return None
+        mid = str(pub.get("momentId") or "").strip()
+        if not mid:
+            return None
+        author = str(pub.get("author") or getattr(self.bridge, "_self_wxid", "") or "").strip()
+        fallback_name = str(pub.get("authorName") or "").strip()
+        author_name = ""
+        if author or fallback_name:
+            author_name = replace_wx_emojis(
+                await self.bridge._moment_person_name(author, fallback_name),
+            )
+        author_avatar_url = ""
+        if author:
+            seen_uids.add(author)
+            author_avatar_url = self._append_avatar_ver(
+                f"{self.prefix}/moments/{quote(eid)}/avatar/{quote(author, safe='')}"
+                f"?ticket={quote(ticket, safe='')}",
+                author,
+            )
+        try:
+            created_at = int(pub["createdAt"]) if pub.get("createdAt") is not None else 0
+        except (TypeError, ValueError):
+            created_at = 0
+        return {
+            "momentId": mid,
+            "author": author,
+            "authorName": author_name,
+            "authorAvatarUrl": author_avatar_url,
+            "createdAt": created_at,
+            "origin": str(pub.get("origin") or "unknown"),
+        }
 
     async def _moments_feed_status_snapshot(
         self,

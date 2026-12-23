@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 import logging
 import re
 import time
@@ -449,6 +450,66 @@ class MomentsMixin:
         log.debug(
             "Moments feed marked read (origin=%s, upTo=%s, cleared=%s)",
             origin, up_to or None, cleared,
+        )
+
+    def _mark_self_moment_seen(self, *, moment_id: str = "", up_to: int = 0) -> None:
+        """Record a self-authored Moment ID / timestamp as already reflected in the Moments Mini App."""
+        mid = str(moment_id or "").strip()
+        if mid:
+            seen = getattr(self, "_moment_self_seen_ids", None)
+            if not isinstance(seen, OrderedDict):
+                seen = OrderedDict()
+                self._moment_self_seen_ids = seen
+            seen[mid] = None
+            seen.move_to_end(mid)
+            while len(seen) > 64:
+                seen.popitem(last=False)
+        if up_to > 0 and up_to > int(getattr(self, "_moment_self_seen_up_to", 0) or 0):
+            self._moment_self_seen_up_to = up_to
+        pub = getattr(self, "_moment_self_published", None)
+        if isinstance(pub, dict):
+            p_id = str(pub.get("momentId") or "")
+            p_ts = int(pub.get("createdAt") or 0)
+            if (mid and p_id == mid) or (up_to > 0 and (p_ts <= 0 or up_to >= p_ts)):
+                self._moment_self_published = None
+
+    async def on_moment_published(self, data: dict) -> None:
+        """Record live `moment.published` self-authored post metadata without touching friend-only feed indicators (v4.14.0+)."""
+        moment_id = str(data.get("momentId") or "").strip()
+        if not moment_id:
+            return
+        seen = getattr(self, "_moment_self_seen_ids", None)
+        if isinstance(seen, (dict, set)) and moment_id in seen:
+            return
+        try:
+            created_at = int(data["createdAt"]) if data.get("createdAt") is not None else 0
+        except (TypeError, ValueError):
+            created_at = 0
+        seen_up_to = int(getattr(self, "_moment_self_seen_up_to", 0) or 0)
+        if created_at > 0 and seen_up_to > 0 and created_at <= seen_up_to:
+            return
+        prev = getattr(self, "_moment_self_published", None)
+        if isinstance(prev, dict):
+            prev_ts = int(prev.get("createdAt") or 0)
+            if created_at > 0 and prev_ts > created_at:
+                return
+        author = str(data.get("author") or self._self_wxid or "").strip()
+        author_name = str(data.get("authorName") or "").strip()
+        origin = str(data.get("origin") or "").strip() or "unknown"
+        op_id = str(data.get("operationId") or "").strip()
+        entry: dict = {
+            "momentId": moment_id,
+            "author": author,
+            "authorName": author_name,
+            "createdAt": created_at,
+            "origin": origin,
+        }
+        if op_id:
+            entry["operationId"] = op_id
+        self._moment_self_published = entry
+        log.debug(
+            "Self-published Moment observed (momentId=%s, origin=%s, createdAt=%s)",
+            moment_id, origin, created_at or None,
         )
 
     # --- commands -----------------------------------------------------------------
