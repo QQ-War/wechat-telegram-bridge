@@ -31,11 +31,19 @@ log = logging.getLogger("bridge.voip")
 TX_BACKLOG_SOFT_MS = 120.0
 TX_BACKLOG_HARD_MS = 300.0
 TX_QUIET_PEAK = 400
+# ntgcalls AudioSink::frame_time() is fixed at 10 ms (100 frames/s); AudioStreamer::send_data ignores data.size()
+# and unconditionally reads (sample_rate * 2 // 100) * channel_count bytes per send_external_frame() call.
+NTG_AUDIO_FRAME_MS = 10
 
 _LIBX264_CACHE: dict[str, bool] = {}
 _START_CODE_RE = re.compile(rb"\x00\x00\x00\x01|(?<!\x00)\x00\x00\x01")
 _RAW_READ_CHUNK_BYTES = 4096
 _INITIAL_AVIO_PRIME_BYTES = 32768
+
+
+def ntg_audio_frame_samples(sample_rate: int) -> int:
+    """Return the exact 10 ms mono PCM16 sample count required by `ntgcalls` `AudioSink::frame_size()`."""
+    return max(1, (int(sample_rate) * 2 // 100) // 2)
 
 
 def make_ntg_media_description(
@@ -123,9 +131,9 @@ def soft_clip_s16(val: float) -> int:
 
 
 class PcmFrameSlicer:
-    """Slice arbitrary incoming PCM_S16LE byte chunks into exact fixed-duration frames (e.g. 640 B = 20 ms @ 16 kHz)."""
+    """Slice arbitrary incoming PCM_S16LE byte chunks into exact fixed-duration frames (e.g. 320 B = 10 ms @ 16 kHz)."""
 
-    def __init__(self, frame_bytes: int = 640) -> None:
+    def __init__(self, frame_bytes: int = 320) -> None:
         if frame_bytes <= 0 or (frame_bytes & 1):
             raise ValueError(f"frame_bytes must be a positive even integer, not {frame_bytes!r}")
         self.frame_bytes = frame_bytes
@@ -203,7 +211,7 @@ class ConferenceAudioMixer:
     def __init__(
         self,
         sample_rate: int = 16000,
-        frame_samples: int = 320,
+        frame_samples: int = 160,
         *,
         start_buffer_ms: float = 80.0,
         max_backlog_ms: float = 400.0,
@@ -323,7 +331,7 @@ class RingbackToneGenerator:
     def __init__(
         self,
         sample_rate: int = 16000,
-        frame_samples: int = 320,
+        frame_samples: int = 160,
         *,
         freq1: float = 440.0,
         freq2: float = 480.0,
@@ -1238,19 +1246,21 @@ class VoipCallSession:
         afmt = getattr(bridge, "_calls_audio_format", None) or {}
         self.rate = int(afmt.get("sampleRate") or 16000)
         self.frame = max(1, self.rate * int(afmt.get("frameMs") or 20) // 1000)
+        self.ntg_frame = ntg_audio_frame_samples(self.rate)
         self.send_track: int | None = None
         self.send_gen: int | None = None
         self._tx_seq = 0
         self._tx_samples = 0
         self._tx_last_ts = -1
+        self._rx_audio_ts_ms = 0
 
-        self._rx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+        self._rx_slicer = PcmFrameSlicer(frame_bytes=self.ntg_frame * 2)
         self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
         self._tx_trimmer = UplinkBacklogTrimmer(sample_rate=self.rate)
         self._mixer: ConferenceAudioMixer | None = (
-            ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.frame) if self.is_conference else None
+            ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.ntg_frame) if self.is_conference else None
         )
-        self._tx_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=64)
+        self._tx_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
         self._tx_audio_task: asyncio.Task | None = None
         self._mixer_task: asyncio.Task | None = None
 
@@ -1283,12 +1293,20 @@ class VoipCallSession:
         self.ending_task: asyncio.Task | None = None
         self.closed = False
 
+    def _next_audio_capture_ts_ms(self) -> int:
+        now_ms = int(time.monotonic() * 1000)
+        if self._rx_audio_ts_ms <= 0 or abs(now_ms - self._rx_audio_ts_ms) > 120:
+            self._rx_audio_ts_ms = now_ms
+        else:
+            self._rx_audio_ts_ms += NTG_AUDIO_FRAME_MS
+        return self._rx_audio_ts_ms
+
     def enqueue_ntg_frames(self, device: int, copied_frames: list[tuple[bytes, int, int, int]]) -> None:
         """Event-loop callback delivering thread-copied `(raw_bytes, width, height, rotation)` tuples from `NTgCalls`."""
         if self.closed or self.entry.get("terminal"):
             return
         dev = int(device)
-        if dev == int(self.ntg_mod.StreamDevice.SPEAKER):
+        if dev == int(self.ntg_mod.StreamDevice.MICROPHONE):
             if self.muted or self.media is None:
                 return
             for raw, _, _, _ in copied_frames:
@@ -1383,13 +1401,55 @@ class VoipCallSession:
                 make_ntg_media_description(self.ntg_mod, microphone=mic_desc, camera=cam_cap),
             )
 
+    async def _reconfigure_ntg_audio_rate(self) -> None:
+        """Re-apply `CAPTURE` and `PLAYBACK` stream descriptions when `media.ready` changes `sampleRate`."""
+        if self.closed or self.entry.get("terminal"):
+            return
+        mic_cap = self.ntg_mod.AudioDescription(self.ntg_mod.MediaSource.EXTERNAL, self.rate, 1, "external", True)
+        mic_play = self.ntg_mod.AudioDescription(self.ntg_mod.MediaSource.EXTERNAL, self.rate, 1, "external", True)
+        cam_cap = (
+            self.ntg_mod.VideoDescription(
+                self.ntg_mod.MediaSource.EXTERNAL,
+                self.tg_video_width,
+                self.tg_video_height,
+                self.tg_video_fps,
+                "external",
+                True,
+            )
+            if (self.is_video and self._remote_capture_cam_on)
+            else None
+        )
+        cam_play = (
+            self.ntg_mod.VideoDescription(
+                self.ntg_mod.MediaSource.EXTERNAL,
+                self.tg_video_width,
+                self.tg_video_height,
+                self.tg_video_fps,
+                "external",
+                True,
+            )
+            if self.is_video
+            else None
+        )
+        with contextlib.suppress(Exception):
+            await self.ntg.set_stream_sources(
+                self.user_id,
+                self.ntg_mod.StreamMode.CAPTURE,
+                make_ntg_media_description(self.ntg_mod, microphone=mic_cap, camera=cam_cap),
+            )
+            await self.ntg.set_stream_sources(
+                self.user_id,
+                self.ntg_mod.StreamMode.PLAYBACK,
+                make_ntg_media_description(self.ntg_mod, microphone=mic_play, camera=cam_play),
+            )
+
     async def run(self) -> None:
         try:
             loop = asyncio.get_running_loop()
             outgoing = self.entry.get("direction") == "outgoing"
             deadline = loop.time() + (OUTGOING_CONNECT_TIMEOUT_SECONDS if outgoing else CONNECT_TIMEOUT_SECONDS)
-            ringback = RingbackToneGenerator(sample_rate=self.rate, frame_samples=self.frame) if outgoing else None
-            frame_sec = self.frame / max(1, self.rate)
+            ringback = RingbackToneGenerator(sample_rate=self.rate, frame_samples=self.ntg_frame) if outgoing else None
+            frame_sec = self.ntg_frame / max(1, self.rate)
             next_tick = loop.time()
 
             while self.entry["stage"] != "connected":
@@ -1406,9 +1466,16 @@ class VoipCallSession:
                         await self.bridge.voip_hangup(self.entry, quiet=True)
                     return
                 if ringback is not None:
-                    if now >= next_tick:
+                    if now - next_tick > 0.08:
+                        next_tick = now
+                    while (
+                        now >= next_tick
+                        and self.entry["stage"] != "connected"
+                        and not self.entry["terminal"]
+                        and not self.closed
+                    ):
                         rb_pcm = ringback.next_frame()
-                        ts_ms = int(time.monotonic() * 1000)
+                        ts_ms = self._next_audio_capture_ts_ms()
                         with contextlib.suppress(Exception):
                             await self.ntg.send_external_frame(
                                 self.user_id,
@@ -1416,8 +1483,9 @@ class VoipCallSession:
                                 rb_pcm,
                                 make_ntg_frame_data(self.ntg_mod, ts_ms),
                             )
-                        next_tick = max(next_tick + frame_sec, loop.time())
-                    wait_s = min(remaining, max(0.004, next_tick - loop.time()))
+                        next_tick += frame_sec
+                        now = loop.time()
+                    wait_s = min(remaining, max(0.002, next_tick - now))
                 else:
                     wait_s = remaining
                 self.changed.clear()
@@ -1440,12 +1508,16 @@ class VoipCallSession:
             new_rate = int(fmt.get("sampleRate") or 16000)
             new_frame = max(1, new_rate * int(fmt.get("frameMs") or 20) // 1000)
             if (new_rate, new_frame) != (self.rate, self.frame):
+                rate_changed = new_rate != self.rate
                 self.rate, self.frame = new_rate, new_frame
-                self._rx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+                self.ntg_frame = ntg_audio_frame_samples(self.rate)
+                self._rx_slicer = PcmFrameSlicer(frame_bytes=self.ntg_frame * 2)
                 self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
                 self._tx_trimmer = UplinkBacklogTrimmer(sample_rate=self.rate)
                 if self.is_conference:
-                    self._mixer = ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.frame)
+                    self._mixer = ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.ntg_frame)
+                if rate_changed:
+                    await self._reconfigure_ntg_audio_rate()
 
             self.send_track = send.get("id")
             self.send_gen = send.get("generation")
@@ -1624,7 +1696,7 @@ class VoipCallSession:
             self._mixer.push_track(int(ev.get("trackId") or 0), bytes(raw_pcm))
             return
         for chunk in self._rx_slicer.push(raw_pcm):
-            ts_ms = int(time.monotonic() * 1000)
+            ts_ms = self._next_audio_capture_ts_ms()
             with contextlib.suppress(Exception):
                 await self.ntg.send_external_frame(
                     self.user_id,
@@ -1636,25 +1708,30 @@ class VoipCallSession:
     async def _mixer_pump_loop(self) -> None:
         assert self._mixer is not None
         loop = asyncio.get_running_loop()
-        frame_sec = self.frame / max(1, self.rate)
+        frame_sec = self.ntg_frame / max(1, self.rate)
         next_tick = loop.time()
         try:
             while not self.closed and not self.entry["terminal"]:
                 now = loop.time()
                 if now < next_tick:
                     await asyncio.sleep(next_tick - now)
+                    continue
                 if self.closed or self.entry["terminal"]:
                     break
-                mixed = self._mixer.mix_frame()
-                ts_ms = int(time.monotonic() * 1000)
-                with contextlib.suppress(Exception):
-                    await self.ntg.send_external_frame(
-                        self.user_id,
-                        self.ntg_mod.StreamDevice.MICROPHONE,
-                        mixed,
-                        make_ntg_frame_data(self.ntg_mod, ts_ms),
-                    )
-                next_tick = max(next_tick + frame_sec, loop.time())
+                if now - next_tick > 0.08:
+                    next_tick = now
+                while now >= next_tick and not self.closed and not self.entry["terminal"]:
+                    mixed = self._mixer.mix_frame()
+                    ts_ms = self._next_audio_capture_ts_ms()
+                    with contextlib.suppress(Exception):
+                        await self.ntg.send_external_frame(
+                            self.user_id,
+                            self.ntg_mod.StreamDevice.MICROPHONE,
+                            mixed,
+                            make_ntg_frame_data(self.ntg_mod, ts_ms),
+                        )
+                    next_tick += frame_sec
+                    now = loop.time()
         except asyncio.CancelledError:
             raise
 

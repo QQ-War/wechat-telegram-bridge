@@ -18,11 +18,13 @@ from telethon import Button, TelegramClient, errors, events, functions, types, u
 from .formatting import _esc
 from .login import _describe_code_delivery, build_code_keypad_buttons, qr_png
 from .voip_media import (
+    NTG_AUDIO_FRAME_MS,
     RingbackToneGenerator,
     VoipCallSession,
     ffmpeg_supports_libx264,
     make_ntg_frame_data,
     make_ntg_media_description,
+    ntg_audio_frame_samples,
 )
 from .wechat import WeChatError
 
@@ -1239,18 +1241,40 @@ class VoipMixin:
     async def _play_test_tone_and_hangup(self, ctx: dict[str, Any]) -> None:
         ntg_mod, ntg = self._ensure_ntg()
         uid = ctx["user_id"]
+        rate = 16000
+        ntg_samples = ntg_audio_frame_samples(rate)
+        frame_sec = ntg_samples / rate
         gen = RingbackToneGenerator(
-            sample_rate=16000, frame_samples=320, freq1=523.25, freq2=659.25, on_seconds=0.35, off_seconds=0.25
+            sample_rate=rate,
+            frame_samples=ntg_samples,
+            freq1=523.25,
+            freq2=659.25,
+            on_seconds=0.35,
+            off_seconds=0.25,
         )
-        end_at = time.monotonic() + _TEST_TONE_PLAY_SECONDS
-        while self._active_voip_call is ctx and time.monotonic() < end_at:
-            frame = gen.next_frame()
-            ts_ms = int(time.monotonic() * 1000)
-            with contextlib.suppress(Exception):
-                await ntg.send_external_frame(
-                    uid, ntg_mod.StreamDevice.MICROPHONE, frame, make_ntg_frame_data(ntg_mod, ts_ms)
-                )
-            await asyncio.sleep(0.02)
+        loop = asyncio.get_running_loop()
+        next_tick = loop.time()
+        end_at = next_tick + _TEST_TONE_PLAY_SECONDS
+        ts_ms = int(time.monotonic() * 1000)
+        while self._active_voip_call is ctx:
+            now = loop.time()
+            if now >= end_at:
+                break
+            if now < next_tick:
+                await asyncio.sleep(min(end_at - now, next_tick - now))
+                continue
+            if now - next_tick > 0.08:
+                next_tick = now
+                ts_ms = int(time.monotonic() * 1000)
+            while now >= next_tick and now < end_at and self._active_voip_call is ctx:
+                frame = gen.next_frame()
+                ts_ms += NTG_AUDIO_FRAME_MS
+                with contextlib.suppress(Exception):
+                    await ntg.send_external_frame(
+                        uid, ntg_mod.StreamDevice.MICROPHONE, frame, make_ntg_frame_data(ntg_mod, ts_ms)
+                    )
+                next_tick += frame_sec
+                now = loop.time()
         if self._active_voip_call is ctx:
             await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
             await self.notify("✅ 原生 VoIP 测试通话已接通并完成！")
@@ -1649,8 +1673,8 @@ class VoipMixin:
     ) -> tuple[int, int, int]:
         afmt = getattr(self, "_calls_audio_format", None) or {}
         rate = int(afmt.get("sampleRate") or 16000)
-        mic_desc = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
-        spk_desc = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
+        mic_cap = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
+        mic_play = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
         vw, vh, vfps = self._voip_ntg_video_dims()
         if is_video:
             cam_cap = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
@@ -1661,12 +1685,13 @@ class VoipMixin:
         await ntg.set_stream_sources(
             uid,
             ntg_mod.StreamMode.CAPTURE,
-            make_ntg_media_description(ntg_mod, microphone=mic_desc, camera=cam_cap),
+            make_ntg_media_description(ntg_mod, microphone=mic_cap, camera=cam_cap),
         )
+        # In ntgcalls v3 P2PCall, incoming remote audio is attached on PLAYBACK.microphone (never speaker).
         await ntg.set_stream_sources(
             uid,
             ntg_mod.StreamMode.PLAYBACK,
-            make_ntg_media_description(ntg_mod, speaker=spk_desc, camera=cam_play),
+            make_ntg_media_description(ntg_mod, microphone=mic_play, camera=cam_play),
         )
         return vw, vh, vfps
 

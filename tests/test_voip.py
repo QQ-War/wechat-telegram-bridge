@@ -419,8 +419,8 @@ class _FakeDhConfig:
 
 @dataclass
 class _FakeAuthParams:
-    g_a_or_b: bytes
     key_fingerprint: int
+    g_a_or_b: bytes
 
 
 @dataclass
@@ -527,7 +527,7 @@ class FakeNTgCallsInstance:
 
     async def exchange_keys(self, user_id: int, g_a_or_b: bytes, fingerprint: int) -> _FakeAuthParams:
         self.exchanged.append((user_id, g_a_or_b, fingerprint))
-        return _FakeAuthParams(g_a_or_b=b"\xbb" * 256, key_fingerprint=fingerprint or 123456789)
+        return _FakeAuthParams(key_fingerprint=fingerprint or 123456789, g_a_or_b=b"\xbb" * 256)
 
     async def connect_p2p(
         self, user_id: int, servers: list[_FakeRTCServer], versions: list[str], p2p_allowed: bool, custom=None
@@ -538,12 +538,30 @@ class FakeNTgCallsInstance:
         self.signaling_in.append((user_id, data))
 
     async def send_external_frame(self, user_id: int, device: int, data: bytes, frame_data: _FakeFrameData) -> None:
+        if int(device) == int(_FakeStreamDevice.MICROPHONE):
+            cap_desc = self.stream_sources.get((user_id, int(_FakeStreamMode.CAPTURE)))
+            mic_cfg = getattr(cap_desc, "microphone", None) if cap_desc is not None else None
+            if mic_cfg is None or int(mic_cfg.media_source) != int(_FakeMediaSource.EXTERNAL):
+                raise ValueError("External source not initialized for CAPTURE.microphone")
+            expected_bytes = (int(mic_cfg.sample_rate) * 2 // 100) * int(mic_cfg.channel_count)
+            if len(data) != expected_bytes:
+                raise ValueError(
+                    f"ntgcalls AudioStreamer expects exact 10ms frame ({expected_bytes} bytes @ "
+                    f"{mic_cfg.sample_rate}Hz), got {len(data)} bytes"
+                )
         self.external_frames.append((user_id, int(device), bytes(data), frame_data))
 
     async def stop(self, user_id: int) -> None:
         self.stopped.append(user_id)
 
     def emit_remote_frames(self, user_id: int, device: int, frames: list[_FakeFrame]) -> None:
+        play_desc = self.stream_sources.get((user_id, int(_FakeStreamMode.PLAYBACK)))
+        if int(device) == int(_FakeStreamDevice.MICROPHONE):
+            mic_play = getattr(play_desc, "microphone", None) if play_desc is not None else None
+            if mic_play is None or int(mic_play.media_source) != int(_FakeMediaSource.EXTERNAL):
+                return
+        elif int(device) == int(_FakeStreamDevice.SPEAKER):
+            return
         if self._frames_cb is not None:
             self._frames_cb(user_id, _FakeStreamMode.PLAYBACK, device, frames)
 
@@ -1279,27 +1297,37 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         card = self.b.bot.sent[-1]
         await self._wait_until(lambda: "原生接听" in (card.text or ""))
 
-        # Downlink: WeChat 1280B PCM (40ms) -> sliced into two 640B (20ms) frames sent to MICROPHONE
+        # Downlink: WeChat 1280B PCM (40ms @ 16kHz) -> sliced into four 320B (10ms) frames sent to MICROPHONE
         pcm_in = array.array("h", [1234] * 640).tobytes()
         await self.media.queue.put({"type": "audio.chunk", "trackId": 2, "pcm": pcm_in})
         await self._wait_until(
-            lambda: len([f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.MICROPHONE]) >= 2
+            lambda: len([f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.MICROPHONE]) >= 4
         )
         mic_frames = [f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.MICROPHONE]
-        self.assertEqual(len(mic_frames[0][2]), 640)
-        self.assertEqual(len(mic_frames[1][2]), 640)
+        for idx in range(4):
+            self.assertEqual(len(mic_frames[idx][2]), 320)
+        self.assertGreater(
+            mic_frames[3][3].absolute_capture_timestamp_ms,
+            mic_frames[0][3].absolute_capture_timestamp_ms,
+        )
 
-        # Uplink: Telegram SPEAKER frame -> WXCM binary PCM_S16LE frame sent to WeChat media socket
-        uplink_pcm = array.array("h", [2345] * 320).tobytes()
+        # Uplink: two 10ms (320B) PLAYBACK MICROPHONE frames -> coalesced into one 20ms (640B) WXCM PCM_S16LE frame
+        uplink_10ms_a = array.array("h", [2345] * 160).tobytes()
+        uplink_10ms_b = array.array("h", [2345] * 160).tobytes()
         self.ntg.emit_remote_frames(
             999,
-            self.ntg_mod.StreamDevice.SPEAKER,
+            self.ntg_mod.StreamDevice.MICROPHONE,
             [
                 self.ntg_mod.Frame(
                     ssrc=11,
-                    data=uplink_pcm,
+                    data=uplink_10ms_a,
                     frame_data=self.ntg_mod.FrameData(1000, self.ntg_mod.VideoRotation.VIDEO_ROTATION_0, 0, 0),
-                )
+                ),
+                self.ntg_mod.Frame(
+                    ssrc=11,
+                    data=uplink_10ms_b,
+                    frame_data=self.ntg_mod.FrameData(1010, self.ntg_mod.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                ),
             ],
         )
         await self._wait_until(lambda: len(self.media.sent_bytes) >= 1)
@@ -1307,7 +1335,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(wxcm)
         assert wxcm is not None
         self.assertEqual(wxcm["kind"], WXCM_KIND_PCM_S16LE)
-        self.assertEqual(wxcm["payload"], uplink_pcm)
+        self.assertEqual(wxcm["payload"], uplink_10ms_a + uplink_10ms_b)
 
         # Remote mic mute/unmute sync -> call.mute
         self.ntg.emit_remote_source(999, self.ntg_mod.StreamDevice.MICROPHONE, self.ntg_mod.StreamStatus.PAUSED)
@@ -2413,7 +2441,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.ntg._frames_cb(
             999,
             self.ntg_mod.StreamMode.CAPTURE,
-            self.ntg_mod.StreamDevice.SPEAKER,
+            self.ntg_mod.StreamDevice.MICROPHONE,
             [
                 self.ntg_mod.Frame(
                     ssrc=1,
@@ -2430,7 +2458,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.ntg._frames_cb(
             999,
             self.ntg_mod.StreamMode.PLAYBACK,
-            self.ntg_mod.StreamDevice.SPEAKER,
+            self.ntg_mod.StreamDevice.MICROPHONE,
             [
                 self.ntg_mod.Frame(
                     ssrc=1,
@@ -3203,22 +3231,26 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(len(ntg_inst.external_frames), 1, f"test chime dropped frames under {label}")
                 self.assertEqual(int(ntg_inst.external_frames[0][3].rotation), 0)
 
-                # 2. _configure_ntg_call_streams (voice & video)
+                # 2. _configure_ntg_call_streams (voice & video): PLAYBACK audio MUST bind microphone (not speaker)
                 await self.b._configure_ntg_call_streams(ntg_mod, ntg_inst, 999, is_video=False)
                 cap_v = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))]
                 play_v = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.PLAYBACK))]
                 self.assertIsNotNone(cap_v.microphone)
+                self.assertIsNone(cap_v.speaker)
                 self.assertIsNone(cap_v.camera)
-                self.assertIsNotNone(play_v.speaker)
+                self.assertIsNotNone(play_v.microphone)
+                self.assertIsNone(play_v.speaker)
                 self.assertIsNone(play_v.camera)
 
                 await self.b._configure_ntg_call_streams(ntg_mod, ntg_inst, 999, is_video=True)
                 cap_vid = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))]
                 play_vid = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.PLAYBACK))]
+                self.assertIsNotNone(cap_vid.microphone)
+                self.assertIsNotNone(play_vid.microphone)
                 self.assertIsNotNone(cap_vid.camera)
                 self.assertIsNotNone(play_vid.camera)
 
-                # 3. VoipCallSession.sync_remote_camera_capture + audio/video FrameData sends
+                # 3. VoipCallSession.sync_remote_camera_capture + 10ms audio / video FrameData sends
                 entry = {
                     "call_id": f"cid-{label}",
                     "kind": "direct",
@@ -3244,16 +3276,287 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 await sess.sync_remote_camera_capture(True)
                 self.assertIsNotNone(ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))].camera)
 
+                # 20ms (640B @ 16kHz) WeChat chunk must split into two 10ms (320B) ntgcalls frames
                 await sess._on_wx_audio_chunk({"pcm": b"\x00\x01" * 320})
                 await sess._on_decoded_rx_video(b"\x00" * (160 * 120 * 3 // 2), 160, 120, 90)
                 await sess._on_decoded_rx_video(b"\x00" * (160 * 120 * 3 // 2), 160, 120, 360)
                 mic_out = [f for f in ntg_inst.external_frames if f[1] == int(ntg_mod.StreamDevice.MICROPHONE)]
                 cam_out = [f for f in ntg_inst.external_frames if f[1] == int(ntg_mod.StreamDevice.CAMERA)]
-                self.assertEqual(len(mic_out), 1, f"audio FrameData rejected under {label}")
+                self.assertEqual(len(mic_out), 2, f"20ms audio must slice into two 10ms frames under {label}")
+                self.assertEqual(len(mic_out[0][2]), 320)
+                self.assertEqual(len(mic_out[1][2]), 320)
                 self.assertEqual(len(cam_out), 2, f"video FrameData rejected under {label}")
                 self.assertEqual(int(cam_out[0][3].rotation), 90)
                 self.assertEqual(int(cam_out[1][3].rotation), 0)
                 await sess.close()
+
+    async def test_dynamic_sample_rate_reconfigures_ntg_streams_and_10ms_slicer(self):
+        """When media.ready reports a different sampleRate (e.g. 24kHz), ntg CAPTURE/PLAYBACK reconfigure to match."""
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 24000, "channels": 1, "frameMs": 20},
+                        }
+                    ],
+                    "receiveTracks": [],
+                },
+            ),
+        )
+
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.answer":
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": "sr-24k",
+                                "revision": 2,
+                                "kind": "direct",
+                                "callType": "voice",
+                                "direction": "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "ownerToken": "ot-24k"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {"callId": "sr-24k", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        req_c = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c.protocol,
+                )
+            )
+        )
+        await self._wait_until(lambda: any(s.get("type") == "track.start" for s in self.media.sent))
+        cap_desc = self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))]
+        play_desc = self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.PLAYBACK))]
+        assert cap_desc.microphone is not None and play_desc.microphone is not None
+        self.assertEqual(cap_desc.microphone.sample_rate, 24000)
+        self.assertEqual(play_desc.microphone.sample_rate, 24000)
+
+        # 20ms @ 24kHz = 480 samples (960B) -> sliced into two 10ms (480B) frames for ntgcalls
+        self.ntg.external_frames.clear()
+        await self.media.queue.put({"type": "audio.chunk", "trackId": 2, "pcm": array.array("h", [500] * 480).tobytes()})
+        await self._wait_until(lambda: len(self.ntg.external_frames) >= 2)
+        self.assertEqual(len(self.ntg.external_frames[0][2]), 480)
+        self.assertEqual(len(self.ntg.external_frames[1][2]), 480)
+
+    async def test_real_ntgcalls_webrtc_p2p_bidirectional_audio_fidelity(self):
+        """End-to-end localhost WebRTC P2P loopback through real ntgcalls C++ Opus engine: clean sine SNR > 20 dB."""
+        import math
+        import os
+
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("ntgcalls binary not installed")
+
+        p_bytes = bytes.fromhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+
+        def _sine_snr_db(pcm_bytes: bytes, sample_rate: int, freq_hz: float) -> tuple[int, float]:
+            samples = array.array("h")
+            samples.frombytes(pcm_bytes)
+            nz = [i for i, s in enumerate(samples) if abs(s) > 1000]
+            if len(nz) < sample_rate // 4:
+                return 0, -99.0
+            start = nz[0] + sample_rate // 10
+            end = min(nz[-1] - sample_rate // 10, start + sample_rate // 2)
+            win = samples[start:end]
+            n = len(win)
+            if n < sample_rate // 5:
+                return 0, -99.0
+
+            def _proj(f: float) -> tuple[float, float, float]:
+                w = 2.0 * math.pi * f / sample_rate
+                cs = sum(s * math.cos(w * i) for i, s in enumerate(win)) * 2.0 / n
+                sn = sum(s * math.sin(w * i) for i, s in enumerate(win)) * 2.0 / n
+                return cs, sn, 0.5 * (cs * cs + sn * sn)
+
+            best_f = max(range(100, 1501, 10), key=lambda f: _proj(float(f))[2])
+            cs, sn, sig_p = _proj(freq_hz)
+            w = 2.0 * math.pi * freq_hz / sample_rate
+            err_p = max(
+                1e-6,
+                sum((s - (cs * math.cos(w * i) + sn * math.sin(w * i))) ** 2 for i, s in enumerate(win)) / n,
+            )
+            return best_f, 10.0 * math.log10(max(1e-6, sig_p) / err_p)
+
+        loop = asyncio.get_running_loop()
+        self.b._ntg_module_override = real_ntg
+        self.b._ntg = None
+        _, bridge_ntg = self.b._ensure_ntg()
+        peer_ntg = real_ntg.NTgCalls()
+        peer_rx_pcm = bytearray()
+        connected = asyncio.Event()
+        conn_tags: set[str] = set()
+
+        bridge_ntg.on_signaling_data(
+            lambda uid, data, p=peer_ntg: loop.call_soon_threadsafe(p.send_signaling_data, 2, bytes(data))
+        )
+        peer_ntg.on_signaling_data(
+            lambda uid, data, b_ntg=bridge_ntg: loop.call_soon_threadsafe(b_ntg.send_signaling_data, 999, bytes(data))
+        )
+
+        def _note_conn(tag: str, st: object) -> None:
+            if "CONNECTED" in str(getattr(st, "state", st)).upper():
+                conn_tags.add(tag)
+                if len(conn_tags) >= 2:
+                    loop.call_soon_threadsafe(connected.set)
+
+        bridge_ntg.on_connection_change(lambda uid, st: _note_conn("bridge", st))
+        peer_ntg.on_connection_change(lambda uid, st: _note_conn("peer", st))
+        peer_ntg.on_frames(lambda uid, mode, dev, frames: [peer_rx_pcm.extend(bytes(f.data)) for f in frames])
+
+        entry = self.b._new_call_entry(
+            "real-webrtc-1",
+            kind="direct",
+            call_type="voice",
+            caller_id="wxid_alice",
+            caller_name="Alice",
+            thread_id="wxid_alice",
+            stage="connected",
+            revision=1,
+        )
+        entry.update(claimed_by="voip", answered_by_tg=True, answered_by_voip=True)
+        ctx = {
+            "mode": "incoming_offer",
+            "user_id": 999,
+            "wx_call_id": "real-webrtc-1",
+            "entry": entry,
+            "video": False,
+            "accepted": True,
+            "tasks": set(),
+        }
+        self.b._active_voip_call = ctx
+
+        try:
+            await bridge_ntg.create_p2p_call(999)
+            await self.b._configure_ntg_call_streams(real_ntg, bridge_ntg, 999, is_video=False)
+
+            await peer_ntg.create_p2p_call(2)
+            peer_desc = real_ntg.AudioDescription(real_ntg.MediaSource.EXTERNAL, 48000, 1, "external", True)
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.CAPTURE, real_ntg.MediaDescription(peer_desc, None, None, None)
+            )
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.PLAYBACK, real_ntg.MediaDescription(peer_desc, None, None, None)
+            )
+
+            g_a_hash = await bridge_ntg.init_exchange(999, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), None)
+            g_b = await peer_ntg.init_exchange(2, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), g_a_hash)
+            auth = await bridge_ntg.exchange_keys(999, g_b, 0)
+            await peer_ntg.exchange_keys(2, auth.g_a_or_b, auth.key_fingerprint)
+
+            vers = bridge_ntg.get_protocol().library_versions
+            await bridge_ntg.connect_p2p(999, [], vers, True, None)
+            await peer_ntg.connect_p2p(2, [], vers, True, None)
+            await asyncio.wait_for(connected.wait(), timeout=5.0)
+
+            self.b._start_voip_media_session(ctx, entry, "ot-real", True)
+            await self._wait_until(lambda: any(s.get("type") == "track.start" for s in self.media.sent))
+            await asyncio.sleep(0.1)
+
+            # Stream 1.1s bidirectional audio: 440Hz 40ms WXCM chunks -> Telegram, and 660Hz 48kHz -> WeChat WXCM
+            wx_pos = 0
+            tg_pos = 0
+            t0 = loop.time()
+            for step in range(28):  # 28 * 40ms = 1.12s
+                wx_40ms = array.array(
+                    "h",
+                    [round(12000 * math.sin(2.0 * math.pi * 440.0 * (wx_pos + i) / 16000.0)) for i in range(640)],
+                ).tobytes()
+                wx_pos += 640
+                await self.media.queue.put({"type": "audio.chunk", "trackId": 2, "pcm": wx_40ms})
+
+                ts_ms = int(loop.time() * 1000)
+                for _ in range(4):
+                    tg_10ms = array.array(
+                        "h",
+                        [round(12000 * math.sin(2.0 * math.pi * 660.0 * (tg_pos + i) / 48000.0)) for i in range(480)],
+                    ).tobytes()
+                    tg_pos += 480
+                    await peer_ntg.send_external_frame(
+                        2,
+                        real_ntg.StreamDevice.MICROPHONE,
+                        tg_10ms,
+                        real_ntg.FrameData(ts_ms, real_ntg.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                    )
+                rem = (t0 + (step + 1) * 0.04) - loop.time()
+                if rem > 0:
+                    await asyncio.sleep(rem)
+
+            await asyncio.sleep(0.25)
+
+            down_freq, down_snr = _sine_snr_db(bytes(peer_rx_pcm), 48000, 440.0)
+            self.assertEqual(down_freq, 440, f"Downlink tone scrambled to {down_freq}Hz (SNR={down_snr:.1f}dB)")
+            self.assertGreater(down_snr, 20.0, f"Downlink audio noisy/garbled: SNR={down_snr:.1f}dB")
+
+            uplink_pcm = bytearray()
+            for raw_wxcm in self.media.sent_bytes:
+                parsed = decode_wxcm_frame(raw_wxcm)
+                if parsed and parsed["kind"] == WXCM_KIND_PCM_S16LE:
+                    self.assertEqual(len(parsed["payload"]), 640)
+                    uplink_pcm.extend(parsed["payload"])
+            up_freq, up_snr = _sine_snr_db(bytes(uplink_pcm), 16000, 660.0)
+            self.assertEqual(up_freq, 660, f"Uplink tone missing or scrambled to {up_freq}Hz (SNR={up_snr:.1f}dB)")
+            self.assertGreater(up_snr, 18.0, f"Uplink audio noisy/garbled: SNR={up_snr:.1f}dB")
+        finally:
+            entry["terminal"] = True
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            try:
+                await peer_ntg.stop(2)
+            except Exception:
+                pass
+            # Destroy C++ NTgCalls worker threads off the event loop so GC never stalls asyncio >1s
+            peer_ref = [peer_ntg]
+            peer_ntg = None
+            await asyncio.to_thread(peer_ref.clear)
+            if self.b._ntg is bridge_ntg:
+                ntg_ref = [bridge_ntg]
+                self.b._ntg = None
+                bridge_ntg = None
+                await asyncio.to_thread(ntg_ref.clear)
 
 
 if __name__ == "__main__":
