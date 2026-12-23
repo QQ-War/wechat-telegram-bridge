@@ -1705,7 +1705,9 @@ class VoipMixin:
         vw, vh, vfps = self._voip_ntg_video_dims()
         if is_video:
             cam_cap = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
-            cam_play = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
+            # Use 0x0 auto-resolution on PLAYBACK.camera so ntgcalls VideoReceiver preserves the remote WebRTC
+            # frame's native (width, height) instead of squashing landscape mobile buffers into portrait vw x vh.
+            cam_play = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, 0, 0, 0, "external", True)
         else:
             cam_cap = None
             cam_play = None

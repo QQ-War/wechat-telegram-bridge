@@ -255,8 +255,8 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
                 await asyncio.sleep(0.05)
             self.assertGreaterEqual(len(decoded_jpg), 1)
             raw_out, dw, dh, drot = decoded_jpg[0]
-            self.assertEqual((dw, dh, drot), (160, 120, 0))
-            self.assertEqual(len(raw_out), 160 * 120 * 3 // 2)
+            self.assertEqual((dw, dh, drot), (120, 160, 0))
+            self.assertEqual(len(raw_out), 120 * 160 * 3 // 2)
         finally:
             await enc_jpg.close()
             await dec_jpg.close()
@@ -549,10 +549,58 @@ class FakeNTgCallsInstance:
                     f"ntgcalls AudioStreamer expects exact 10ms frame ({expected_bytes} bytes @ "
                     f"{mic_cfg.sample_rate}Hz), got {len(data)} bytes"
                 )
+        elif int(device) == int(_FakeStreamDevice.CAMERA):
+            cap_desc = self.stream_sources.get((user_id, int(_FakeStreamMode.CAPTURE)))
+            cam_cfg = getattr(cap_desc, "camera", None) if cap_desc is not None else None
+            if cam_cfg is None or int(cam_cfg.media_source) != int(_FakeMediaSource.EXTERNAL):
+                raise ValueError("External source not initialized for CAPTURE.camera")
+            w = int(frame_data.width) if int(frame_data.width) > 0 else int(cam_cfg.width)
+            h = int(frame_data.height) if int(frame_data.height) > 0 else int(cam_cfg.height)
+            if w <= 0 or h <= 0 or (w & 1) or (h & 1):
+                raise ValueError(f"ntgcalls I420ImageData requires positive even dimensions, got {w}x{h}")
+            expected_bytes = w * h * 3 // 2
+            if len(data) != expected_bytes:
+                raise ValueError(
+                    f"ntgcalls I420ImageData expects {expected_bytes} bytes for {w}x{h}, got {len(data)} bytes"
+                )
         self.external_frames.append((user_id, int(device), bytes(data), frame_data))
 
     async def stop(self, user_id: int) -> None:
         self.stopped.append(user_id)
+
+    @staticmethod
+    def _scale_i420(raw: bytes, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
+        """Mirror `libyuv::I420Scale` in `ntgcalls/src/media/video_receiver.cpp`."""
+        src_cw = (src_w + 1) // 2
+        src_ch = (src_h + 1) // 2
+        src_y_sz = src_w * src_h
+        src_uv_sz = src_cw * src_ch
+        if len(raw) < src_y_sz + src_uv_sz * 2:
+            return raw
+        y_src = memoryview(raw)[:src_y_sz]
+        u_src = memoryview(raw)[src_y_sz:src_y_sz + src_uv_sz]
+        v_src = memoryview(raw)[src_y_sz + src_uv_sz:src_y_sz + src_uv_sz * 2]
+
+        dst_cw = (dst_w + 1) // 2
+        dst_ch = (dst_h + 1) // 2
+        y_dst = bytearray(dst_w * dst_h)
+        u_dst = bytearray(dst_cw * dst_ch)
+        v_dst = bytearray(dst_cw * dst_ch)
+        x_map = [(x * src_w) // dst_w for x in range(dst_w)]
+        for dy in range(dst_h):
+            sy_off = ((dy * src_h) // dst_h) * src_w
+            dy_off = dy * dst_w
+            for dx in range(dst_w):
+                y_dst[dy_off + dx] = y_src[sy_off + x_map[dx]]
+        cx_map = [(x * src_cw) // dst_cw for x in range(dst_cw)]
+        for dy in range(dst_ch):
+            sy_off = ((dy * src_ch) // dst_ch) * src_cw
+            dy_off = dy * dst_cw
+            for dx in range(dst_cw):
+                si = sy_off + cx_map[dx]
+                u_dst[dy_off + dx] = u_src[si]
+                v_dst[dy_off + dx] = v_src[si]
+        return bytes(y_dst) + bytes(u_dst) + bytes(v_dst)
 
     def emit_remote_frames(self, user_id: int, device: int, frames: list[_FakeFrame]) -> None:
         play_desc = self.stream_sources.get((user_id, int(_FakeStreamMode.PLAYBACK)))
@@ -562,6 +610,27 @@ class FakeNTgCallsInstance:
                 return
         elif int(device) == int(_FakeStreamDevice.SPEAKER):
             return
+        elif int(device) == int(_FakeStreamDevice.CAMERA):
+            cam_play = getattr(play_desc, "camera", None) if play_desc is not None else None
+            if cam_play is None or int(cam_play.media_source) != int(_FakeMediaSource.EXTERNAL):
+                return
+            delivered: list[_FakeFrame] = []
+            for f in frames:
+                fd = f.frame_data
+                sw, sh = int(fd.width), int(fd.height)
+                nw = sw if int(cam_play.width) <= 0 else int(cam_play.width)
+                nh = sh if int(cam_play.height) <= 0 else int(cam_play.height)
+                raw = f.data
+                if sw > 0 and sh > 0 and nw > 0 and nh > 0 and (nw, nh) != (sw, sh):
+                    raw = self._scale_i420(raw, sw, sh, nw, nh)
+                delivered.append(
+                    _FakeFrame(
+                        ssrc=f.ssrc,
+                        data=raw,
+                        frame_data=_FakeFrameData(fd.absolute_capture_timestamp_ms, fd.rotation, nw, nh),
+                    )
+                )
+            frames = delivered
         if self._frames_cb is not None:
             self._frames_cb(user_id, _FakeStreamMode.PLAYBACK, device, frames)
 
@@ -3613,6 +3682,260 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.b._ntg = None
                 bridge_ntg = None
                 await asyncio.to_thread(ntg_ref.clear)
+
+    async def test_portrait_video_aspect_preservation_both_directions(self):
+        """Regression test for VoIP 1v1 portrait video distortion (WeChat 3.16x wide stretch & TG 4-sided black bars)."""
+        from bridge.wechat import WXCM_KIND_H265
+        from bridge.voip_media import parse_annexb_sps_size
+
+        ffmpeg = find_ffmpeg()
+        self.assertIsNotNone(ffmpeg)
+        if not ffmpeg_supports_libx264(ffmpeg):
+            self.skipTest("ffmpeg lacks libx264")
+
+        # --- Part A (WeChat -> Telegram): landscape coded 320x180 + FLAG_ROTATE_90 against portrait (180x320) decoder
+        # must output unpadded (320, 180, rot=90) full-bleed frames (never windowboxed 180x320 with black bars),
+        # handle mid-call SPS resolution changes (160x120 -> 320x180 -> 640x360 clamped to 320x180),
+        # and decode split standalone SPS/PPS (flags=0x02) + bare IDR (flags=0x01).
+        async def _encode_h264_seq(w: int, h: int, luma: int = 210) -> list[tuple[int, bytes]]:
+            pkts: list[tuple[int, bytes]] = []
+            enc = FFmpegVideoEncoder(
+                codec="h264",
+                max_width=max(w, h),
+                max_height=min(w, h),
+                max_fps=15,
+                on_packet=lambda _k, fl, p: self._append_async(pkts, (fl, p)),
+                ffmpeg_path=ffmpeg,
+            )
+            try:
+                frame = (bytes([luma]) * (w * h)) + (b"\x80" * (w * h // 2))
+                for _ in range(4):
+                    await enc.push_i420(frame, w, h, rotation_deg=90)
+                    await asyncio.sleep(0.06)
+                await self._wait_until(lambda: len(pkts) >= 3, timeout=4.0)
+                return pkts
+            finally:
+                await enc.close()
+
+        seq_320x180 = await _encode_h264_seq(320, 180, luma=210)
+        seq_160x120 = await _encode_h264_seq(160, 120, luma=190)
+        seq_640x360 = await _encode_h264_seq(640, 360, luma=200)
+        au_320x180 = seq_320x180[0][1]
+        au_160x120 = seq_160x120[0][1]
+        au_640x360 = seq_640x360[0][1]
+        self.assertEqual(parse_annexb_sps_size(WXCM_KIND_H264, au_320x180), (320, 180))
+        self.assertEqual(parse_annexb_sps_size(WXCM_KIND_H264, au_160x120), (160, 120))
+        self.assertEqual(parse_annexb_sps_size(WXCM_KIND_H264, au_640x360), (640, 360))
+
+        # Verify HEVC SPS parser on real ITU-T H.265 Main Profile 1280x720 SPS NALU
+        hevc_sps_1280x720 = (
+            b"\x00\x00\x00\x01"
+            b"\x42\x01\x01\x01\x60\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x5d\xa0\x02\x80\x80\x2d\x16\x59"
+        )
+        self.assertEqual(parse_annexb_sps_size(WXCM_KIND_H265, hevc_sps_1280x720), (1280, 720))
+
+        rx_frames: list[tuple[bytes, int, int, int]] = []
+        dec = FFmpegVideoDecoder(
+            out_width=180,
+            out_height=320,
+            on_frame=lambda raw, w, h, r: self._append_async(rx_frames, (raw, w, h, r)),
+            ffmpeg_path=ffmpeg,
+        )
+        try:
+            # 1) 320x180 + FLAG_ROTATE_90 -> unpadded (320, 180, 90), bright edge pixels (no Y=16 black bars)
+            for fl, au in seq_320x180:
+                await dec.push_packet(WXCM_KIND_H264, (fl & 0x01) | 0x04, au)
+            await self._wait_until(lambda: len(rx_frames) >= 1, timeout=4.0)
+            raw0, w0, h0, rot0 = rx_frames[-1]
+            self.assertEqual((w0, h0, rot0), (320, 180, 90))
+            # Check top-row center and bottom-row center luma: must be ~210 (bright), never 16 (BT.601 black pad)
+            self.assertGreater(raw0[160], 170)
+            self.assertGreater(raw0[(180 - 1) * 320 + 160], 170)
+
+            # 2) Mid-call SPS change to 160x120 (4:3) + rot=0 -> restarts cleanly at (160, 120, 0)
+            prev_n = len(rx_frames)
+            for fl, au in seq_160x120:
+                await dec.push_packet(WXCM_KIND_H264, fl & 0x01, au)
+            await self._wait_until(lambda: any((f[1], f[2]) == (160, 120) for f in rx_frames[prev_n:]), timeout=4.0)
+            f_43 = next(f for f in rx_frames[prev_n:] if (f[1], f[2]) == (160, 120))
+            self.assertEqual(f_43[3], 0)
+
+            # 3) Oversized 640x360 + rot=90 clamped proportionally to (320, 180, 90) within (180, 320) bounds
+            prev_n = len(rx_frames)
+            for fl, au in seq_640x360:
+                await dec.push_packet(WXCM_KIND_H264, (fl & 0x01) | 0x04, au)
+            await self._wait_until(lambda: len(rx_frames) > prev_n and (rx_frames[-1][1], rx_frames[-1][2]) == (320, 180), timeout=4.0)
+            self.assertEqual(rx_frames[-1][3], 90)
+
+            # 4) JPEG with rotation flag 0x04 (90 deg) and 120x160 portrait inside (180, 320) -> unpadded (120, 160, 90)
+            prev_n = len(rx_frames)
+            jpg_120x160 = _make_jpeg_bytes(120, 160)
+            await dec.push_packet(WXCM_KIND_JPEG, 0x04, jpg_120x160)
+            await self._wait_until(lambda: len(rx_frames) > prev_n, timeout=3.0)
+            self.assertEqual(rx_frames[-1][1:], (120, 160, 90))
+        finally:
+            await dec.close()
+
+        # 5) Split standalone SPS/PPS config packet (flags=0x02, no VCL) followed by bare IDR (flags=0x01, no SPS/PPS)
+        idr_idx = au_160x120.find(b"\x00\x00\x00\x01\x65")
+        if idr_idx < 0:
+            idr_idx = au_160x120.find(b"\x00\x00\x01\x65")
+        self.assertGreater(idr_idx, 0)
+        cfg_only = au_160x120[:idr_idx]
+        bare_idr = au_160x120[idr_idx:]
+        split_rx: list[tuple[int, int, int]] = []
+        dec_split = FFmpegVideoDecoder(
+            out_width=180,
+            out_height=320,
+            on_frame=lambda _raw, w, h, r: self._append_async(split_rx, (w, h, r)),
+            ffmpeg_path=ffmpeg,
+        )
+        try:
+            await dec_split.push_packet(WXCM_KIND_H264, 0x02, cfg_only)
+            await dec_split.push_packet(WXCM_KIND_H264, 0x05, bare_idr)
+            for fl, au in seq_160x120[1:]:
+                await dec_split.push_packet(WXCM_KIND_H264, (fl & 0x01) | 0x04, au)
+            await self._wait_until(lambda: len(split_rx) >= 1, timeout=4.0)
+            self.assertEqual(split_rx[0], (160, 120, 90))
+        finally:
+            await dec_split.close()
+
+        # --- Part B (Telegram -> WeChat): PLAYBACK.camera must use 0x0 auto-resolution (including after 24kHz audio
+        # reconfigure) so ntgcalls VideoReceiver never squashes a 320x180 landscape mobile sensor frame (rot=90)
+        # into 720x1280 before encoding (which caused the 3.16x horizontal face stretch on WeChat).
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 24000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 1280, "maxHeight": 720, "maxFps": 20},
+                        },
+                    ],
+                    "receiveTracks": [
+                        {
+                            "media": "video",
+                            "id": 65538,
+                            "generation": 1,
+                            "direction": "receive",
+                            "active": True,
+                            "format": {"codec": "h264", "mode": "passthrough", "maxWidth": 1280, "maxHeight": 720, "maxFps": 20},
+                        }
+                    ],
+                },
+            ),
+        )
+
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.answer":
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": "vid-aspect-1",
+                                "revision": 2,
+                                "kind": "direct",
+                                "callType": "video",
+                                "direction": "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "ownerToken": "ot-va1"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        self.media.sent_bytes.clear()
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {
+                    "callId": "vid-aspect-1",
+                    "revision": 1,
+                    "kind": "direct",
+                    "callType": "video",
+                    "callerId": "wxid_alice",
+                },
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        play_init = self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.PLAYBACK))]
+        assert play_init.camera is not None
+        self.assertEqual((play_init.camera.width, play_init.camera.height), (0, 0))
+
+        req_c = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c.protocol,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: len([s for s in self.media.sent if s.get("type") == "track.start"]) >= 2
+        )
+        # Even after 24kHz audio rate reconfigure, PLAYBACK.camera must remain 0x0 auto-resolution
+        play_after = self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.PLAYBACK))]
+        assert play_after.camera is not None
+        self.assertEqual((play_after.camera.width, play_after.camera.height), (0, 0))
+
+        # Telegram mobile sends 320x180 landscape buffer + VIDEO_ROTATION_90 (portrait selfie)
+        tg_cam_320x180 = _make_i420_quadrant_frame(320, 180)
+        for idx in range(3):
+            self.ntg.emit_remote_frames(
+                999,
+                self.ntg_mod.StreamDevice.CAMERA,
+                [
+                    self.ntg_mod.Frame(
+                        ssrc=55,
+                        data=tg_cam_320x180,
+                        frame_data=self.ntg_mod.FrameData(
+                            2000 + idx * 50,
+                            self.ntg_mod.VideoRotation.VIDEO_ROTATION_90,
+                            320,
+                            180,
+                        ),
+                    )
+                ],
+            )
+            await asyncio.sleep(0.06)
+
+        await self._wait_until(
+            lambda: any((decode_wxcm_frame(b) or {}).get("kind") == WXCM_KIND_H264 for b in self.media.sent_bytes),
+            timeout=4.0,
+        )
+        tx_h264 = next(
+            decode_wxcm_frame(b)
+            for b in self.media.sent_bytes
+            if (decode_wxcm_frame(b) or {}).get("kind") == WXCM_KIND_H264
+        )
+        assert tx_h264 is not None
+        self.assertEqual(tx_h264["flags"] & 0x0C, 0x04)  # FLAG_ROTATE_90 -> WeChat rotates +90 CW to 180x320 (9:16)
+        self.assertEqual(parse_annexb_sps_size(WXCM_KIND_H264, tx_h264["payload"]), (320, 180))
 
 
 if __name__ == "__main__":

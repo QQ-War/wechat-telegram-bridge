@@ -77,8 +77,8 @@ def make_ntg_frame_data(
     return ntg_mod.FrameData(int(timestamp_ms), rot_val, int(width), int(height))
 
 
-def _decode_jpeg_to_i420(payload: bytes, out_w: int, out_h: int) -> bytes | None:
-    """Decode a single JPEG frame into a letterboxed (out_w x out_h) planar I420 buffer using Pillow."""
+def _decode_jpeg_to_i420(payload: bytes, max_w: int, max_h: int) -> tuple[bytes, int, int] | None:
+    """Decode a single JPEG frame into an unpadded proportional planar I420 buffer within (max_w, max_h)."""
     from PIL import Image
 
     with Image.open(io.BytesIO(payload)) as im:
@@ -86,21 +86,19 @@ def _decode_jpeg_to_i420(payload: bytes, out_w: int, out_h: int) -> bytes | None
         if src_w <= 0 or src_h <= 0:
             return None
         ycbcr = im.convert("YCbCr")
-        scale = min(out_w / src_w, out_h / src_h)
-        scaled_w = max(2, min(out_w, int(round(src_w * scale / 2.0)) * 2))
-        scaled_h = max(2, min(out_h, int(round(src_h * scale / 2.0)) * 2))
+        lim_long = max(2, max(int(max_w), int(max_h)))
+        lim_short = max(2, min(int(max_w), int(max_h)))
+        box_w, box_h = (lim_long, lim_short) if src_w >= src_h else (lim_short, lim_long)
+        scale = min(1.0, box_w / src_w, box_h / src_h)
+        scaled_w = max(2, min(box_w, int(round(src_w * scale / 2.0)) * 2))
+        scaled_h = max(2, min(box_h, int(round(src_h * scale / 2.0)) * 2))
         if (scaled_w, scaled_h) != (src_w, src_h):
             ycbcr = ycbcr.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
-        if (scaled_w, scaled_h) != (out_w, out_h):
-            # Black in BT.601 YCbCr is (16, 128, 128)
-            canvas = Image.new("YCbCr", (out_w, out_h), (16, 128, 128))
-            canvas.paste(ycbcr, ((out_w - scaled_w) // 2, (out_h - scaled_h) // 2))
-            ycbcr = canvas
         y_ch, cb_ch, cr_ch = ycbcr.split()
-        half = (out_w // 2, out_h // 2)
+        half = (scaled_w // 2, scaled_h // 2)
         u_plane = cb_ch.resize(half, Image.Resampling.BILINEAR).tobytes()
         v_plane = cr_ch.resize(half, Image.Resampling.BILINEAR).tobytes()
-        return y_ch.tobytes() + u_plane + v_plane
+        return y_ch.tobytes() + u_plane + v_plane, scaled_w, scaled_h
 
 
 def pcm_peak(data: bytes) -> int:
@@ -603,8 +601,274 @@ async def _drain_ffmpeg_stderr(proc: asyncio.subprocess.Process, label: str) -> 
         raise
 
 
+_MAX_SPS_CROP_PIXELS = 127
+_H264_HIGH_PROFILES = frozenset({100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135})
+
+
+class _RbspBitReader:
+    """Bit-level ITU-T H.264/H.265 RBSP reader stripping `00 00 03` emulation-prevention bytes."""
+
+    __slots__ = ("_buf", "_pos", "_nbits")
+
+    def __init__(self, nalu: bytes | memoryview) -> None:
+        raw = bytearray()
+        zeros = 0
+        for b in nalu:
+            if zeros >= 2 and b == 3:
+                zeros = 0
+                continue
+            raw.append(b)
+            zeros = zeros + 1 if b == 0 else 0
+        self._buf = bytes(raw)
+        self._pos = 0
+        self._nbits = len(self._buf) * 8
+
+    def skip(self, count: int) -> bool:
+        if count < 0 or self._pos + count > self._nbits:
+            return False
+        self._pos += count
+        return True
+
+    def read(self, count: int) -> int | None:
+        if count < 0 or self._pos + count > self._nbits:
+            return None
+        val = 0
+        buf = self._buf
+        pos = self._pos
+        for _ in range(count):
+            val = (val << 1) | ((buf[pos >> 3] >> (7 - (pos & 7))) & 1)
+            pos += 1
+        self._pos = pos
+        return val
+
+    def ue(self) -> int | None:
+        zeros = 0
+        while True:
+            bit = self.read(1)
+            if bit is None:
+                return None
+            if bit == 1:
+                break
+            zeros += 1
+            if zeros > 24:
+                return None
+        if zeros == 0:
+            return 0
+        tail = self.read(zeros)
+        return None if tail is None else ((1 << zeros) - 1 + tail)
+
+    def se(self) -> int | None:
+        code = self.ue()
+        if code is None:
+            return None
+        mag = (code + 1) >> 1
+        return mag if (code & 1) else -mag
+
+
+def _skip_h264_scaling_list(bits: _RbspBitReader, size: int) -> bool:
+    last_scale = 8
+    next_scale = 8
+    for _ in range(size):
+        if next_scale != 0:
+            delta = bits.se()
+            if delta is None:
+                return False
+            next_scale = (last_scale + delta) % 256
+        if next_scale != 0:
+            last_scale = next_scale
+    return True
+
+
+def _parse_h264_sps_nalu(nalu: bytes | memoryview) -> tuple[int, int] | None:
+    if len(nalu) < 4 or (nalu[0] & 0x80) != 0 or (nalu[0] & 0x1F) != 7:
+        return None
+    bits = _RbspBitReader(nalu)
+    if not bits.skip(8):
+        return None
+    profile = bits.read(8)
+    if profile is None or not bits.skip(16) or bits.ue() is None:
+        return None
+    chroma_format_idc = 1
+    separate_colour_plane_flag = 0
+    if profile in _H264_HIGH_PROFILES:
+        cf = bits.ue()
+        if cf is None or cf > 3:
+            return None
+        chroma_format_idc = cf
+        if chroma_format_idc == 3:
+            scp = bits.read(1)
+            if scp is None:
+                return None
+            separate_colour_plane_flag = scp
+        if bits.ue() is None or bits.ue() is None or not bits.skip(1):
+            return None
+        seq_scaling = bits.read(1)
+        if seq_scaling is None:
+            return None
+        if seq_scaling == 1:
+            cnt = 8 if chroma_format_idc != 3 else 12
+            for idx in range(cnt):
+                present = bits.read(1)
+                if present is None:
+                    return None
+                if present == 1 and not _skip_h264_scaling_list(bits, 16 if idx < 6 else 64):
+                    return None
+    if bits.ue() is None:
+        return None
+    poc_type = bits.ue()
+    if poc_type == 0:
+        if bits.ue() is None:
+            return None
+    elif poc_type == 1:
+        if not bits.skip(1) or bits.se() is None or bits.se() is None:
+            return None
+        cycle_len = bits.ue()
+        if cycle_len is None or cycle_len > 255:
+            return None
+        for _ in range(cycle_len):
+            if bits.se() is None:
+                return None
+    elif poc_type != 2:
+        return None
+    if bits.ue() is None or not bits.skip(1):
+        return None
+    w_mbs = bits.ue()
+    h_units = bits.ue()
+    frames_only = bits.read(1)
+    if w_mbs is None or h_units is None or frames_only is None:
+        return None
+    coded_w = (w_mbs + 1) * 16
+    coded_h = (h_units + 1) * 16 * (2 - frames_only)
+    if frames_only == 0 and not bits.skip(1):
+        return None
+    if not bits.skip(1):
+        return None
+    cropping = bits.read(1)
+    if cropping is None:
+        return None
+    if cropping == 1:
+        left, right, top, bottom = bits.ue(), bits.ue(), bits.ue(), bits.ue()
+        if left is None or right is None or top is None or bottom is None:
+            return None
+        chroma_array_type = chroma_format_idc if separate_colour_plane_flag == 0 else 0
+        if chroma_array_type == 0:
+            crop_unit_x, crop_unit_y = 1, 2 - frames_only
+        else:
+            sub_w = 2 if chroma_array_type in (1, 2) else 1
+            sub_h = 2 if chroma_array_type == 1 else 1
+            crop_unit_x, crop_unit_y = sub_w, sub_h * (2 - frames_only)
+        crop_x = crop_unit_x * (left + right)
+        crop_y = crop_unit_y * (top + bottom)
+        if crop_x > _MAX_SPS_CROP_PIXELS or crop_y > _MAX_SPS_CROP_PIXELS:
+            return None
+        width, height = coded_w - crop_x, coded_h - crop_y
+    else:
+        width, height = coded_w, coded_h
+    return (width, height) if (width > 0 and height > 0) else None
+
+
+def _parse_h265_sps_nalu(nalu: bytes | memoryview) -> tuple[int, int] | None:
+    if len(nalu) < 15 or (nalu[0] & 0x81) != 0 or (nalu[1] & 0xF8) != 0 or ((nalu[0] >> 1) & 0x3F) != 33:
+        return None
+    bits = _RbspBitReader(nalu)
+    if not bits.skip(20):  # 16-bit NAL header + 4-bit sps_video_parameter_set_id
+        return None
+    max_sub = bits.read(3)
+    if max_sub is None or max_sub > 6 or not bits.skip(97):  # temporal_id_nesting_flag + general PTL (88) + level (8)
+        return None
+    if max_sub > 0:
+        prof_pres: list[int] = []
+        lvl_pres: list[int] = []
+        for _ in range(max_sub):
+            pp, lp = bits.read(1), bits.read(1)
+            if pp is None or lp is None:
+                return None
+            prof_pres.append(pp)
+            lvl_pres.append(lp)
+        if not bits.skip((8 - max_sub) * 2):
+            return None
+        for idx in range(max_sub):
+            if prof_pres[idx] and not bits.skip(88):
+                return None
+            if lvl_pres[idx] and not bits.skip(8):
+                return None
+    if bits.ue() is None:
+        return None
+    chroma_format_idc = bits.ue()
+    if chroma_format_idc is None or chroma_format_idc > 3:
+        return None
+    if chroma_format_idc == 3 and not bits.skip(1):
+        return None
+    coded_w = bits.ue()
+    coded_h = bits.ue()
+    conf_win = bits.read(1)
+    if coded_w is None or coded_h is None or conf_win is None:
+        return None
+    if conf_win == 1:
+        left, right, top, bottom = bits.ue(), bits.ue(), bits.ue(), bits.ue()
+        if left is None or right is None or top is None or bottom is None:
+            return None
+        sub_w = 2 if chroma_format_idc in (1, 2) else 1
+        sub_h = 2 if chroma_format_idc == 1 else 1
+        crop_x = sub_w * (left + right)
+        crop_y = sub_h * (top + bottom)
+        if crop_x > _MAX_SPS_CROP_PIXELS or crop_y > _MAX_SPS_CROP_PIXELS:
+            return None
+        width, height = coded_w - crop_x, coded_h - crop_y
+    else:
+        width, height = coded_w, coded_h
+    return (width, height) if (width > 0 and height > 0) else None
+
+
+def _iter_annexb_nalus(payload: bytes | bytearray | memoryview) -> list[tuple[int, int, memoryview]]:
+    mv = memoryview(payload)
+    matches = list(_START_CODE_RE.finditer(payload))
+    out: list[tuple[int, int, memoryview]] = []
+    for idx, m in enumerate(matches):
+        start = m.start()
+        body_start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(payload)
+        if body_start < end:
+            out.append((start, end, mv[body_start:end]))
+    return out
+
+
+def parse_annexb_sps_size(kind: int, payload: bytes | bytearray | memoryview) -> tuple[int, int] | None:
+    """Return cropped coded `(width, height)` from any H.264/H.265 SPS NALU in `payload`, or `None`."""
+    if kind not in (WXCM_KIND_H264, WXCM_KIND_H265) or not payload:
+        return None
+    best: tuple[int, int] | None = None
+    for _, _, body in _iter_annexb_nalus(payload):
+        parsed = _parse_h264_sps_nalu(body) if kind == WXCM_KIND_H264 else _parse_h265_sps_nalu(body)
+        if parsed is not None:
+            if best is None or (max(parsed), min(parsed)) >= (max(best), min(best)):
+                best = parsed
+    return best
+
+
+def _extract_annexb_config_and_vcl(kind: int, payload: bytes) -> tuple[bytes | None, bool]:
+    """Return `(parameter_set_nalus_with_start_codes | None, has_vcl_slice)` for an H.264/H.265 AU."""
+    cfg = bytearray()
+    has_vcl = False
+    for start, end, body in _iter_annexb_nalus(payload):
+        hdr = body[0]
+        if kind == WXCM_KIND_H264:
+            nt = hdr & 0x1F
+            if nt in (7, 8):
+                cfg.extend(payload[start:end])
+            elif 1 <= nt <= 5:
+                has_vcl = True
+        elif kind == WXCM_KIND_H265:
+            nt = (hdr >> 1) & 0x3F
+            if nt in (32, 33, 34):
+                cfg.extend(payload[start:end])
+            elif 0 <= nt <= 31:
+                has_vcl = True
+    return (bytes(cfg) if cfg else None), has_vcl
+
+
 class FFmpegVideoDecoder:
-    """Async low-latency FFmpeg pipe decoder: WXCM (H.264 / H.265 / JPEG) -> fixed-canvas I420 (YUV420p)."""
+    """Async low-latency FFmpeg pipe decoder: WXCM (H.264 / H.265 / JPEG) -> true-aspect I420 (YUV420p)."""
 
     def __init__(
         self,
@@ -626,6 +890,10 @@ class FFmpegVideoDecoder:
         self.ffmpeg_path = ffmpeg_path or find_ffmpeg()
         self._proc: asyncio.subprocess.Process | None = None
         self._cur_kind: int | None = None
+        self._cur_dims: tuple[int, int] | None = None
+        self._cur_pad: bool = False
+        self._sps_dims: dict[int, tuple[int, int]] = {}
+        self._cached_config: dict[int, bytes] = {}
         self._cur_rot: int = 0
         self._rot_queue: deque[int] = deque(maxlen=64)
         self._primed_avio: bool = False
@@ -663,6 +931,13 @@ class FFmpegVideoDecoder:
                 self._need_kf = False
 
         if inter_coded:
+            cfg_nalus, has_vcl = _extract_annexb_config_and_vcl(kind, payload)
+            if cfg_nalus is not None:
+                self._cached_config[kind] = cfg_nalus
+                if sps_size := parse_annexb_sps_size(kind, cfg_nalus):
+                    self._sps_dims[kind] = sps_size
+            if not has_vcl and cfg_nalus is not None:
+                return  # Parameter-set-only AU cached for the following VCL slice
             if self._proc is not None and self._proc.returncode is not None:
                 self._seen_kf = False
                 self._need_kf = True
@@ -688,11 +963,16 @@ class FFmpegVideoDecoder:
             self._writer_task = asyncio.create_task(self._writer_loop())
         await self._queue.put((kind, flags, payload))
 
-    async def _ensure_proc(self, kind: int) -> asyncio.subprocess.Process | None:
+    async def _ensure_proc(
+        self, kind: int, out_w: int, out_h: int, *, pad_canvas: bool = False
+    ) -> asyncio.subprocess.Process | None:
+        w, h = max(16, int(out_w) & ~1), max(16, int(out_h) & ~1)
         if (
             self._proc is not None
             and self._proc.returncode is None
             and self._cur_kind == kind
+            and self._cur_dims == (w, h)
+            and self._cur_pad == pad_canvas
         ):
             return self._proc
         await self._stop_proc()
@@ -705,8 +985,10 @@ class FFmpegVideoDecoder:
         }.get(kind)
         if demuxer is None:
             return None
-        w, h = self.out_width, self.out_height
-        vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+        if pad_canvas:
+            vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+        else:
+            vf = f"scale={w}:{h},format=yuv420p"
         proc = await asyncio.create_subprocess_exec(
             self.ffmpeg_path,
             "-hide_banner", "-loglevel", "error",
@@ -727,6 +1009,8 @@ class FFmpegVideoDecoder:
         )
         self._proc = proc
         self._cur_kind = kind
+        self._cur_dims = (w, h)
+        self._cur_pad = pad_canvas
         self._rot_queue.clear()
         self._primed_avio = False
         self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h))
@@ -743,12 +1027,14 @@ class FFmpegVideoDecoder:
                 if kind == WXCM_KIND_JPEG:
                     if self._proc is not None:
                         await self._stop_proc()
+                    rot = wxcm_flag_to_rotation(flags)
                     try:
-                        i420 = await asyncio.to_thread(_decode_jpeg_to_i420, payload, self.out_width, self.out_height)
+                        dec_jpg = await asyncio.to_thread(_decode_jpeg_to_i420, payload, self.out_width, self.out_height)
                     except Exception:
-                        i420 = None
-                    if i420 is not None and not self._closed:
-                        await self.on_frame(i420, self.out_width, self.out_height, 0)
+                        dec_jpg = None
+                    if dec_jpg is not None and not self._closed:
+                        i420, jw, jh = dec_jpg
+                        await self.on_frame(i420, jw, jh, rot)
                     continue
                 if (
                     kind in (WXCM_KIND_H264, WXCM_KIND_H265)
@@ -760,9 +1046,35 @@ class FFmpegVideoDecoder:
                     await self._request_kf_maybe()
                     continue
                 rot = wxcm_flag_to_rotation(flags) if kind in (WXCM_KIND_H264, WXCM_KIND_H265) else 0
-                proc = await self._ensure_proc(kind)
+                pkt_cfg: bytes | None = None
+                if kind in (WXCM_KIND_H264, WXCM_KIND_H265):
+                    pkt_cfg, _ = _extract_annexb_config_and_vcl(kind, payload)
+                    if pkt_cfg is not None:
+                        self._cached_config[kind] = pkt_cfg
+                        if pkt_sps := parse_annexb_sps_size(kind, pkt_cfg):
+                            self._sps_dims[kind] = pkt_sps
+                sps_dims = self._sps_dims.get(kind)
+                if sps_dims is not None:
+                    dec_w, dec_h = fit_even_dims(sps_dims[0], sps_dims[1], self.out_width, self.out_height)
+                    pad_canvas = False
+                    if (
+                        self._proc is not None
+                        and self._proc.returncode is None
+                        and self._cur_kind == kind
+                        and self._cur_dims is not None
+                        and (dec_w, dec_h) != self._cur_dims
+                        and not (flags & 0x01)
+                    ):
+                        dec_w, dec_h = self._cur_dims
+                        pad_canvas = self._cur_pad
+                else:
+                    dec_w, dec_h = self.out_width, self.out_height
+                    pad_canvas = True
+                proc = await self._ensure_proc(kind, dec_w, dec_h, pad_canvas=pad_canvas)
                 if proc is None or proc.stdin is None:
                     continue
+                if not self._primed_avio and pkt_cfg is None and (cached_cfg := self._cached_config.get(kind)):
+                    payload = cached_cfg + payload
                 self._cur_rot = rot
                 self._rot_queue.append(rot)
                 # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + trailing_zero_8bits (0x00)
@@ -809,6 +1121,8 @@ class FFmpegVideoDecoder:
 
     async def _stop_proc(self) -> None:
         proc, self._proc = self._proc, None
+        self._cur_dims = None
+        self._cur_pad = False
         reader, self._reader_task = self._reader_task, None
         err_t, self._stderr_task = self._stderr_task, None
         current = asyncio.current_task()
@@ -942,7 +1256,7 @@ class FFmpegVideoEncoder:
     def submit_i420(self, data: bytes, width: int, height: int, rotation_deg: int = 0) -> None:
         if self._closed or width <= 0 or height <= 0:
             return
-        expected = width * height * 3 // 2
+        expected = width * height + 2 * ((width + 1) // 2) * ((height + 1) // 2)
         if len(data) < expected:
             return
         if len(data) > expected:
@@ -1422,9 +1736,9 @@ class VoipCallSession:
         cam_play = (
             self.ntg_mod.VideoDescription(
                 self.ntg_mod.MediaSource.EXTERNAL,
-                self.tg_video_width,
-                self.tg_video_height,
-                self.tg_video_fps,
+                0,
+                0,
+                0,
                 "external",
                 True,
             )
