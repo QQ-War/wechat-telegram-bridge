@@ -187,6 +187,7 @@ class VoipMixin:
         self._voip_login_code_buf: str = ""
         self._voip_login_code_msg_id: int | None = None
         self._voip_qr_msgs: list[int] = []
+        self._voip_password_msgs: list[int] = []
         self._voip_qr_task: asyncio.Task | None = None
 
         # Active single-line P2P call context between voip_user and owner_id
@@ -690,6 +691,9 @@ class VoipMixin:
         self._cancel_voip_qr_task()
         self._voip_login_step = None
         self._voip_login_code_buf = ""
+        chat_id = getattr(event, "chat_id", None) or self.owner_id
+        if chat_id:
+            await self._clear_voip_password_msgs(chat_id)
         sub = (arg or "").strip().lower()
         if sub in ("on", "enable") and self._voip_authorized:
             self.store.set("voip_enabled", "1")
@@ -728,6 +732,7 @@ class VoipMixin:
             self._voip_login_code_buf = ""
             await event.answer()
             await self._clear_voip_qr_msgs(event.chat_id)
+            await self._clear_voip_password_msgs(event.chat_id, keep_msg_id=getattr(event, "message_id", None))
             text, btns = self._voip_panel_view()
             await self._edit_or_send_voip(event, text, buttons=btns)
             return
@@ -763,6 +768,7 @@ class VoipMixin:
                 return
             self._cancel_voip_qr_task()
             await self._clear_voip_qr_msgs(event.chat_id)
+            await self._clear_voip_password_msgs(event.chat_id, keep_msg_id=getattr(event, "message_id", None))
             self._voip_login_code_buf = ""
             self._voip_login_step = "phone"
             await event.answer()
@@ -783,6 +789,7 @@ class VoipMixin:
                 return
             await event.answer("正在生成话务小号登录二维码…")
             self._cancel_voip_qr_task()
+            await self._clear_voip_password_msgs(event.chat_id)
             self._voip_login_step = "qr"
             self._voip_qr_task = self._spawn_bg(self._run_voip_qr_login(event.chat_id))
             return
@@ -828,15 +835,17 @@ class VoipMixin:
             client = self._ensure_voip_client()
             if client is None:
                 self._voip_login_step = None
+                await self._clear_voip_password_msgs(event.chat_id)
                 return True
             try:
                 await client.sign_in(password=text)
             except errors.PasswordHashInvalidError:
-                await self.bot.send_message(
+                msg = await self.bot.send_message(
                     event.chat_id,
                     "⚠️ 两步验证密码不正确，请重新发送密码：",
                     buttons=[[Button.inline("✖️ 取消登录", b"voip:cancel")]],
                 )
+                self._remember_voip_password_msg(msg)
                 return True
             await self._finish_voip_interactive_login(event.chat_id)
             return True
@@ -978,12 +987,13 @@ class VoipMixin:
             self._voip_login_step = "password"
             self._voip_login_code_buf = ""
             await self._clear_voip_keypad(chat_id, "✅ 验证码校验通过。", keypad_event=keypad_event)
-            await self.bot.send_message(
+            msg = await self.bot.send_message(
                 chat_id,
                 "🔐 <b>话务小号登录 · 第 3 步：输入两步验证密码</b>\n请直接发送该小号的两步验证密码（读取后会立即删除消息）：",
                 parse_mode="html",
                 buttons=[[Button.inline("✖️ 取消登录", b"voip:cancel")]],
             )
+            self._remember_voip_password_msg(msg)
             return
         except errors.PhoneCodeInvalidError:
             self._voip_login_code_buf = ""
@@ -1016,6 +1026,20 @@ class VoipMixin:
             with contextlib.suppress(Exception):
                 await self.bot.delete_messages(chat_id, list(self._voip_qr_msgs))
             self._voip_qr_msgs.clear()
+
+    def _remember_voip_password_msg(self, msg: Any) -> None:
+        mid = getattr(msg, "id", None)
+        if mid is not None and mid not in self._voip_password_msgs:
+            self._voip_password_msgs.append(mid)
+
+    async def _clear_voip_password_msgs(self, chat_id: int, *, keep_msg_id: int | None = None) -> None:
+        if not self._voip_password_msgs:
+            return
+        ids = [mid for mid in self._voip_password_msgs if mid != keep_msg_id]
+        self._voip_password_msgs.clear()
+        if ids:
+            with contextlib.suppress(Exception):
+                await self.bot.delete_messages(chat_id, ids)
 
     async def _run_voip_qr_login(self, chat_id: int) -> None:
         client = self._ensure_voip_client()
@@ -1057,12 +1081,13 @@ class VoipMixin:
         except errors.SessionPasswordNeededError:
             await self._clear_voip_qr_msgs(chat_id)
             self._voip_login_step = "password"
-            await self.bot.send_message(
+            msg = await self.bot.send_message(
                 chat_id,
                 "🔐 <b>已扫码确认，请输入话务小号的两步验证密码</b>\n我读取后会立即删除你的消息：",
                 parse_mode="html",
                 buttons=[[Button.inline("✖️ 取消登录", b"voip:cancel")]],
             )
+            self._remember_voip_password_msg(msg)
         except asyncio.CancelledError:
             await self._clear_voip_qr_msgs(chat_id)
             raise
@@ -1081,6 +1106,8 @@ class VoipMixin:
         self._voip_login_step = None
         self._voip_login_code_buf = ""
         self._voip_login_code_msg_id = None
+        await self._clear_voip_qr_msgs(chat_id)
+        await self._clear_voip_password_msgs(chat_id)
         ok = await self._activate_authorized_voip(notify_chat=chat_id)
         if not ok:
             return

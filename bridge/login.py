@@ -148,6 +148,7 @@ class LoginMixin:
         self.login_code_buf = ""
         self.login_code_msg_id: int | None = None
         self.login_msgs: list[int] = []  # QR messages to clean up
+        self.login_password_msgs: list[int] = []  # 2FA password prompt messages to clean up
         self.qr_task: asyncio.Task | None = None
         self.wx_ready = False
         self.wx_login_lock = asyncio.Lock()
@@ -248,6 +249,9 @@ class LoginMixin:
             self._cancel_qr_task()
             self.login_code_buf = ""
             await event.answer()
+            await self._clear_login_password_msgs(
+                event.chat_id, keep_msg_id=None if was_phone else getattr(event, "message_id", None)
+            )
             if was_phone:
                 await self.bot.send_message(event.chat_id, "已返回登录方式选择：", buttons=Button.clear())
             await self._ask_method_chat(event.chat_id, edit_event=None if was_phone else event)
@@ -255,6 +259,7 @@ class LoginMixin:
         if data == "tg:qr":
             was_phone = self.login_step == "phone"
             await event.answer("正在生成二维码…")
+            await self._clear_login_password_msgs(event.chat_id)
             if was_phone:
                 await self.bot.send_message(event.chat_id, "🔄 已切换为扫码登录：", buttons=Button.clear())
             await self._start_tg_qr(event.chat_id)
@@ -263,6 +268,7 @@ class LoginMixin:
             self._cancel_qr_task()
             self.login_code_buf = ""
             await event.answer()
+            await self._clear_login_password_msgs(event.chat_id)
             await self._ask_phone(event.chat_id)
             return
         if data == "tg:resend":
@@ -438,11 +444,12 @@ class LoginMixin:
         except errors.SessionPasswordNeededError:
             await self._clear_login_msgs(chat_id)
             self.login_step = "password"
-            await self.bot.send_message(
+            msg = await self.bot.send_message(
                 chat_id,
                 "🔐 <b>已扫码确认，请输入两步验证密码</b>\n我读取后会立即删除你的消息。",
                 parse_mode="html",
                 buttons=[[Button.inline("⬅️ 返回选择方式", b"tg:method")]])
+            self._remember_login_password_msg(msg)
         except asyncio.CancelledError:
             await self._clear_login_msgs(chat_id)
             raise
@@ -516,11 +523,12 @@ class LoginMixin:
             self.login_step = "password"
             self.login_code_buf = ""
             await self._clear_code_keypad(chat_id, "✅ 验证码校验通过。", keypad_event=keypad_event)
-            await self.bot.send_message(
+            msg = await self.bot.send_message(
                 chat_id,
                 "🔐 <b>第 3 步：输入两步验证密码</b>\n请直接发送密码（我读取后会立即删除该消息）。",
                 parse_mode="html",
                 buttons=[[Button.inline("⬅️ 返回选择方式", b"tg:method")]])
+            self._remember_login_password_msg(msg)
             return
         except errors.PhoneCodeInvalidError:
             self.login_code_buf = ""
@@ -552,9 +560,10 @@ class LoginMixin:
         try:
             await self.user.sign_in(password=text)
         except errors.PasswordHashInvalidError:
-            await event.respond(
+            msg = await event.respond(
                 "⚠️ 两步验证密码不正确，请重新发送密码：",
                 buttons=[[Button.inline("⬅️ 返回选择方式", b"tg:method")]])
+            self._remember_login_password_msg(msg)
             return
         await self._tg_login_done(event.chat_id)
 
@@ -564,6 +573,8 @@ class LoginMixin:
         self.pairing_code = None
         self.login_code_buf = ""
         self.login_code_msg_id = None
+        await self._clear_login_msgs(chat_id)
+        await self._clear_login_password_msgs(chat_id)
         name = utils.get_display_name(me)
         log.info("Telegram account logged in through the bot: %s", name)
         text = f"✅ <b>Telegram 已登录</b>：{html.escape(name)}\n\n接下来会自动发起微信登录（支持手机确认或扫码）。"
@@ -580,6 +591,22 @@ class LoginMixin:
             except Exception:
                 pass
             self.login_msgs = []
+
+    def _remember_login_password_msg(self, msg) -> None:
+        mid = getattr(msg, "id", None)
+        if mid is not None and mid not in self.login_password_msgs:
+            self.login_password_msgs.append(mid)
+
+    async def _clear_login_password_msgs(self, chat_id: int, *, keep_msg_id: int | None = None) -> None:
+        if not self.login_password_msgs:
+            return
+        ids = [mid for mid in self.login_password_msgs if mid != keep_msg_id]
+        self.login_password_msgs = []
+        if ids:
+            try:
+                await self.bot.delete_messages(chat_id, ids)
+            except Exception:
+                pass
 
     async def _delete_quietly(self, event) -> None:
         try:

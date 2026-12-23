@@ -905,18 +905,84 @@ class LoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.user.sign_ins[-1], {"phone": "+8613800138000", "code": "12345", "phone_code_hash": "h2"})
         self.assertIsNone(ok_cb.edits[-1][1]["buttons"])
         self.assertEqual(self.b.login_step, "password")
-        self.assertIn("两步验证密码", self.b.bot.sent[-1].text)
+        pw_prompt_msg = self.b.bot.sent[-1]
+        self.assertIn("两步验证密码", pw_prompt_msg.text)
 
-        # Wrong password -> deleted and prompts retry; right password -> completes login
+        # Wrong password -> deleted and prompts retry; right password -> deletes prompt and completes login
         await self.b.on_bot_private(make_ev(7, "badpass"))
         self.assertIn((7, "badpass", False), deleted_events)
         self.assertIn("密码不正确", replies[-1][1])
         await self.b.on_bot_private(make_ev(7, "goodpass"))
         self.assertIn((7, "goodpass", False), deleted_events)
+        self.assertIn(pw_prompt_msg.id, self.b.bot.deleted)
         self.assertTrue(self.b.tg_ready.is_set())
         self.assertIsNone(self.b.login_step)
         self.assertIn("Telegram 已登录", self.b.bot.sent[-1].text)
         self.assertIsInstance(self.b.bot.sent[-1].kwargs["buttons"], types.ReplyKeyboardHide)
+
+    async def test_telegram_qr_2fa_login_deletes_password_prompts_on_success(self):
+        from datetime import datetime, timedelta, timezone
+
+        class FakeQR:
+            url = "tg://login?token=qr2fa"
+            expires = datetime.now(timezone.utc) + timedelta(minutes=2)
+
+            async def wait(self, timeout=None):
+                raise errors.SessionPasswordNeededError(request=None)
+
+            async def recreate(self):
+                pass
+
+        class TwoFAUser(FakeUser):
+            async def qr_login(self):
+                return FakeQR()
+
+            async def sign_in(self, **kw):
+                if kw.get("password") != "goodpass":
+                    raise errors.PasswordHashInvalidError(request=None)
+
+            async def get_me(self):
+                return SimpleNamespace(id=7, first_name="Owner", last_name=None, username="owner")
+
+        self.b.user = TwoFAUser()
+        self.b.start_pairing()
+        next_reply_id = 500
+
+        def make_ev(sender, text):
+            async def reply(msg, **kw):
+                nonlocal next_reply_id
+                next_reply_id += 1
+                return SimpleNamespace(id=next_reply_id, text=msg, kwargs=kw)
+
+            async def delete():
+                pass
+
+            return SimpleNamespace(
+                sender_id=sender, chat_id=sender, raw_text=text,
+                message=SimpleNamespace(contact=None), reply=reply, respond=reply, delete=delete,
+            )
+
+        await self.b.on_bot_private(make_ev(7, f"/login {self.b.pairing_code}"))
+        await self.b.on_bot_callback(_CallbackEvent(7, b"tg:qr"))
+        for _ in range(30):
+            if self.b.login_step == "password":
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertEqual(self.b.login_step, "password")
+        pw_prompt_msg = self.b.bot.sent[-1]
+        self.assertIn("已扫码确认，请输入两步验证密码", pw_prompt_msg.text)
+
+        # Wrong password sends retry prompt (id=502); right password deletes both prompts
+        await self.b.on_bot_private(make_ev(7, "badpass"))
+        retry_prompt_id = next_reply_id
+        self.assertNotIn(pw_prompt_msg.id, self.b.bot.deleted)
+
+        await self.b.on_bot_private(make_ev(7, "goodpass"))
+        self.assertTrue(self.b.tg_ready.is_set())
+        self.assertIn(pw_prompt_msg.id, self.b.bot.deleted)
+        self.assertIn(retry_prompt_id, self.b.bot.deleted)
+        self.assertIn("Telegram 已登录", self.b.bot.sent[-1].text)
 
     async def test_telegram_login_method_switching_and_text_code_fallback(self):
         from datetime import datetime, timedelta, timezone

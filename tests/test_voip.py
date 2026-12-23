@@ -906,12 +906,15 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
         for d in "54321":
             await self.b.on_bot_callback(_CallbackEvent(999, f"voip:k:{d}".encode()))
         await self.b.on_bot_callback(_CallbackEvent(999, b"voip:k:submit"))
+        pw_prompt_msg = self.b.bot.sent[-1]
+        self.assertIn("两步验证密码", pw_prompt_msg.text)
 
-        # 3) 2FA password step deletes user's password message immediately and completes login
+        # 3) 2FA password step deletes user's password message and bot's prompt immediately on login success
         deleted_ids: list[int] = []
         ev_pw = _private_ev(999, "secret-2fa-password", deleted=deleted_ids, msg_id=88)
         await self.b.on_bot_private(ev_pw)
         self.assertEqual(deleted_ids, [88])
+        self.assertIn(pw_prompt_msg.id, self.b.bot.deleted)
         self.assertTrue(self.voip_client.authorized)
         self.assertTrue(self.b.voip_ready)
 
@@ -956,6 +959,59 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_bot_callback(_CallbackEvent(999, b"voip:logout"))
         self.assertTrue(self.voip_client.logged_out)
         self.assertFalse(self.b.voip_ready)
+
+    async def test_voip_qr_2fa_login_deletes_password_prompts_on_success_and_cancel(self):
+        # 1) QR login requiring 2FA: wrong password then right password -> deletes both bot prompts on success
+        self.voip_client.need_2fa = True
+        await self.b.on_bot_callback(_CallbackEvent(999, b"voip:qr"))
+        for _ in range(30):
+            if hasattr(self.voip_client, "_pending_qr_done"):
+                break
+            await asyncio.sleep(0.01)
+        self.voip_client._pending_qr_done.set()
+        await asyncio.sleep(0.05)
+
+        self.assertEqual(self.b._voip_login_step, "password")
+        qr_pw_prompt = self.b.bot.sent[-1]
+        self.assertIn("已扫码确认，请输入话务小号的两步验证密码", qr_pw_prompt.text)
+
+        deleted_user_msgs: list[int] = []
+        await self.b.on_bot_private(_private_ev(999, "wrong-pw", deleted=deleted_user_msgs, msg_id=91))
+        retry_prompt = self.b.bot.sent[-1]
+        self.assertIn("两步验证密码不正确", retry_prompt.text)
+        self.assertNotIn(qr_pw_prompt.id, self.b.bot.deleted)
+
+        await self.b.on_bot_private(_private_ev(999, "secret-2fa-password", deleted=deleted_user_msgs, msg_id=92))
+        self.assertEqual(deleted_user_msgs, [91, 92])
+        self.assertTrue(self.voip_client.authorized)
+        self.assertIn(qr_pw_prompt.id, self.b.bot.deleted)
+        self.assertIn(retry_prompt.id, self.b.bot.deleted)
+        self.assertIn("话务桥接小号登录成功", self.b.bot.sent[-1].text)
+
+        # 2) Cancel from retry prompt edits that message in place while deleting the earlier prompt
+        self.voip_client.authorized = False
+        self.voip_client.session = object()
+        self.b._voip_authorized = False
+        self.b.bot.deleted.clear()
+        delattr(self.voip_client, "_pending_qr_done")
+
+        await self.b.on_bot_callback(_CallbackEvent(999, b"voip:qr"))
+        for _ in range(30):
+            if hasattr(self.voip_client, "_pending_qr_done"):
+                break
+            await asyncio.sleep(0.01)
+        self.voip_client._pending_qr_done.set()
+        await asyncio.sleep(0.05)
+        first_prompt = self.b.bot.sent[-1]
+
+        await self.b.on_bot_private(_private_ev(999, "wrong-pw", msg_id=93))
+        second_prompt = self.b.bot.sent[-1]
+
+        cancel_cb = _CallbackEvent(999, b"voip:cancel", msg_id=second_prompt.id)
+        await self.b.on_bot_callback(cancel_cb)
+        self.assertIn(first_prompt.id, self.b.bot.deleted)
+        self.assertNotIn(second_prompt.id, self.b.bot.deleted)
+        self.assertTrue(cancel_cb.edits)
 
     async def test_voip_rejects_self_owner_account_and_logs_out(self):
         # Secondary client mistakenly logs into owner_id (999) itself
