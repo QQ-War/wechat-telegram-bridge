@@ -4,7 +4,7 @@
 # 环境变量（.env）会覆盖这里的同名设置：TG_API_ID、TG_API_HASH、TG_BOT_TOKEN、TG_PROXY、TG_BOT_API_URL、
 # WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
 # BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、CALL_HEVC_RECEIVE、
-# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_DYNAMIC_NAME、ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、
+# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_VIDEO_QUALITY、VOIP_DYNAMIC_NAME、VOIP_RESTORE_NAME、ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、
 # VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、
 # AUTO_RELOGIN、TG_TRANSFER_WORKERS、TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
 
@@ -72,11 +72,13 @@ call_hevc_receive = false
 #   voip_calls          是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音与 1v1 原生视频）
 #   voip_video_codec    1v1 原生视频编码："h264"（默认，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
 #   voip_video_quality  H.264 视频分辨率档位（环境变量 VOIP_VIDEO_QUALITY）："480p"（15fps）、"720p"（默认，20fps，适合 1~2 核 VPS）或 "1080p"（24fps，适合 2~4 核及以上服务器）
-#   voip_dynamic_name   呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（内置防 FloodWait 限流，挂断不还原）
+#   voip_dynamic_name   呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（环境变量 VOIP_DYNAMIC_NAME，内置防 FloodWait 限流）
+#   voip_restore_name   通话结束后是否自动将话务小号昵称改回原昵称（环境变量 VOIP_RESTORE_NAME，不足 20 秒冷却期时自动延迟恢复）
 voip_calls = true
 voip_video_codec = "h264"
 voip_video_quality = "720p"
 voip_dynamic_name = true
+voip_restore_name = true
 # Telegram Mini App 与网页服务：承载微信音视频通话、合并聊天记录预览、朋友圈/收藏夹浏览与链接阅读器
 # （环境变量 WEB_APP_URL / WEB_APP_LISTEN / WEB_APP_NAME，向下兼容旧版 CALL_WEB_URL / CALL_WEB_LISTEN / CALL_WEB_APP）：
 #   web_app_url    服务的公网 HTTPS 地址（反向代理到 web_app_listen），留空 = 关闭网页/Mini App 功能

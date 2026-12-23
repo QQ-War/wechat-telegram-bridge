@@ -96,6 +96,7 @@ class BridgeConfig:
     voip_video_codec: str = "h264"  # "h264" (falls back to jpeg if libx264 missing), "jpeg" (640x480@15), or "off"
     voip_video_quality: str = "720p"  # H.264 resolution tier: "480p" (15fps), "720p" (20fps), or "1080p" (24fps)
     voip_dynamic_name: bool = True  # dynamically set secondary VoIP account name to caller/group before ringing
+    voip_restore_name: bool = True  # restore secondary VoIP account's original display name after the call ends
     # Optional opt-in HEVC (H.265) passthrough video receive in call Mini App (default false for broadest compatibility).
     call_hevc_receive: bool = False
     # Telegram Mini App / web server (calls, chat history, Moments, Favorites, link readers; empty URL = off):
@@ -174,6 +175,7 @@ class BridgeConfig:
             "call_notifications",
             "voip_calls",
             "voip_dynamic_name",
+            "voip_restore_name",
             "call_hevc_receive",
             "link_card_images",
             "article_reader",
@@ -397,6 +399,7 @@ ENV = {
     "VOIP_VIDEO_CODEC": ("bridge", "voip_video_codec"),
     "VOIP_VIDEO_QUALITY": ("bridge", "voip_video_quality"),
     "VOIP_DYNAMIC_NAME": ("bridge", "voip_dynamic_name"),
+    "VOIP_RESTORE_NAME": ("bridge", "voip_restore_name"),
     "ARTICLE_PROXY": ("bridge", "article_proxy"),
     "XHS_DIRECT_MEDIA": ("bridge", "xhs_direct_media"),
     "CF_ACCOUNT_ID": ("bridge", "cf_account_id"),
@@ -426,6 +429,7 @@ BOOL_KEYS = {
     "typing_indicator",
     "voip_calls",
     "voip_dynamic_name",
+    "voip_restore_name",
     "xhs_direct_media",
 }
 _LEGACY_BRIDGE_KEYS = {

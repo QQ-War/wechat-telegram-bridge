@@ -5,6 +5,7 @@ import asyncio
 from collections import deque
 import contextlib
 import html
+import json
 import logging
 import os
 import random
@@ -174,7 +175,10 @@ class VoipMixin:
         self._voip_dh_cache: tuple[int, bytes, int] | None = None  # (g, p, version)
         self._voip_closing = False
 
-        # Dynamic profile rename rate-limiter (never resets after hangup; skips during FloodWait / 20s cooldown)
+        # Dynamic profile rename & post-call restore rate-limiter (20s cooldown / FloodWait backoff)
+        self._voip_orig_profile: tuple[str, str] | None = None
+        self._voip_profile_dirty: bool = False
+        self._voip_restore_task: asyncio.Task | None = None
         self._last_voip_profile: tuple[str, str] | None = None
         self._last_voip_profile_at: float = -1e9
         self._voip_profile_flood_until: float = 0.0
@@ -350,6 +354,7 @@ class VoipMixin:
     async def close_voip(self) -> None:
         self._voip_closing = True
         self._cancel_voip_qr_task()
+        await self._cancel_and_wait_voip_restore_task()
         if self._active_voip_call is not None:
             await self._teardown_active_voip_call(discard_tg=True, reason="shutdown")
         for sess in list(self._voip_sessions.values()):
@@ -406,6 +411,9 @@ class VoipMixin:
             self._voip_authorized = False
             self.voip_me = None
             self._voip_owner_peer = None
+            self._voip_orig_profile = None
+            self._set_voip_profile_dirty(False)
+            self.store.set("voip_orig_profile", "")
             if not self._voip_client_injected:
                 self.voip_user = None
                 self._voip_handlers_attached = False
@@ -421,11 +429,28 @@ class VoipMixin:
 
         self.voip_me = me
         self._voip_authorized = True
+        cur_prof = self._extract_voip_profile(me)
+        self._last_voip_profile = cur_prof
+        was_dirty = self.store.get("voip_profile_dirty") == "1"
+        saved_orig = self._load_saved_voip_orig_profile()
+        if was_dirty and saved_orig is not None:
+            self._voip_orig_profile = saved_orig
+            if cur_prof != saved_orig:
+                self._voip_profile_dirty = True
+            else:
+                self._set_voip_profile_dirty(False)
+        else:
+            if cur_prof[0]:
+                self._save_voip_orig_profile(cur_prof)
+            self._set_voip_profile_dirty(False)
+
         self._attach_voip_handlers()
         if self._voip_run_task is None or self._voip_run_task.done():
             self._voip_run_task = self._spawn_bg(self._voip_run_loop())
 
         await self._resolve_or_pair_voip_owner_peer()
+        if self._voip_profile_dirty:
+            self._schedule_voip_profile_restore()
         log.info(
             "Secondary VoIP account ready: %s (id=%s, owner_peer=%s)",
             utils.get_display_name(me),
@@ -523,7 +548,8 @@ class VoipMixin:
         # B) self.user adds voip_user so owner's "My Contacts" call privacy immediately trusts voip_user
         if voip_me is not None and callable(self.user):
             voip_phone = str(getattr(voip_me, "phone", "") or "").strip().lstrip("+")
-            voip_name = utils.get_display_name(voip_me) or "WeChat VoIP"
+            orig_disp = " ".join(p for p in (self._voip_orig_profile or ()) if p).strip()
+            voip_name = orig_disp or utils.get_display_name(voip_me) or "WeChat VoIP"
             if voip_phone:
                 try:
                     await self.user(
@@ -575,15 +601,88 @@ class VoipMixin:
                     parse_mode="html",
                 )
 
-    # ------------------------------------------------------------------ dynamic caller profile update
+    # ------------------------------------------------------------------ dynamic caller profile update & restore
+    @staticmethod
+    def _extract_voip_profile(user: Any) -> tuple[str, str]:
+        fn = str(getattr(user, "first_name", "") or "").strip()[:64]
+        ln = str(getattr(user, "last_name", "") or "").strip()[:64]
+        return (fn, ln)
+
+    def _save_voip_orig_profile(self, profile: tuple[str, str]) -> None:
+        self._voip_orig_profile = profile
+        self.store.set("voip_orig_profile", json.dumps([profile[0], profile[1]], ensure_ascii=False))
+
+    def _load_saved_voip_orig_profile(self) -> tuple[str, str] | None:
+        raw = self.store.get("voip_orig_profile")
+        if not raw:
+            return None
+        try:
+            arr = json.loads(raw)
+        except Exception:
+            return None
+        if (
+            isinstance(arr, list)
+            and len(arr) == 2
+            and isinstance(arr[0], str)
+            and isinstance(arr[1], str)
+            and arr[0].strip()
+        ):
+            return (arr[0].strip()[:64], arr[1].strip()[:64])
+        return None
+
+    def _set_voip_profile_dirty(self, dirty: bool) -> None:
+        self._voip_profile_dirty = dirty
+        self.store.set("voip_profile_dirty", "1" if dirty else "")
+
+    def _cancel_voip_restore_task(self) -> asyncio.Task | None:
+        t = self._voip_restore_task
+        self._voip_restore_task = None
+        if t is not None and not t.done() and t is not asyncio.current_task():
+            t.cancel()
+        return t
+
+    async def _cancel_and_wait_voip_restore_task(self) -> None:
+        t = self._cancel_voip_restore_task()
+        if t is not None and t is not asyncio.current_task():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+
+    async def _apply_voip_profile_rpc(self, target: tuple[str, str]) -> bool:
+        if not self._voip_authorized or self.voip_user is None:
+            return False
+        fn, ln = target
+        try:
+            res = await asyncio.wait_for(
+                self.voip_user(functions.account.UpdateProfileRequest(first_name=fn, last_name=ln)),
+                timeout=_PROFILE_RPC_TIMEOUT_SECONDS,
+            )
+            if isinstance(res, types.User):
+                self.voip_me = res
+            self._last_voip_profile = target
+            self._last_voip_profile_at = time.monotonic()
+            return True
+        except errors.FloodWaitError as e:
+            wait_s = max(1, int(getattr(e, "seconds", 60) or 60))
+            self._voip_profile_flood_until = time.monotonic() + wait_s
+            log.info("VoIP dynamic profile rename rate-limited for %ds; keeping current profile name", wait_s)
+            return False
+        except Exception as e:
+            log.debug("VoIP dynamic profile rename skipped (%s)", e)
+            return False
+
     async def update_voip_profile(self, first_name: str, last_name: str = "") -> bool:
         """Best-effort rate-limited rename of `voip_user` before placing a call; never raises or blocks >2.5s."""
+        self._cancel_voip_restore_task()
         if (
             not self.cfg.bridge.voip_dynamic_name
             or not self._voip_authorized
             or self.voip_user is None
         ):
             return False
+        if self._voip_orig_profile is None and self.voip_me is not None:
+            cur = self._extract_voip_profile(self.voip_me)
+            if cur[0]:
+                self._save_voip_orig_profile(cur)
         fn = (first_name or "📞 微信语音").strip()[:64]
         ln = (last_name or "").strip()[:64]
         target = (fn, ln)
@@ -594,22 +693,67 @@ class VoipMixin:
             return False
         if (now - self._last_voip_profile_at) < _PROFILE_MIN_INTERVAL_SECONDS:
             return False
+        ok = await self._apply_voip_profile_rpc(target)
+        if ok:
+            self._set_voip_profile_dirty(self._voip_orig_profile is not None and target != self._voip_orig_profile)
+        return ok
+
+    def _schedule_voip_profile_restore(self) -> None:
+        if (
+            self._voip_closing
+            or not self._voip_authorized
+            or self.voip_user is None
+            or not self.cfg.bridge.voip_dynamic_name
+            or not self.cfg.bridge.voip_restore_name
+            or not self._voip_profile_dirty
+        ):
+            return
+        orig = self._voip_orig_profile
+        if not orig or not orig[0]:
+            return
+        if self._last_voip_profile == orig:
+            self._set_voip_profile_dirty(False)
+            return
+        if self._voip_restore_task is not None and not self._voip_restore_task.done():
+            return
+        self._voip_restore_task = self._spawn_bg(self._run_voip_profile_restore())
+
+    async def _run_voip_profile_restore(self) -> None:
         try:
-            await asyncio.wait_for(
-                self.voip_user(functions.account.UpdateProfileRequest(first_name=fn, last_name=ln)),
-                timeout=_PROFILE_RPC_TIMEOUT_SECONDS,
-            )
-            self._last_voip_profile = target
-            self._last_voip_profile_at = time.monotonic()
-            return True
-        except errors.FloodWaitError as e:
-            wait_s = max(1, int(getattr(e, "seconds", 60) or 60))
-            self._voip_profile_flood_until = time.monotonic() + wait_s
-            log.info("VoIP dynamic profile rename rate-limited for %ds; calling with current profile name", wait_s)
-            return False
-        except Exception as e:
-            log.debug("VoIP dynamic profile rename skipped (%s)", e)
-            return False
+            for _ in range(3):
+                now = time.monotonic()
+                ready_at = max(
+                    self._voip_profile_flood_until,
+                    self._last_voip_profile_at + _PROFILE_MIN_INTERVAL_SECONDS,
+                )
+                if ready_at > now:
+                    await asyncio.sleep(ready_at - now)
+                if (
+                    self._voip_closing
+                    or not self._voip_authorized
+                    or self.voip_user is None
+                    or not self.cfg.bridge.voip_dynamic_name
+                    or not self.cfg.bridge.voip_restore_name
+                    or self._active_voip_call is not None
+                ):
+                    return
+                orig = self._voip_orig_profile
+                if not orig or not orig[0]:
+                    return
+                if self._last_voip_profile == orig:
+                    self._set_voip_profile_dirty(False)
+                    return
+                flood_before = self._voip_profile_flood_until
+                if await self._apply_voip_profile_rpc(orig):
+                    self._set_voip_profile_dirty(False)
+                    return
+                if self._voip_profile_flood_until <= flood_before:
+                    return
+        except asyncio.CancelledError:
+            raise
+        finally:
+            if self._voip_restore_task is asyncio.current_task():
+                self._voip_restore_task = None
 
     # ------------------------------------------------------------------ /voip bot command & login wizard
     @staticmethod
@@ -708,6 +852,21 @@ class VoipMixin:
             text, btns = self._voip_panel_view()
             await event.reply("✅ 已退出并解绑话务小号。\n\n" + text, parse_mode="html", buttons=btns)
             return
+        elif (
+            not sub
+            and self._voip_authorized
+            and self.voip_user is not None
+            and self._active_voip_call is None
+            and not self._voip_profile_dirty
+        ):
+            with contextlib.suppress(Exception):
+                me = await asyncio.wait_for(self.voip_user.get_me(), timeout=_PROFILE_RPC_TIMEOUT_SECONDS)
+                if me is not None:
+                    self.voip_me = me
+                    cur_prof = self._extract_voip_profile(me)
+                    self._last_voip_profile = cur_prof
+                    if cur_prof[0]:
+                        self._save_voip_orig_profile(cur_prof)
         text, btns = self._voip_panel_view()
         await event.reply(text, parse_mode="html", buttons=btns)
 
@@ -1121,12 +1280,29 @@ class VoipMixin:
 
     async def _logout_voip_account(self) -> None:
         self._cancel_voip_qr_task()
+        await self._cancel_and_wait_voip_restore_task()
         if self._active_voip_call is not None:
             await self._teardown_active_voip_call(discard_tg=True, reason="logout")
         for sess in list(self._voip_sessions.values()):
             with contextlib.suppress(Exception):
                 await sess.close()
         self._voip_sessions.clear()
+        if (
+            self._voip_authorized
+            and self.voip_user is not None
+            and self.cfg.bridge.voip_dynamic_name
+            and self.cfg.bridge.voip_restore_name
+            and self._voip_profile_dirty
+            and self._voip_orig_profile
+            and self._voip_orig_profile[0]
+        ):
+            now = time.monotonic()
+            ready_at = max(
+                self._voip_profile_flood_until,
+                self._last_voip_profile_at + _PROFILE_MIN_INTERVAL_SECONDS,
+            )
+            if now >= ready_at:
+                await self._apply_voip_profile_rpc(self._voip_orig_profile)
         if self._voip_run_task is not None and not self._voip_run_task.done():
             self._voip_run_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -1142,7 +1318,10 @@ class VoipMixin:
         self._voip_authorized = False
         self.voip_me = None
         self._voip_owner_peer = None
+        self._voip_orig_profile = None
         self._last_voip_profile = None
+        self._set_voip_profile_dirty(False)
+        self.store.set("voip_orig_profile", "")
         self.store.set("voip_owner_access_hash", "")
         if not self._voip_client_injected:
             self.voip_user = None
@@ -1185,6 +1364,7 @@ class VoipMixin:
             or not self.owner_id
         ):
             return False
+        self._cancel_voip_restore_task()
         uid = int(self.owner_id)
         ctx: dict[str, Any] = {
             "mode": "test",
@@ -1577,6 +1757,8 @@ class VoipMixin:
                         connection_id=0,
                     )
                 )
+        if reason not in ("shutdown", "logout") and not self._voip_closing:
+            self._schedule_voip_profile_restore()
 
     # ------------------------------------------------------------------ WeChat <-> VoIP Call Signaling & Media Bridge
     def has_voip_session(self, call_id: str) -> bool:
@@ -1866,6 +2048,7 @@ class VoipMixin:
         uid = int(ctx["user_id"])
         is_video = bool(ctx.get("video"))
         created_ntg = False
+        self._cancel_voip_restore_task()
         try:
             await self.update_voip_profile(first_name, last_name)
             if self._active_voip_call is not ctx:
