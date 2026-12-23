@@ -253,6 +253,96 @@ def replace_wx_emojis(s: str | None) -> str:
     return text
 
 
+def _apply_span_replacements(
+    text: str,
+    spans: list[tuple[int, int]],
+    edits: list[tuple[int, int, str]],
+) -> tuple[str, list[tuple[int, int]]]:
+    if not edits:
+        return text, spans
+    out_parts: list[str] = []
+    out_spans: list[tuple[int, int]] = []
+    pos = 0
+    for start, end, repl in edits:
+        if start > pos:
+            out_parts.append(text[pos:start])
+            out_spans.extend(spans[pos:start])
+        if repl:
+            orig_span = (spans[start][0], spans[end - 1][1])
+            out_parts.append(repl)
+            out_spans.extend([orig_span] * len(repl))
+        pos = end
+    if pos < len(text):
+        out_parts.append(text[pos:])
+        out_spans.extend(spans[pos:])
+    return "".join(out_parts), out_spans
+
+
+def replace_wx_emojis_with_spans(s: str | None, *, normalize_newlines: bool = True) -> tuple[str, list[tuple[int, int]]]:
+    """Like `replace_wx_emojis` (plus optional CRLF/CR -> LF), returning `(rendered, orig_spans)`.
+
+    `orig_spans[i]` is the half-open `(start, end)` character slice in `s` that produced `rendered[i]`.
+    """
+    text = s or ""
+    if not text:
+        return "", []
+    spans: list[tuple[int, int]] = [(i, i + 1) for i in range(len(text))]
+
+    if normalize_newlines and "\r" in text:
+        nl_edits: list[tuple[int, int, str]] = []
+        i = 0
+        n = len(text)
+        while i < n:
+            if text[i] == "\r":
+                if i + 1 < n and text[i + 1] == "\n":
+                    nl_edits.append((i, i + 2, "\n"))
+                    i += 2
+                else:
+                    nl_edits.append((i, i + 1, "\n"))
+                    i += 1
+            else:
+                i += 1
+        text, spans = _apply_span_replacements(text, spans, nl_edits)
+
+    if _WX_PUA_RE.search(text):
+        pua_edits = [
+            (i, i + 1, repl)
+            for i, ch in enumerate(text)
+            if (repl := WX_PUA_EMOJIS.get(ch)) is not None
+        ]
+        text, spans = _apply_span_replacements(text, spans, pua_edits)
+
+    if "[" in text:
+        bracket_edits = [
+            (m.start(), m.end(), WX_EMOJIS[m.group(1)])
+            for m in _WX_BRACKET_RE.finditer(text)
+        ]
+        text, spans = _apply_span_replacements(text, spans, bracket_edits)
+
+    if "/:" in text:
+        slash_edits: list[tuple[int, int, str]] = []
+        last_replaced_end = -1
+        n = len(text)
+        for m in _WX_SLASH_RE.finditer(text):
+            if m.group(1) is not None:
+                continue
+            code = m.group(2)
+            start, end = m.span()
+            if start > 0 and start != last_replaced_end:
+                prev = text[start - 1]
+                if prev.isascii() and (prev.isalnum() or prev in "_/-"):
+                    continue
+            if code[-1].isascii() and code[-1].isalnum() and end < n:
+                nxt = text[end]
+                if nxt.isascii() and (nxt.isalnum() or nxt == "_" or (nxt == "/" and not text.startswith("/:", end))):
+                    continue
+            last_replaced_end = end
+            slash_edits.append((start, end, WX_SLASH_EMOJIS[code]))
+        text, spans = _apply_span_replacements(text, spans, slash_edits)
+
+    return text, spans
+
+
 # Optional reverse mapping: common Telegram Unicode Emojis -> official WeChat 8.0+
 # built-in [emoji] codes (strictly targeting the 109 official picker emojis).
 TG_TO_WX_EMOJIS: dict[str, str] = {

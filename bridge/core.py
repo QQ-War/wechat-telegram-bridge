@@ -87,6 +87,7 @@ from .formatting import (
     _normalize_wx_text,
     _plain_sender,
     _prepare_wx_mentions,
+    _reply_quote_info,
     _reply_target,
     _short,  # noqa: F401
     _tg_msg_fingerprint,
@@ -108,6 +109,8 @@ from .formatting import (
     quote_has_embedded_content,
     quote_inline_text,
     quote_msg_summary,
+    quote_partial_text,
+    resolve_partial_quote_selection,
     wav_to_ogg,
     wav_voice_meta,
 )
@@ -144,6 +147,8 @@ from .wechat import (
     CONTACT_CARD_TYPES,
     IMAGE,
     LOCATION,
+    PARTIAL_QUOTE_ERROR_CODES,
+    PARTIAL_QUOTE_SEND_KINDS,
     QUOTE_ERROR_CODES,
     QUOTED_MEDIA_SEND_KINDS,
     SEND_OK,
@@ -349,6 +354,37 @@ _PRIVATE_NAV_ITEMS: tuple[tuple[str, str], ...] = (
     ("通讯录", "directory"),
     ("我", "me"),
 )
+
+
+_WHOLE_QUOTE_FATAL_CODES = frozenset({
+    "invalid_quote_reference",
+    "unsupported_quote_send_kind",
+    "unsupported_quote_type",
+    "quote_content_unavailable",
+    "quote_sender_unavailable",
+    "quote_target_ambiguous",
+    "quote_target_mismatch",
+    "quote_target_unavailable",
+    "message_recalled",
+})
+
+
+def _strip_quote_partial(quote_ref: dict | None) -> dict | None:
+    if not isinstance(quote_ref, dict) or "partial" not in quote_ref:
+        return quote_ref
+    return {k: v for k, v in quote_ref.items() if k != "partial"}
+
+
+def _is_partial_quote_fallback_error(err: WeChatError, quote_ref: dict | None) -> bool:
+    """True when a 4xx send error on a partial quote should downgrade to a whole-message quote first."""
+    if not (isinstance(quote_ref, dict) and "partial" in quote_ref):
+        return False
+    if err.status >= 500:
+        return False
+    if err.code in PARTIAL_QUOTE_ERROR_CODES:
+        return True
+    # Older agent-wechat (< 4.14.0) rejects unknown `partial` field on QuoteSendReference with HTTP 400.
+    return err.status == 400 and err.code not in _WHOLE_QUOTE_FATAL_CODES
 
 
 def _is_quote_fallback_error(err: WeChatError) -> bool:
@@ -2448,9 +2484,17 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return f"<b>{_esc(await self._sender_name(msg))}</b>{tag}：\n"
         return ""
 
+    @staticmethod
+    def _partial_quote_prefix(q: dict) -> str:
+        """Compact HTML blockquote for a verified partial excerpt when Telegram already links the original message."""
+        excerpt = quote_partial_text(q)
+        if not excerpt:
+            return ""
+        return f"<blockquote>{_esc(_clip_text(_normalize_wx_text(excerpt), 200))}</blockquote>"
+
     async def _resolve_quote(self, chat: int, msg: dict) -> tuple[int | None, str]:
-        """Resolve a WeChat quote (49/57 text quote or v4.9.0+ #1286 media/voice/sticker reply)
-        to either a Telegram reply_to id or an HTML quote prefix."""
+        """Resolve a WeChat quote (49/57 text quote, v4.9.0+ #1286 media/voice/sticker reply,
+        or v4.14.0+ #1368 partial-text quote) to a Telegram reply_to id and/or HTML quote prefix."""
         q = msg.get("quote")
         if msg.get("recall") or not isinstance(q, dict) or not q:
             return None, ""
@@ -2467,7 +2511,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     if hit2 and hit2[0] == chat:
                         hit = hit2
         if hit and hit[0] == chat:
-            return hit[1], ""
+            return hit[1], self._partial_quote_prefix(q)
         sender_name: str | None = None
         if q.get("state") != "recalled" and not (orig and orig.get("recall")):
             raw_name = str(q.get("senderName") or "").strip()
@@ -4430,7 +4474,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     async def _resolve_tg_reply_quote_ref(
         self, chat_id: int, thread_id: str, msg, *, tg_side: str,
     ) -> dict | None:
-        """Build an agent-wechat quote reference (`messageId`, `serverId`, or both) from a Telegram reply target."""
+        """Build an agent-wechat quote reference (`messageId`, `serverId`, optional `partial`) from a Telegram reply."""
         reply_id = _reply_target(msg)
         if not reply_id:
             return None
@@ -4442,32 +4486,80 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return None
         if r_server and not r_wx_msg:
             r_wx_msg = await self._resolve_wx_msg_id(chat_id, reply_id, r_thread, r_wx_msg, r_server)
-        if r_wx_msg and r_server:
-            return {"messageId": r_wx_msg, "serverId": r_server}
+        ref: dict = {}
         if r_wx_msg:
-            return {"messageId": r_wx_msg}
+            ref["messageId"] = r_wx_msg
         if r_server:
-            return {"serverId": r_server}
-        return None
+            ref["serverId"] = r_server
+        if not ref:
+            return None
+
+        tg_quote_text, tg_quote_offset = _reply_quote_info(msg)
+        if tg_quote_text:
+            orig = await self._lookup_wx_message(thread_id, r_wx_msg, r_server)
+            tg_reply_text = getattr(msg, "_reply_to_text", None)
+            if tg_reply_text is not None:
+                partial = resolve_partial_quote_selection(
+                    orig, tg_quote_text, tg_quote_offset=tg_quote_offset, tg_reply_text=tg_reply_text,
+                )
+            else:
+                # Try unique match first to avoid an extra Telegram RPC when unambiguous.
+                partial = resolve_partial_quote_selection(orig, tg_quote_text, tg_quote_offset=None)
+                if partial is None and tg_quote_offset is not None:
+                    get_reply = getattr(msg, "get_reply_message", None)
+                    if callable(get_reply):
+                        try:
+                            replied = await get_reply()
+                            if replied is not None:
+                                tg_reply_text = (
+                                    getattr(replied, "raw_text", None) or getattr(replied, "message", None) or ""
+                                )
+                        except Exception as e:
+                            log.debug("Could not fetch replied Telegram message for partial quote offset: %s", e)
+                    partial = resolve_partial_quote_selection(
+                        orig, tg_quote_text, tg_quote_offset=tg_quote_offset, tg_reply_text=tg_reply_text,
+                    )
+            if partial is not None:
+                ref["partial"] = partial
+        return ref
 
     async def _send_wx_text_with_optional_quote(
         self, thread_id: str, wx_text: str, key: str, quote_ref: dict | None, mentions: dict | None,
     ) -> dict:
         if not quote_ref:
             return await self.wx.send_text(thread_id, wx_text, key, mentions=mentions)
-        result = None
-        try:
-            result = await self.wx.send_text(thread_id, wx_text, key, quote_ref, mentions)
-        except WeChatError as e:
-            if e.status >= 500:
-                raise
-            log.info("WeChat refused the quote (%s); sending without it", e.code)
-        if result is not None and result.get("state") == "failed":
-            log.info("Quote send failed (%s); sending without it", _result_error_code(result) or "failed")
-            result = None
-        if result is None:
-            result = await self.wx.send_text(thread_id, wx_text, key + "-plain", mentions=mentions)
-        return result
+        attempts: list[tuple[dict | None, str]] = [(quote_ref, key)]
+        if "partial" in quote_ref:
+            attempts.append((_strip_quote_partial(quote_ref), key + "-whole"))
+        attempts.append((None, key + "-plain"))
+        idx = 0
+        while idx < len(attempts):
+            cur_quote, cur_key = attempts[idx]
+            if cur_quote is None:
+                return await self.wx.send_text(thread_id, wx_text, cur_key, mentions=mentions)
+            try:
+                result = await self.wx.send_text(thread_id, wx_text, cur_key, cur_quote, mentions)
+            except WeChatError as e:
+                if e.status >= 500:
+                    raise
+                if _is_partial_quote_fallback_error(e, cur_quote):
+                    log.info("WeChat refused partial text quote (%s); retrying as whole-message quote", e.code)
+                    idx += 1
+                    continue
+                log.info("WeChat refused the quote (%s); sending without it", e.code)
+                idx = len(attempts) - 1
+                continue
+            if result.get("state") == "failed":
+                err_code = _result_error_code(result) or "failed"
+                if "partial" in cur_quote and err_code in PARTIAL_QUOTE_ERROR_CODES:
+                    log.info("Partial text quote send failed (%s); retrying as whole-message quote", err_code)
+                    idx += 1
+                    continue
+                log.info("Quote send failed (%s); sending without it", err_code)
+                idx = len(attempts) - 1
+                continue
+            return result
+        return await self.wx.send_text(thread_id, wx_text, key + "-plain", mentions=mentions)
 
     async def _send_wx_media_with_optional_quote(
         self,
@@ -4487,38 +4579,87 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 return await self.wx.send_sticker(thread_id, media, key), False
             return await self.wx.send_media(thread_id, kind, media, key), False
 
+        # Voice replies reject `quote.partial` (`quote_partial_text_unsupported`); downgrade to whole quote up front.
+        effective_quote = _strip_quote_partial(quote_ref) if kind not in PARTIAL_QUOTE_SEND_KINDS else quote_ref
+        attempts: list[tuple[dict | None, str]] = [(effective_quote, key)]
+        if isinstance(effective_quote, dict) and "partial" in effective_quote:
+            attempts.append((_strip_quote_partial(effective_quote), key + "-whole"))
+        attempts.append((None, key + "-plain"))
+
         if kind == "sticker":
-            try:
-                res = await self.wx.send_sticker(thread_id, media, key, quote_ref=quote_ref)
-            except WeChatError as e:
-                if not _is_quote_fallback_error(e):
-                    raise
-                log.info("WeChat refused sticker quote (%s); sending without it", e.code)
-                res = await self.wx.send_sticker(thread_id, media, key + "-plain")
+            idx = 0
+            while idx < len(attempts):
+                cur_quote, cur_key = attempts[idx]
+                if cur_quote is None:
+                    return await self.wx.send_sticker(thread_id, media, cur_key), True
+                try:
+                    res = await self.wx.send_sticker(thread_id, media, cur_key, quote_ref=cur_quote)
+                except WeChatError as e:
+                    if _is_partial_quote_fallback_error(e, cur_quote):
+                        log.info("WeChat refused partial sticker quote (%s); retrying as whole-message quote", e.code)
+                        idx += 1
+                        continue
+                    if not _is_quote_fallback_error(e):
+                        raise
+                    log.info("WeChat refused sticker quote (%s); sending without it", e.code)
+                    idx = len(attempts) - 1
+                    continue
+                if res.get("state") == "failed":
+                    err_code = _result_error_code(res)
+                    if "partial" in cur_quote and err_code in PARTIAL_QUOTE_ERROR_CODES:
+                        log.info("Partial sticker quote failed (%s); retrying as whole-message quote", err_code)
+                        idx += 1
+                        continue
+                    if err_code in QUOTE_ERROR_CODES:
+                        log.info("Quoted sticker send failed (%s); sending without it", err_code)
+                        idx = len(attempts) - 1
+                        continue
                 return res, True
-            if res.get("state") == "failed" and _result_error_code(res) in QUOTE_ERROR_CODES:
-                log.info("Quoted sticker send failed (%s); sending without it", _result_error_code(res))
-                res = await self.wx.send_sticker(thread_id, media, key + "-plain")
-            return res, True
+            return await self.wx.send_sticker(thread_id, media, key + "-plain"), True
 
         src_id = (await self.wx.upload_media(media))["id"]
         consumed = False
         try:
-            try:
-                res = await self.wx.send_media(
-                    thread_id, kind, media, key, quote_ref=quote_ref, source_id=src_id,
-                )
-                consumed = True
-            except WeChatError as e:
-                if not _is_quote_fallback_error(e):
-                    raise
-                log.info("WeChat refused %s quote (%s); sending without it", kind, e.code)
-                res = await self.wx.send_media(thread_id, kind, media, key + "-plain", source_id=src_id)
-                consumed = True
+            idx = 0
+            while idx < len(attempts):
+                cur_quote, cur_key = attempts[idx]
+                reuse_src = None if consumed else src_id
+                if cur_quote is None:
+                    res = await self.wx.send_media(thread_id, kind, media, cur_key, source_id=reuse_src)
+                    if reuse_src is not None:
+                        consumed = True
+                    return res, True
+                try:
+                    res = await self.wx.send_media(
+                        thread_id, kind, media, cur_key, quote_ref=cur_quote, source_id=reuse_src,
+                    )
+                    if reuse_src is not None:
+                        consumed = True
+                except WeChatError as e:
+                    if _is_partial_quote_fallback_error(e, cur_quote):
+                        log.info("WeChat refused partial %s quote (%s); retrying as whole-message quote", kind, e.code)
+                        idx += 1
+                        continue
+                    if not _is_quote_fallback_error(e):
+                        raise
+                    log.info("WeChat refused %s quote (%s); sending without it", kind, e.code)
+                    idx = len(attempts) - 1
+                    continue
+                if res.get("state") == "failed":
+                    err_code = _result_error_code(res)
+                    if "partial" in cur_quote and err_code in PARTIAL_QUOTE_ERROR_CODES:
+                        log.info("Partial %s quote failed (%s); retrying as whole-message quote", kind, err_code)
+                        idx += 1
+                        continue
+                    if err_code in QUOTE_ERROR_CODES:
+                        log.info("Quoted %s send failed (%s); sending without it", kind, err_code)
+                        idx = len(attempts) - 1
+                        continue
                 return res, True
-            if res.get("state") == "failed" and _result_error_code(res) in QUOTE_ERROR_CODES:
-                log.info("Quoted %s send failed (%s); sending without it", kind, _result_error_code(res))
-                res = await self.wx.send_media(thread_id, kind, media, key + "-plain")
+            res = await self.wx.send_media(
+                thread_id, kind, media, key + "-plain", source_id=None if consumed else src_id,
+            )
+            consumed = True
             return res, True
         finally:
             if not consumed:

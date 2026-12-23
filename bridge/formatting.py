@@ -17,7 +17,7 @@ import xml.etree.ElementTree as ET
 from telethon import Button, errors, types, utils
 
 from . import cards, stickers, tghtml
-from .emojis import replace_wx_emojis, unicode_to_wx_emojis
+from .emojis import replace_wx_emojis, replace_wx_emojis_with_spans, unicode_to_wx_emojis
 from .regions import localize_region_text
 from .wechat import (
     APP,
@@ -86,6 +86,21 @@ def _reply_target(msg) -> int | None:
     if getattr(r, "forum_topic", False) and not getattr(r, "reply_to_top_id", None):
         return None
     return rid
+
+
+def _reply_quote_info(msg) -> tuple[str | None, int | None]:
+    """Return `(quote_text, quote_offset)` when a Telegram reply quotes a substring, else `(None, None)`."""
+    if not _reply_target(msg):
+        return None, None
+    r = getattr(msg, "reply_to", None)
+    if r is None:
+        return None, None
+    q_text = getattr(r, "quote_text", None)
+    if not isinstance(q_text, str) or not q_text:
+        return None, None
+    raw_off = getattr(r, "quote_offset", None)
+    q_off = int(raw_off) if isinstance(raw_off, int) and not isinstance(raw_off, bool) and raw_off >= 0 else None
+    return q_text, q_off
 
 
 def _is_official_account(thread: dict | str | None) -> bool:
@@ -1474,6 +1489,11 @@ MEDIA_REASONS = {
     "quote_target_ambiguous": "匹配到多条相同的被引用消息",
     "quote_target_mismatch": "被引用消息标识不匹配",
     "quote_target_unavailable": "找不到被引用消息或该消息不可引用",
+    # agent-wechat v4.14.0: partial-text quoted replies (#1368)
+    "invalid_quote_partial_text": "部分引用文本内容无效",
+    "quote_partial_text_ambiguous": "部分引用文本在原消息中出现多次，无法唯一定位",
+    "quote_partial_text_not_found": "原消息中未找到该部分引用文本",
+    "quote_partial_text_unsupported": "当前被引用消息或回复类型不支持部分文本引用",
 }
 
 WX_TYPE_NAMES = {
@@ -3025,10 +3045,180 @@ def format_wx_body(msg: dict, *, resolve_name=None, has_video: bool = False) -> 
     return _unsupported_label(t, sub)
 
 
+_PARTIAL_QUOTE_MAX_BYTES = 16 * 1024
+_PARTIAL_QUOTE_FORBIDDEN_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufffe\uffff]")
+
+
+def quote_partial_text(q: dict) -> str:
+    """Format a verified `NativePartialQuote` (`quote.partial`, v4.14.0+) with `…` truncation markers, or ''."""
+    if not isinstance(q, dict) or q.get("state") == "recalled":
+        return ""
+    p = q.get("partial")
+    if not isinstance(p, dict):
+        return ""
+    text = p.get("text")
+    if not isinstance(text, str) or not text:
+        return ""
+    return f"{'…' if p.get('truncatedBefore') else ''}{text}{'…' if p.get('truncatedAfter') else ''}"
+
+
+def is_valid_partial_quote_text(text: str) -> bool:
+    """True when `text` satisfies `agent-wechat` v4.14.0 `QuotePartialSelection.text` rules."""
+    if not isinstance(text, str) or not text:
+        return False
+    if len(text.encode("utf-8")) > _PARTIAL_QUOTE_MAX_BYTES:
+        return False
+    return _PARTIAL_QUOTE_FORBIDDEN_RE.search(text) is None
+
+
+def _wx_partial_quote_source_text(orig: dict) -> str:
+    """Return the canonical text of `orig` that `agent-wechat` accepts partial quotes against, or ''."""
+    if not isinstance(orig, dict) or orig.get("recall"):
+        return ""
+    t = orig.get("type")
+    if t == TEXT:
+        body = orig.get("body")
+        return body if isinstance(body, str) and body else ""
+    if t == APP:
+        sub = orig.get("appMessageType")
+        if sub is None and isinstance(orig.get("quote"), dict):
+            sub = APP_QUOTE
+        if sub in (1, APP_GROUP_NOTE, APP_QUOTE):
+            body = orig.get("body")
+            return body if isinstance(body, str) and body else ""
+        if sub == 87:
+            summary = orig.get("summary")
+            if isinstance(summary, dict) and isinstance(summary.get("text"), str) and summary["text"]:
+                return summary["text"]
+            body = orig.get("body")
+            return body if isinstance(body, str) and body else ""
+    return ""
+
+
+def _find_overlapping_positions(haystack: str, needle: str) -> list[int]:
+    if not needle:
+        return []
+    positions: list[int] = []
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx == -1:
+            break
+        positions.append(idx)
+        start = idx + 1
+    return positions
+
+
+def _utf16_offset_to_str_index(text: str, utf16_offset: int) -> int:
+    units = 0
+    for i, ch in enumerate(text):
+        if units >= utf16_offset:
+            return i
+        units += 2 if ord(ch) > 0xFFFF else 1
+    return len(text)
+
+
+def _orig_to_rendered_idx(spans: list[tuple[int, int]], orig_pos: int) -> int:
+    for i, (s, _e) in enumerate(spans):
+        if s >= orig_pos:
+            return i
+    return len(spans)
+
+
+def resolve_partial_quote_selection(
+    orig: dict | None,
+    tg_quote_text: str,
+    *,
+    tg_quote_offset: int | None = None,
+    tg_reply_text: str | None = None,
+) -> dict | None:
+    """Resolve a Telegram partial quote into an `agent-wechat` v4.14.0 `QuotePartialSelection` dict, or None.
+
+    Returns `None` when the selection covers the whole message, does not match the original WeChat text,
+    cannot be unambiguously located, or targets a message type that does not support partial quotes
+    (caller should then send a normal whole-message quote).
+    """
+    if not isinstance(tg_quote_text, str) or not tg_quote_text:
+        return None
+    if orig is None:
+        return {"text": tg_quote_text} if is_valid_partial_quote_text(tg_quote_text) else None
+
+    canonical = _wx_partial_quote_source_text(orig)
+    if not canonical:
+        return None
+
+    rendered, spans = replace_wx_emojis_with_spans(canonical, normalize_newlines=True)
+
+    # 1) Prefer verbatim substring matches in canonical WeChat text; otherwise align through
+    #    rendered text (emoji codes + CRLF/CR -> LF) back to exact slices in `canonical`.
+    candidates: list[tuple[int, str, int]] = []  # (orig_start, orig_slice, rendered_start)
+    if tg_quote_text == canonical:
+        return None
+    direct_positions = _find_overlapping_positions(canonical, tg_quote_text)
+    if direct_positions:
+        for pos in direct_positions:
+            candidates.append((pos, tg_quote_text, _orig_to_rendered_idx(spans, pos)))
+    else:
+        tg_needle = tg_quote_text.replace("\r\n", "\n").replace("\r", "\n")
+        if not tg_needle or tg_needle == rendered:
+            return None
+        for r_start in _find_overlapping_positions(rendered, tg_needle):
+            r_end = r_start + len(tg_needle)
+            if r_start > 0 and spans[r_start] == spans[r_start - 1]:
+                continue
+            if r_end < len(rendered) and spans[r_end - 1] == spans[r_end]:
+                continue
+            o_start = spans[r_start][0]
+            o_end = spans[r_end - 1][1]
+            o_slice = canonical[o_start:o_end]
+            if o_slice == canonical:
+                return None
+            candidates.append((o_start, o_slice, r_start))
+
+    if not candidates:
+        return None
+
+    chosen: tuple[int, str, int] | None = None
+    if len(candidates) == 1:
+        chosen = candidates[0]
+    elif tg_quote_offset is not None and tg_quote_offset >= 0:
+        expected_r_start: int | None = None
+        if isinstance(tg_reply_text, str) and tg_reply_text:
+            body_pos = tg_reply_text.rfind(rendered)
+            if body_pos != -1:
+                tg_char_idx = _utf16_offset_to_str_index(tg_reply_text, tg_quote_offset)
+                expected_r_start = tg_char_idx - body_pos
+        else:
+            expected_r_start = _utf16_offset_to_str_index(rendered, tg_quote_offset)
+        if expected_r_start is not None:
+            for cand in candidates:
+                if cand[2] == expected_r_start:
+                    chosen = cand
+                    break
+
+    if chosen is None:
+        return None
+
+    o_start, o_slice, _ = chosen
+    if not o_slice or o_slice == canonical or not is_valid_partial_quote_text(o_slice):
+        return None
+    all_positions = _find_overlapping_positions(canonical, o_slice)
+    if o_start not in all_positions:
+        return None
+    if len(all_positions) == 1:
+        return {"text": o_slice}
+    occ = all_positions.index(o_start)
+    if occ > 0xFFFFFFFF:
+        return None
+    return {"text": o_slice, "occurrence": occ}
+
+
 def quote_has_embedded_content(q: dict) -> bool:
     """True when `q` carries actual quoted content (not just bare type/sender attribution from #1286)."""
     if not isinstance(q, dict) or q.get("state") == "recalled":
         return False
+    if quote_partial_text(q):
+        return True
     emb_summary = q.get("embeddedSummary")
     if isinstance(emb_summary, dict):
         if emb_summary.get("kind") == "pat" and (q.get("embeddedText") or "").strip():
@@ -3061,6 +3251,8 @@ def quote_inline_text(q: dict) -> str:
         return ""
     if q.get("state") == "recalled":
         return "引用内容已撤回"
+    if partial := quote_partial_text(q):
+        return partial
     emb_summary = q.get("embeddedSummary")
     if isinstance(emb_summary, dict) and emb_summary.get("kind") == "pat":
         if emb_pat := (q.get("embeddedText") or "").strip():

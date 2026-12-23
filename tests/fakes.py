@@ -180,6 +180,7 @@ class FakeDaemon:
         self.media_batch_retry_override: dict[str, dict] = {}
         self.media_batch_retry_errors: dict[str, tuple[int, str]] = {}
         self.media_quote_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
+        self.text_quote_error: tuple[int, str] | list[tuple[int, str] | None] | None = None
         self.media_job_override: dict | list[dict | None] | None = None
         self.media_job_results: dict[str, dict] = {}
         # outbound typing indicator (agent-wechat >= 4.8.0)
@@ -815,6 +816,19 @@ class FakeDaemon:
                     return httpx.Response(
                         400, json={"error": {"code": "unsupported_quote_send_kind", "retryable": False}},
                     )
+                if body.get("kind") == "voice" and isinstance(body["quote"], dict) and "partial" in body["quote"]:
+                    return httpx.Response(
+                        400, json={"error": {"code": "quote_partial_text_unsupported", "retryable": False}},
+                    )
+                if body.get("kind") == "text":
+                    tq_err = (
+                        self.text_quote_error.pop(0)
+                        if isinstance(self.text_quote_error, list) and self.text_quote_error
+                        else (None if isinstance(self.text_quote_error, list) else self.text_quote_error)
+                    )
+                    if tq_err:
+                        st, code = tq_err
+                        return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
                 if body.get("kind") in ("image", "video", "voice", "sticker", "media_batch"):
                     mq_err = (
                         self.media_quote_error.pop(0)
@@ -1624,7 +1638,16 @@ class FakeUser:
 
 
 def tg_event(chat_id, msg_id, text, reply_to=None, *, date=None, fwd_from=None, media=None, media_uid="", entities=None,
-             via_bot_id=None):
+             via_bot_id=None, quote_text=None, quote_offset=None, reply_to_text=None, get_reply_message=None):
+    reply_obj = (
+        SimpleNamespace(
+            reply_to_msg_id=reply_to,
+            quote=bool(quote_text),
+            quote_text=quote_text,
+            quote_offset=quote_offset,
+        )
+        if reply_to else None
+    )
     msg = SimpleNamespace(
         id=msg_id,
         message=text,
@@ -1635,8 +1658,11 @@ def tg_event(chat_id, msg_id, text, reply_to=None, *, date=None, fwd_from=None, 
         media=media,
         entities=entities or [],
         _media_uid=media_uid,
-        reply_to=SimpleNamespace(reply_to_msg_id=reply_to) if reply_to else None,
+        _reply_to_text=reply_to_text,
+        reply_to=reply_obj,
     )
+    if get_reply_message is not None:
+        msg.get_reply_message = get_reply_message
     return SimpleNamespace(message=msg, chat_id=chat_id)
 
 

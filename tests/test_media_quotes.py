@@ -9,10 +9,18 @@ from types import SimpleNamespace
 
 import httpx
 
+from bridge.botapi import BotIncomingMessage
 from bridge.config import BridgeConfig, Config, TelegramConfig, WeChatConfig
 from bridge.core import Bridge
-from bridge.formatting import MEDIA_REASONS, quote_has_embedded_content, quote_inline_text, quote_msg_summary
-from bridge.wechat import IMAGE, STICKER, VIDEO, VOICE, Media, WeChatClient, WeChatError
+from bridge.formatting import (
+    MEDIA_REASONS,
+    quote_has_embedded_content,
+    quote_inline_text,
+    quote_msg_summary,
+    quote_partial_text,
+    resolve_partial_quote_selection,
+)
+from bridge.wechat import APP, APP_QUOTE, IMAGE, STICKER, VIDEO, VOICE, Media, WeChatClient, WeChatError
 from tests.fakes import ACC, FakeBot, FakeDaemon, FakeUser, _png, _webp, tg_event
 
 
@@ -23,6 +31,9 @@ def _tg_reply_media_event(
     kind: str = "photo",
     caption: str = "",
     reply_to: int | None = None,
+    quote_text: str | None = None,
+    quote_offset: int | None = None,
+    reply_to_text: str | None = None,
     grouped_id: int | str | None = None,
     filename: str | None = None,
 ):
@@ -56,6 +67,15 @@ def _tg_reply_media_event(
             return file
         return raw
 
+    reply_obj = (
+        SimpleNamespace(
+            reply_to_msg_id=reply_to,
+            quote=bool(quote_text),
+            quote_text=quote_text,
+            quote_offset=quote_offset,
+        )
+        if reply_to else None
+    )
     msg = SimpleNamespace(
         id=msg_id,
         message=caption,
@@ -73,7 +93,8 @@ def _tg_reply_media_event(
         grouped_id=grouped_id,
         entities=[],
         _media_uid=f"uid-{msg_id}",
-        reply_to=SimpleNamespace(reply_to_msg_id=reply_to) if reply_to else None,
+        _reply_to_text=reply_to_text,
+        reply_to=reply_obj,
         file=SimpleNamespace(size=len(raw), mime_type=mime, name=fname, ext="." + fname.rsplit(".", 1)[-1]),
         client=None,
         download_media=download_media,
@@ -180,8 +201,156 @@ class FormattingMediaQuoteTests(unittest.TestCase):
             "quote_target_ambiguous",
             "quote_target_mismatch",
             "quote_target_unavailable",
+            "invalid_quote_partial_text",
+            "quote_partial_text_ambiguous",
+            "quote_partial_text_not_found",
+            "quote_partial_text_unsupported",
         ):
             self.assertIn(code, MEDIA_REASONS)
+
+    def test_partial_quote_formatting_and_embedded_content_detection(self):
+        self.assertEqual(
+            quote_partial_text({"partial": {"text": "吃火锅", "truncatedBefore": True, "truncatedAfter": True}}),
+            "…吃火锅…",
+        )
+        self.assertEqual(
+            quote_partial_text({"partial": {"text": "开头", "truncatedBefore": False, "truncatedAfter": True}}),
+            "开头…",
+        )
+        self.assertEqual(
+            quote_partial_text({"partial": {"text": "结尾", "truncatedBefore": True, "truncatedAfter": False}}),
+            "…结尾",
+        )
+        # Recalled hides partial excerpt
+        recalled_q = {
+            "serverId": "5001", "type": 10000, "state": "recalled",
+            "partial": {"text": "不应泄露", "truncatedBefore": True, "truncatedAfter": True},
+        }
+        self.assertEqual(quote_partial_text(recalled_q), "")
+        self.assertFalse(quote_has_embedded_content(recalled_q))
+        self.assertEqual(quote_inline_text(recalled_q), "引用内容已撤回")
+
+        # Compact media reply (`state="missing"`) with partial excerpt counts as embedded content
+        media_partial = {
+            "serverId": "5002", "type": 1, "state": "missing", "senderId": "wxid_alice",
+            "partial": {"text": "局部摘录", "truncatedBefore": True, "truncatedAfter": False},
+        }
+        self.assertTrue(quote_has_embedded_content(media_partial))
+        self.assertEqual(quote_inline_text(media_partial), "…局部摘录")
+
+        # Text reply prefers verified partial excerpt over full embeddedText
+        text_partial = {
+            "serverId": "5003", "type": 1, "state": "embedded",
+            "embeddedText": "整段很长的原消息内容",
+            "partial": {"text": "原消息", "truncatedBefore": True, "truncatedAfter": True},
+        }
+        self.assertEqual(quote_inline_text(text_partial), "…原消息…")
+
+    def test_resolve_partial_quote_selection_alignment_and_disambiguation(self):
+        orig = {"type": 1, "body": "今天天气不错，晚上去吃火锅吧"}
+        self.assertEqual(resolve_partial_quote_selection(orig, "晚上去吃火锅"), {"text": "晚上去吃火锅"})
+        # Whole message downgrades to None (whole-message quote)
+        self.assertIsNone(resolve_partial_quote_selection(orig, "今天天气不错，晚上去吃火锅吧"))
+        # Non-matching text (e.g. TG sender header) downgrades cleanly
+        self.assertIsNone(resolve_partial_quote_selection(orig, "Alice："))
+        # Recalled or non-text message downgrades cleanly
+        self.assertIsNone(resolve_partial_quote_selection({"type": 1, "body": "hello world", "recall": True}, "hello"))
+        self.assertIsNone(resolve_partial_quote_selection({"type": IMAGE, "body": "hello world"}, "hello"))
+
+        # Repeated substring disambiguation with group header + astral emoji UTF-16 offset
+        rep_orig = {"type": 1, "body": "🔥 ok 🔥 ok"}
+        # Without offset, repeated substring is ambiguous -> safe downgrade to None
+        self.assertIsNone(resolve_partial_quote_selection(rep_orig, "ok"))
+        # "Alice：\n" (7 UTF-16) + "🔥 ok 🔥 " (2+1+2+1+2+1 = 9 UTF-16) = 16 UTF-16
+        self.assertEqual(
+            resolve_partial_quote_selection(
+                rep_orig, "ok", tg_quote_offset=16, tg_reply_text="Alice：\n🔥 ok 🔥 ok",
+            ),
+            {"text": "ok", "occurrence": 1},
+        )
+        # First occurrence at offset 7 + 2 + 1 = 10
+        self.assertEqual(
+            resolve_partial_quote_selection(
+                rep_orig, "ok", tg_quote_offset=10, tg_reply_text="Alice：\n🔥 ok 🔥 ok",
+            ),
+            {"text": "ok", "occurrence": 0},
+        )
+
+        # Overlapping occurrences match agent-wechat's character-step scanner ("aa" in "aaa")
+        self.assertEqual(
+            resolve_partial_quote_selection({"type": 1, "body": "aaa"}, "aa", tg_quote_offset=1, tg_reply_text="aaa"),
+            {"text": "aa", "occurrence": 1},
+        )
+
+        # WeChat emoji codes ([呲牙]) & CRLF align back to raw source slice in canonical WeChat text
+        emoji_orig = {"type": 1, "body": "第一行\r\n哈哈 [呲牙] 今晚吃火锅"}
+        self.assertEqual(
+            resolve_partial_quote_selection(emoji_orig, "第一行\n哈哈 😁"),
+            {"text": "第一行\r\n哈哈 [呲牙]"},
+        )
+
+        # Repeated WeChat emoji aligned via offset
+        rep_emoji_orig = {"type": 1, "body": "左 [呲牙] 中 [呲牙] 右"}
+        # Rendered: "左 😁 中 😁 右"; UTF-16: 左(1)+space(1)+😁(2)+space(1)+中(1)+space(1) = 7
+        self.assertEqual(
+            resolve_partial_quote_selection(
+                rep_emoji_orig, "😁", tg_quote_offset=7, tg_reply_text="左 😁 中 😁 右",
+            ),
+            {"text": "[呲牙]", "occurrence": 1},
+        )
+
+        # 49/57 nested quote reply and 49/87 group announcement are supported
+        self.assertEqual(
+            resolve_partial_quote_selection({"type": APP, "appMessageType": APP_QUOTE, "body": "回复内容片段"}, "内容"),
+            {"text": "内容"},
+        )
+        self.assertEqual(
+            resolve_partial_quote_selection(
+                {"type": APP, "appMessageType": 87, "summary": {"kind": "group_announcement", "text": "明早九点开会"}},
+                "九点开会",
+            ),
+            {"text": "九点开会"},
+        )
+
+        # Forbidden control characters or > 16 KiB UTF-8 are rejected
+        self.assertIsNone(resolve_partial_quote_selection({"type": 1, "body": "a\x00bc"}, "a\x00b"))
+        huge = "中" * 6000  # 18000 UTF-8 bytes
+        self.assertIsNone(resolve_partial_quote_selection({"type": 1, "body": huge + "x"}, huge))
+
+    def test_bot_message_parses_partial_quote_in_groups_and_topics(self):
+        # Regular group reply with Bot API `quote`
+        m = BotIncomingMessage(None, {
+            "message_id": 200,
+            "chat": {"id": -1001, "type": "supergroup"},
+            "from": {"id": 42},
+            "text": "同意这一点",
+            "reply_to_message": {"message_id": 50, "text": "Alice：\n第一句，第二句，第二句"},
+            "quote": {"text": "第二句", "position": 15, "is_manual": True},
+        })
+        self.assertEqual(m.reply_to.reply_to_msg_id, 50)
+        self.assertTrue(m.reply_to.quote)
+        self.assertEqual(m.reply_to.quote_text, "第二句")
+        self.assertEqual(m.reply_to.quote_offset, 15)
+        self.assertEqual(m._reply_to_text, "Alice：\n第一句，第二句，第二句")
+
+        # Forum topic reply with Bot API `quote`
+        tm = BotIncomingMessage(None, {
+            "message_id": 201,
+            "chat": {"id": -1002, "type": "supergroup"},
+            "from": {"id": 42},
+            "is_topic_message": True,
+            "message_thread_id": 10,
+            "text": "回复局部",
+            "reply_to_message": {"message_id": 55, "caption": "图片说明文字"},
+            "quote": {"text": "说明", "position": 2},
+        })
+        self.assertTrue(tm.reply_to.forum_topic)
+        self.assertEqual(tm.reply_to.reply_to_msg_id, 55)
+        self.assertEqual(tm.reply_to.reply_to_top_id, 10)
+        self.assertEqual(tm.reply_to.quote_text, "说明")
+        self.assertEqual(tm.reply_to.quote_offset, 2)
+        self.assertEqual(tm._reply_to_text, "图片说明文字")
+
 
 
 class BidirectionalMediaQuoteBridgeTests(unittest.IsolatedAsyncioTestCase):
@@ -521,6 +690,228 @@ class BidirectionalMediaQuoteBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("quote", self.daemon.sends[3][0])
         self.assertEqual(self.daemon.sends[4][0]["text"], "两份文件")
         self.assertEqual(self.daemon.sends[4][0]["quote"], {"messageId": "wx-orig-81", "serverId": "8002"})
+
+    # ------------------------------------------------------------------
+    # Partial-text quoted replies (agent-wechat >= 4.14.0, #1368)
+    # ------------------------------------------------------------------
+    async def test_wx_partial_quotes_render_excerpt_for_mapped_and_unmapped_text_media_sticker_and_album(self):
+        self.b.store.map_message(-1001, "bot", 401, "wxid_alice", "wx-p-orig", "9001")
+        partial_mid = {"text": "晚上[呲牙]吃火锅", "truncatedBefore": True, "truncatedAfter": True}
+
+        # 1) Mapped 49/57 text partial quote -> keeps native reply_to AND shows blockquote excerpt with emoji
+        self.daemon.add_message(
+            "wx-pt-1", "wxid_alice", "我准时到", type_=APP, appMessageType=APP_QUOTE, server="9010",
+            quote={
+                "serverId": "9001", "type": 1, "state": "embedded",
+                "senderName": "Alice", "embeddedText": "今天天气真好，晚上[呲牙]吃火锅吧！",
+                "partial": partial_mid,
+            },
+        )
+        await self._wx_event("wx-pt-1", "wxid_alice")
+        s_text = self.bot.sent[-1]
+        self.assertEqual(s_text.kwargs["reply_to"], 401)
+        self.assertEqual(s_text.text, "<blockquote>…晚上😁吃火锅…</blockquote>我准时到")
+
+        # 2) Mapped photo compact partial reply -> keeps reply_to AND puts excerpt in caption
+        self.daemon.add_message(
+            "wx-pt-img", "wxid_alice", "", type_=IMAGE, server="9011",
+            quote={
+                "serverId": "9001", "type": 1, "state": "missing",
+                "senderId": "wxid_alice", "direction": "incoming",
+                "partial": partial_mid,
+            },
+        )
+        await self._wx_event("wx-pt-img", "wxid_alice")
+        s_img = self.bot.sent[-1]
+        self.assertEqual(s_img.kwargs["reply_to"], 401)
+        self.assertEqual(s_img.kwargs["caption"], "<blockquote>…晚上😁吃火锅…</blockquote>")
+
+        # 3) Mapped sticker compact partial reply -> sends excerpt caption replying to original, then sticker
+        self.daemon.media["wx-pt-st"] = [{
+            "id": "asset-wx-pt-st", "state": "available", "kind": "sticker",
+            "variant": "original", "actualVariant": "original",
+            "contentType": "image/png", "byteLength": 120, "filename": "s.png",
+        }]
+        self.daemon.media_bytes["asset-wx-pt-st"] = (_png(128, 128), "image/png")
+        self.daemon.add_message(
+            "wx-pt-st", "wxid_alice", "", type_=STICKER, server="9012",
+            quote={
+                "serverId": "9001", "type": 1, "state": "missing",
+                "senderId": "wxid_alice", "direction": "incoming",
+                "partial": {"text": "吃火锅", "truncatedBefore": True, "truncatedAfter": False},
+            },
+        )
+        await self._wx_event("wx-pt-st", "wxid_alice")
+        self.assertEqual(self.bot.sent[-2].kwargs["reply_to"], 401)
+        self.assertEqual(self.bot.sent[-2].text, "<blockquote>…吃火锅</blockquote>")
+        self.assertEqual(self.bot.sent[-1].kwargs.get("mime_type"), "image/webp")
+
+        # 4) Mapped WeChat media group partial reply -> keeps reply_to AND puts excerpt on album caption
+        self.daemon.add_message(
+            "wx-pt-mg1", "wxid_alice", "", type_=IMAGE, server="9020",
+            mediaGroup={"id": "grp-pt", "count": 2},
+            quote={
+                "serverId": "9001", "type": 1, "state": "missing",
+                "senderId": "wxid_alice", "direction": "incoming",
+                "partial": {"text": "吃火锅", "truncatedBefore": True, "truncatedAfter": True},
+            },
+        )
+        self.daemon.add_message(
+            "wx-pt-mg2", "wxid_alice", "", type_=IMAGE, server="9021",
+            mediaGroup={"id": "grp-pt", "count": 2},
+        )
+        await self._wx_event("wx-pt-mg1", "wxid_alice")
+        await self._wx_event("wx-pt-mg2", "wxid_alice")
+        await self._drain_bg()
+        self.assertEqual(self.bot.sent[-2].kwargs["reply_to"], 401)
+        self.assertEqual(self.bot.sent[-2].kwargs["caption"], "<blockquote>…吃火锅…</blockquote>")
+
+        # 5) Unmapped group compact media partial reply -> shows sender + partial excerpt (NOT full original text)
+        self.daemon.add_message(
+            "wx-pt-unmapped", "12345@chatroom", "", type_=IMAGE, sender="wxid_bob", server="9013",
+            quote={
+                "serverId": "9888", "type": 1, "state": "missing",
+                "senderId": "wxid_alice", "direction": "incoming",
+                "partial": {"text": "周末爬山", "truncatedBefore": False, "truncatedAfter": True},
+            },
+        )
+        await self._wx_event("wx-pt-unmapped", "12345@chatroom")
+        s_un = self.bot.sent[-1]
+        self.assertIsNone(s_un.kwargs["reply_to"])
+        self.assertEqual(s_un.kwargs["caption"], "<b>Bob</b>：\n<blockquote>Alice：周末爬山…</blockquote>")
+
+    async def test_tg_partial_quotes_send_verified_partial_and_strip_on_voice(self):
+        self.daemon.add_message(
+            "wx-orig-p1", "wxid_alice", "第一段：你好 [呲牙] 第二段：吃火锅 第三段：吃火锅",
+            type_=1, server="9101", direction="incoming",
+        )
+        self.b.store.map_message(-1001, "user", 201, "wxid_alice", "wx-orig-p1", "9101")
+
+        # 1) Text partial quote with WeChat emoji alignment ([呲牙] rendered as 😁 on TG)
+        rpc_calls = 0
+
+        async def _unused_get_reply():
+            nonlocal rpc_calls
+            rpc_calls += 1
+            return SimpleNamespace(raw_text="第一段：你好 😁 第二段：吃火锅 第三段：吃火锅")
+
+        await self.b.on_tg_message(tg_event(
+            -1001, 301, "表情对上了", reply_to=201,
+            quote_text="你好 😁", quote_offset=4, get_reply_message=_unused_get_reply,
+        ))
+        self.assertEqual(rpc_calls, 0)  # unique match skips Telegram RPC
+        self.assertEqual(
+            self.daemon.sends[-1][0]["quote"],
+            {"messageId": "wx-orig-p1", "serverId": "9101", "partial": {"text": "你好 [呲牙]"}},
+        )
+
+        # 2) Repeated substring disambiguated via lazy get_reply_message() + UTF-16 offset
+        # Rendered: "第一段：你好 😁 第二段：吃火锅 第三段：吃火锅"
+        # UTF-16 offsets: "第一段：你好 "(7) + "😁"(2) + " 第二段：吃火锅 第三段："(13) = 22
+        await self.b.on_tg_message(tg_event(
+            -1001, 302, "选第二个", reply_to=201,
+            quote_text="吃火锅", quote_offset=22, get_reply_message=_unused_get_reply,
+        ))
+        self.assertEqual(rpc_calls, 1)
+        self.assertEqual(
+            self.daemon.sends[-1][0]["quote"],
+            {"messageId": "wx-orig-p1", "serverId": "9101", "partial": {"text": "吃火锅", "occurrence": 1}},
+        )
+
+        # 3) Photo / video / sticker partial replies carry `quote.partial`
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 303, kind="photo", reply_to=201, quote_text="第一段",
+        ))
+        self.assertEqual(
+            self.daemon.sends[-1][0]["quote"],
+            {"messageId": "wx-orig-p1", "serverId": "9101", "partial": {"text": "第一段"}},
+        )
+
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 304, kind="sticker", reply_to=201, quote_text="第二段",
+        ))
+        self.assertEqual(
+            self.daemon.sends[-1][0]["quote"],
+            {"messageId": "wx-orig-p1", "serverId": "9101", "partial": {"text": "第二段"}},
+        )
+
+        # 4) Voice reply strips `partial` up front and sends clean whole-message quote
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 305, kind="voice", reply_to=201, quote_text="第一段",
+        ))
+        self.assertEqual(self.daemon.sends[-1][0]["kind"], "voice")
+        self.assertEqual(self.daemon.sends[-1][0]["quote"], {"messageId": "wx-orig-p1", "serverId": "9101"})
+
+        # 5) Album (`media_batch`) partial reply carries `quote.partial`
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 306, kind="photo", grouped_id=9501, reply_to=201, quote_text="第一段",
+        ))
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 307, kind="photo", grouped_id=9501,
+        ))
+        await self._drain_bg()
+        self.assertEqual(self.daemon.sends[-1][0]["kind"], "media_batch")
+        self.assertEqual(
+            self.daemon.sends[-1][0]["quote"],
+            {"messageId": "wx-orig-p1", "serverId": "9101", "partial": {"text": "第一段"}},
+        )
+
+    async def test_partial_quote_two_level_fallback_to_whole_quote_then_plain_reusing_uploads(self):
+        self.daemon.add_message(
+            "wx-orig-fb", "wxid_alice", "前半句，后半句", type_=1, server="9201", direction="incoming",
+        )
+        self.b.store.map_message(-1001, "user", 210, "wxid_alice", "wx-orig-fb", "9201")
+
+        # 1) Text partial quote rejected by older daemon (< 4.14.0, 400 invalid_request) -> retries whole quote
+        self.daemon.text_quote_error = [(400, "invalid_request")]
+        await self.b.on_tg_message(tg_event(-1001, 320, "老版本兼容", reply_to=210, quote_text="前半句"))
+        self.assertEqual(self.daemon.sends[-1][1], "tg--1001-320-whole")
+        self.assertEqual(self.daemon.sends[-1][0]["quote"], {"messageId": "wx-orig-fb", "serverId": "9201"})
+
+        # 2) Photo partial quote rejected with quote_partial_text_not_found -> retries whole quote reusing upload
+        n_up = len(self.daemon.uploads)
+        self.daemon.media_quote_error = [(400, "quote_partial_text_not_found")]
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 321, kind="photo", reply_to=210, quote_text="前半句",
+        ))
+        self.assertEqual(len(self.daemon.uploads), n_up + 1)
+        self.assertEqual(self.daemon.sends[-1][1], "tg--1001-321-whole")
+        self.assertEqual(self.daemon.sends[-1][0]["quote"], {"messageId": "wx-orig-fb", "serverId": "9201"})
+
+        # 3) Photo partial quote rejected AND whole quote also rejected -> degrades to plain reusing same upload
+        n_up = len(self.daemon.uploads)
+        self.daemon.media_quote_error = [(400, "quote_partial_text_not_found"), (404, "quote_target_unavailable")]
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 322, kind="photo", reply_to=210, quote_text="前半句",
+        ))
+        self.assertEqual(len(self.daemon.uploads), n_up + 1)
+        self.assertEqual(self.daemon.sends[-1][1], "tg--1001-322-plain")
+        self.assertNotIn("quote", self.daemon.sends[-1][0])
+
+        # 4) Recalled target (410 message_recalled) skips `-whole` and goes straight to `-plain`
+        n_up = len(self.daemon.uploads)
+        self.daemon.media_quote_error = [(410, "message_recalled")]
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 323, kind="photo", reply_to=210, quote_text="前半句",
+        ))
+        self.assertEqual(len(self.daemon.uploads), n_up + 1)
+        self.assertEqual(self.daemon.sends[-1][1], "tg--1001-323-plain")
+        self.assertNotIn("quote", self.daemon.sends[-1][0])
+
+        # 5) Album (`media_batch`) partial quote rejected -> retries whole quote reusing all uploads
+        n_up = len(self.daemon.uploads)
+        self.daemon.media_quote_error = [(400, "quote_partial_text_unsupported")]
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 324, kind="photo", grouped_id=9502, reply_to=210, quote_text="后半句",
+        ))
+        await self.b.on_tg_message(_tg_reply_media_event(
+            -1001, 325, kind="photo", grouped_id=9502,
+        ))
+        await self._drain_bg()
+        self.assertEqual(len(self.daemon.uploads), n_up + 2)
+        self.assertEqual(self.daemon.sends[-1][0]["kind"], "media_batch")
+        self.assertEqual(self.daemon.sends[-1][1], "tg-batch--1001-324-2-whole")
+        self.assertEqual(self.daemon.sends[-1][0]["quote"], {"messageId": "wx-orig-fb", "serverId": "9201"})
 
 
 if __name__ == "__main__":

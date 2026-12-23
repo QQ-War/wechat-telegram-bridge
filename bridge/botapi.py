@@ -729,13 +729,44 @@ class BotIncomingMessage:
         is_topic_root_reply = bool(
             reply_msg and ("forum_topic_created" in reply_msg or (topic_id is not None and reply_id == topic_id))
         )
+        raw_quote = raw.get("quote") if isinstance(raw.get("quote"), dict) else None
+        quote_text = (
+            raw_quote.get("text")
+            if raw_quote and isinstance(raw_quote.get("text"), str) and raw_quote.get("text")
+            else None
+        )
+        raw_q_pos = raw_quote.get("position") if raw_quote else None
+        quote_offset = (
+            int(raw_q_pos)
+            if isinstance(raw_q_pos, int) and not isinstance(raw_q_pos, bool) and raw_q_pos >= 0
+            else None
+        )
+        self._reply_to_text: str | None = (
+            str(reply_msg.get("text") or reply_msg.get("caption") or "")
+            if reply_msg and not is_topic_root_reply
+            else None
+        )
         if is_topic and topic_id is not None:
             if reply_id and not is_topic_root_reply:
-                self.reply_to = SimpleNamespace(forum_topic=True, reply_to_msg_id=reply_id, reply_to_top_id=topic_id)
+                self.reply_to = SimpleNamespace(
+                    forum_topic=True,
+                    reply_to_msg_id=reply_id,
+                    reply_to_top_id=topic_id,
+                    quote=bool(quote_text),
+                    quote_text=quote_text,
+                    quote_offset=quote_offset,
+                )
             else:
                 self.reply_to = SimpleNamespace(forum_topic=True, reply_to_msg_id=topic_id, reply_to_top_id=None)
         elif reply_id:
-            self.reply_to = SimpleNamespace(forum_topic=False, reply_to_msg_id=reply_id, reply_to_top_id=None)
+            self.reply_to = SimpleNamespace(
+                forum_topic=False,
+                reply_to_msg_id=reply_id,
+                reply_to_top_id=None,
+                quote=bool(quote_text),
+                quote_text=quote_text,
+                quote_offset=quote_offset,
+            )
         else:
             self.reply_to = None
 

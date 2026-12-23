@@ -41,6 +41,7 @@ from .wechat import (
     MEDIA_BATCH_MAX_ITEMS,
     MEDIA_BATCH_MIN_ITEMS,
     MEDIA_BATCH_SET_MIN_ITEMS,
+    PARTIAL_QUOTE_ERROR_CODES,
     QUOTE_ERROR_CODES,
     QUOTED_MEDIA_SEND_KINDS,
     SEND_OK,
@@ -424,7 +425,12 @@ class MediaGroupsMixin:
         return token
 
     async def _flush_tg_album_batch(self, chat_id: int, thread_id: str, batch: dict) -> None:
-        from .core import _is_quote_fallback_error, _result_error_code
+        from .core import (
+            _is_partial_quote_fallback_error,
+            _is_quote_fallback_error,
+            _result_error_code,
+            _strip_quote_partial,
+        )
 
         items: list[dict] = sorted(batch.get("items") or [], key=lambda it: int(it["msg"].id))
         if not items:
@@ -472,49 +478,64 @@ class MediaGroupsMixin:
                     source_ids: list[str] = []
                     uploads_consumed = False
                     quote_handled = True
+                    attempts: list[tuple[dict | None, str]] = [(quote_ref, key)]
+                    if "partial" in quote_ref:
+                        attempts.append((_strip_quote_partial(quote_ref), key + "-whole"))
+                    attempts.append((None, key + "-plain"))
                     try:
                         for _, med in batch_payload:
                             source_ids.append((await self.wx.upload_media(med))["id"])
-                        try:
-                            res = await self.wx.send_media_batch(
-                                thread_id, batch_payload, key, as_set=as_set,
-                                quote_ref=quote_ref, source_ids=source_ids,
-                            )
-                            uploads_consumed = True
-                            if res.get("state") == "failed" and _result_error_code(res) in QUOTE_ERROR_CODES:
-                                log.info(
-                                    "Quoted media_batch send failed (%s); retrying without quote",
-                                    _result_error_code(res),
-                                )
+                        idx = 0
+                        while idx < len(attempts):
+                            cur_quote, cur_key = attempts[idx]
+                            reuse_ids = None if uploads_consumed else source_ids
+                            try:
                                 res = await self.wx.send_media_batch(
-                                    thread_id, batch_payload, key + "-plain", as_set=as_set,
+                                    thread_id, batch_payload, cur_key, as_set=as_set,
+                                    quote_ref=cur_quote, source_ids=reuse_ids,
                                 )
-                        except WeChatError as e:
-                            if _is_quote_fallback_error(e):
-                                log.info(
-                                    "WeChat refused media_batch quote (%s); retrying media_batch without quote",
-                                    e.code,
-                                )
-                                try:
-                                    res = await self.wx.send_media_batch(
-                                        thread_id, batch_payload, key + "-plain", as_set=as_set,
-                                        source_ids=source_ids,
-                                    )
+                                if reuse_ids is not None:
                                     uploads_consumed = True
-                                except WeChatError as e2:
-                                    log.warning("Telegram -> WeChat media_batch failed (key=%s): %s", key, e2)
-                                    await self._report(
-                                        chat_id,
-                                        await self._bot_reply_id(chat_id, first_msg.id),
-                                        f"发送批量媒体到微信失败：{_format_reason_zh(e2.code)}",
+                            except WeChatError as e:
+                                if cur_quote is not None and _is_partial_quote_fallback_error(e, cur_quote):
+                                    log.info(
+                                        "WeChat refused partial media_batch quote (%s); retrying as whole-message quote",
+                                        e.code,
                                     )
-                            else:
-                                log.warning("Telegram -> WeChat media_batch failed (key=%s): %s", key, e)
+                                    idx += 1
+                                    continue
+                                if cur_quote is not None and _is_quote_fallback_error(e):
+                                    log.info(
+                                        "WeChat refused media_batch quote (%s); retrying media_batch without quote",
+                                        e.code,
+                                    )
+                                    idx = len(attempts) - 1
+                                    continue
+                                log.warning("Telegram -> WeChat media_batch failed (key=%s): %s", cur_key, e)
                                 await self._report(
                                     chat_id,
                                     await self._bot_reply_id(chat_id, first_msg.id),
                                     f"发送批量媒体到微信失败：{_format_reason_zh(e.code)}",
                                 )
+                                res = None
+                                break
+                            if cur_quote is not None and res.get("state") == "failed":
+                                err_code = _result_error_code(res)
+                                if "partial" in cur_quote and err_code in PARTIAL_QUOTE_ERROR_CODES:
+                                    log.info(
+                                        "Partial media_batch quote failed (%s); retrying as whole-message quote",
+                                        err_code,
+                                    )
+                                    idx += 1
+                                    continue
+                                if err_code in QUOTE_ERROR_CODES:
+                                    log.info(
+                                        "Quoted media_batch send failed (%s); retrying without quote",
+                                        err_code,
+                                    )
+                                    idx = len(attempts) - 1
+                                    continue
+                            break
                     finally:
                         if not uploads_consumed:
                             for sid in source_ids:

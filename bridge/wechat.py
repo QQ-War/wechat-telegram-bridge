@@ -300,6 +300,15 @@ MEDIA_BATCH_SET_MIN_ITEMS = 3
 MEDIA_BATCH_MAX_ITEMS = 99
 # Send kinds that support `quote` on `POST /sends` (agent-wechat >= 4.9.0; plain files are refused).
 QUOTED_MEDIA_SEND_KINDS = frozenset({"image", "video", "voice", "sticker", "media_batch"})
+# Send kinds that support `quote.partial` (agent-wechat >= 4.14.0; voice replies reject `partial`).
+PARTIAL_QUOTE_SEND_KINDS = frozenset({"text", "image", "video", "sticker", "media_batch"})
+# Partial-text quote errors (agent-wechat >= 4.14.0, #1368); retry whole-message quote before plain fallback.
+PARTIAL_QUOTE_ERROR_CODES = frozenset({
+    "invalid_quote_partial_text",
+    "quote_partial_text_ambiguous",
+    "quote_partial_text_not_found",
+    "quote_partial_text_unsupported",
+})
 QUOTE_ERROR_CODES = frozenset({
     "invalid_quote_reference",
     "invalid_quote_request",
@@ -311,6 +320,7 @@ QUOTE_ERROR_CODES = frozenset({
     "quote_target_mismatch",
     "quote_target_unavailable",
     "message_recalled",
+    *PARTIAL_QUOTE_ERROR_CODES,
 })
 OP_DONE = {"succeeded", "completed", "failed", "expired", "rejected", "cancelled", "needs_review"}
 OP_OK = {"succeeded", "completed"}
