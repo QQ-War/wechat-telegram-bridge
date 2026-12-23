@@ -77,8 +77,8 @@ services:
       AGENT_WECHAT_URL: http://127.0.0.1:6174
       AGENT_WECHAT_TOKEN_FILE: /token/daemon-token
       # optional: custom device name reported to WeChat on logins & renewals (agent-wechat >= 4.14.0;
-      # 1-100 UTF-8 bytes, no control characters; empty falls back to default "agent-wechat").
-      AGENT_WECHAT_COMPUTER_NAME: ${AGENT_WECHAT_COMPUTER_NAME:-}
+      # 1-100 UTF-8 bytes, no control characters; defaults to "ubuntu-desktop" instead of "agent-wechat").
+      AGENT_WECHAT_COMPUTER_NAME: ${AGENT_WECHAT_COMPUTER_NAME:-ubuntu-desktop}
     volumes:
       - ./data/wechat-data:/var/lib/agent-wechat
       - ./data/wechat-scratch:/var/cache/agent-wechat

@@ -453,7 +453,7 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `VOICE_STT_PROMPT` | 简体中文引导词 | Whisper `initial_prompt` 提示词（默认引导规范简体中文与标点） |
 | `VOICE_STT_PROXY` | 空 | 仅用于请求 Cloudflare Workers AI 的独立代理（与 `TG_PROXY` 独立） |
 | `AGENT_WECHAT_VERSION` | `latest` | 上游 `agent-wechat` 镜像版本标签（如固定为 `v4.14.0`） |
-| `AGENT_WECHAT_COMPUTER_NAME` | `agent-wechat` | 自定义上报给微信的已登录设备名称（限 1–100 UTF-8 字节、不能含控制字符，用于登录与会话续期，需 `agent-wechat >= 4.14.0`；改完执行 `docker compose up -d agent-wechat` 生效） |
+| `AGENT_WECHAT_COMPUTER_NAME` | `ubuntu-desktop` | 自定义上报给微信的已登录设备名称（限 1–100 UTF-8 字节、不能含控制字符，用于登录与会话续期，需 `agent-wechat >= 4.14.0`；改完执行 `docker compose up -d agent-wechat` 生效） |
 
 #### 高级配置（`config/config.toml`）
 
