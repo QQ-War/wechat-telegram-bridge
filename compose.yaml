@@ -112,6 +112,11 @@ services:
       WEB_APP_LISTEN: ${WEB_APP_LISTEN:-}
       WEB_APP_NAME: ${WEB_APP_NAME:-}
       CALL_HEVC_RECEIVE: ${CALL_HEVC_RECEIVE:-}
+      VOIP_CALLS: ${VOIP_CALLS:-}
+      VOIP_VIDEO_CODEC: ${VOIP_VIDEO_CODEC:-}
+      VOIP_VIDEO_QUALITY: ${VOIP_VIDEO_QUALITY:-}
+      VOIP_DYNAMIC_NAME: ${VOIP_DYNAMIC_NAME:-}
+      VOIP_RESTORE_NAME: ${VOIP_RESTORE_NAME:-}
       # Deprecated aliases (kept so existing .env files with CALL_WEB_* continue working seamlessly):
       CALL_WEB_URL: ${CALL_WEB_URL:-}
       CALL_WEB_LISTEN: ${CALL_WEB_LISTEN:-}

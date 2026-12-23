@@ -50,6 +50,7 @@ class VoipConfigTests(unittest.TestCase):
         self.assertEqual(cfg.voip_video_codec, "h264")
         self.assertEqual(cfg.voip_video_quality, "720p")
         self.assertTrue(cfg.voip_dynamic_name)
+        self.assertTrue(cfg.voip_restore_name)
 
     def test_toml_and_env_overrides_and_codec_normalization(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -58,7 +59,8 @@ class VoipConfigTests(unittest.TestCase):
                 '[wechat]\ntoken = "wx-secret"\n'
                 '[telegram]\nbot_token = "123:abc"\n'
                 '[bridge]\nvoip_calls = false\nvoip_video_codec = "MJPEG"\n'
-                'voip_video_quality = "FHD"\nvoip_dynamic_name = false\n',
+                'voip_video_quality = "FHD"\nvoip_dynamic_name = false\n'
+                'voip_restore_name = false\n',
                 encoding="utf-8",
             )
             loaded = load_config(toml_path, environ={})
@@ -66,6 +68,7 @@ class VoipConfigTests(unittest.TestCase):
             self.assertEqual(loaded.bridge.voip_video_codec, "jpeg")
             self.assertEqual(loaded.bridge.voip_video_quality, "1080p")
             self.assertFalse(loaded.bridge.voip_dynamic_name)
+            self.assertFalse(loaded.bridge.voip_restore_name)
 
             overridden = load_config(
                 toml_path,
@@ -74,12 +77,14 @@ class VoipConfigTests(unittest.TestCase):
                     "VOIP_VIDEO_CODEC": "OFF",
                     "VOIP_VIDEO_QUALITY": "480",
                     "VOIP_DYNAMIC_NAME": "1",
+                    "VOIP_RESTORE_NAME": "true",
                 },
             )
             self.assertTrue(overridden.bridge.voip_calls)
             self.assertEqual(overridden.bridge.voip_video_codec, "off")
             self.assertEqual(overridden.bridge.voip_video_quality, "480p")
             self.assertTrue(overridden.bridge.voip_dynamic_name)
+            self.assertTrue(overridden.bridge.voip_restore_name)
 
         self.assertEqual(BridgeConfig(voip_video_quality="1080").voip_video_quality, "1080p")
         self.assertEqual(BridgeConfig(voip_video_quality="HD").voip_video_quality, "720p")
@@ -90,6 +95,8 @@ class VoipConfigTests(unittest.TestCase):
             BridgeConfig(voip_calls="yes")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             BridgeConfig(voip_dynamic_name=1)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            BridgeConfig(voip_restore_name=1)  # type: ignore[arg-type]
         for bad_codec in ("vp9", "hevc", "", "true"):
             with self.assertRaises(ValueError, msg=f"codec {bad_codec!r} should fail"):
                 BridgeConfig(voip_video_codec=bad_codec)
@@ -3936,6 +3943,128 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         assert tx_h264 is not None
         self.assertEqual(tx_h264["flags"] & 0x0C, 0x04)  # FLAG_ROTATE_90 -> WeChat rotates +90 CW to 180x320 (9:16)
         self.assertEqual(parse_annexb_sps_size(WXCM_KIND_H264, tx_h264["payload"]), (320, 180))
+
+    async def test_post_call_profile_restore_cooldown_restart_recovery_and_disable_switch(self):
+        from bridge import voip as voip_mod
+
+        orig_prof = (self.voip_client.me.first_name, self.voip_client.me.last_name or "")
+        self.assertTrue(bool(orig_prof[0]))
+        self.assertEqual(self.b._voip_orig_profile, orig_prof)
+
+        # 1) Immediate post-call restore when the 20s rename cooldown has already elapsed during the call
+        await self.b.handle_call_event(
+            {
+                "type": "call.offered",
+                "offer": {"callId": "rest-1", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        self.assertEqual((self.voip_client.me.first_name, self.voip_client.me.last_name), ("📞 Alice", "微信来电"))
+        self.assertTrue(self.b._voip_profile_dirty)
+        self.assertEqual(self.b.store.get("voip_profile_dirty"), "1")
+
+        # Simulate call lasting longer than the 20s profile cooldown
+        self.b._last_voip_profile_at -= 25.0
+        await self.b.handle_call_event(
+            {
+                "type": "call.state",
+                "call": {
+                    "callId": "rest-1",
+                    "revision": 2,
+                    "kind": "direct",
+                    "callType": "voice",
+                    "direction": "incoming",
+                    "state": "ended",
+                    "ownedByThisClient": False,
+                },
+            }
+        )
+        await self._wait_until(
+            lambda: (self.voip_client.me.first_name, self.voip_client.me.last_name) == orig_prof
+        )
+        self.assertFalse(self.b._voip_profile_dirty)
+        self.assertEqual(self.b.store.get("voip_profile_dirty"), "")
+
+        # 2) Short call (< cooldown) defers restore until cooldown expires
+        old_interval = voip_mod._PROFILE_MIN_INTERVAL_SECONDS
+        voip_mod._PROFILE_MIN_INTERVAL_SECONDS = 0.08
+        try:
+            self.b._last_voip_profile_at = -1e9
+            await self.b.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {"callId": "rest-2", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_bob"},
+                }
+            )
+            await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+            self.assertEqual((self.voip_client.me.first_name, self.voip_client.me.last_name), ("📞 Contact wxid_bob", "微信来电"))
+
+            # End immediately (< 80ms cooldown) -> deferred restore task scheduled, profile not restored yet
+            await self.b.handle_call_event(
+                {
+                    "type": "call.state",
+                    "call": {
+                        "callId": "rest-2",
+                        "revision": 2,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "direction": "incoming",
+                        "state": "ended",
+                        "ownedByThisClient": False,
+                    },
+                }
+            )
+            self.assertIsNotNone(self.b._voip_restore_task)
+            self.assertEqual((self.voip_client.me.first_name, self.voip_client.me.last_name), ("📞 Contact wxid_bob", "微信来电"))
+
+            # Wait past the 80ms cooldown while idle -> automatically restores back to original name
+            await self._wait_until(
+                lambda: (self.voip_client.me.first_name, self.voip_client.me.last_name) == orig_prof
+            )
+            self.assertFalse(self.b._voip_profile_dirty)
+
+            # 3) VOIP_RESTORE_NAME=false disables post-call restore
+            self.b.cfg.bridge.voip_restore_name = False
+            self.b._last_voip_profile_at = -1e9
+            await self.b.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {"callId": "rest-3", "revision": 1, "kind": "direct", "callType": "voice", "callerId": "wxid_alice"},
+                }
+            )
+            await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+            self.assertEqual((self.voip_client.me.first_name, self.voip_client.me.last_name), ("📞 Alice", "微信来电"))
+            await self.b.handle_call_event(
+                {
+                    "type": "call.state",
+                    "call": {
+                        "callId": "rest-3",
+                        "revision": 2,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "direction": "incoming",
+                        "state": "ended",
+                        "ownedByThisClient": False,
+                    },
+                }
+            )
+            await asyncio.sleep(0.12)
+            self.assertIsNone(self.b._voip_restore_task)
+            self.assertEqual((self.voip_client.me.first_name, self.voip_client.me.last_name), ("📞 Alice", "微信来电"))
+            self.assertEqual(self.b.store.get("voip_profile_dirty"), "1")
+
+            # 4) Restart recovery: re-activating with voip_restore_name=True while Telegram profile is still dirty
+            # preserves the saved original name and restores it automatically
+            self.b.cfg.bridge.voip_restore_name = True
+            self.b._voip_orig_profile = None
+            await self.b._activate_authorized_voip(notify_chat=None)
+            self.assertEqual(self.b._voip_orig_profile, orig_prof)
+            await self._wait_until(
+                lambda: (self.voip_client.me.first_name, self.voip_client.me.last_name) == orig_prof
+            )
+            self.assertEqual(self.b.store.get("voip_profile_dirty"), "")
+        finally:
+            voip_mod._PROFILE_MIN_INTERVAL_SECONDS = old_interval
 
 
 if __name__ == "__main__":
