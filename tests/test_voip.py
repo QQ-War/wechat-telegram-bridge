@@ -375,13 +375,20 @@ class _FakeStreamStatus(IntEnum):
     IDLING = 2
 
 
+class _FakeVideoRotation(IntEnum):
+    VIDEO_ROTATION_0 = 0
+    VIDEO_ROTATION_90 = 90
+    VIDEO_ROTATION_180 = 180
+    VIDEO_ROTATION_270 = 270
+
+
 @dataclass
 class _FakeAudioDescription:
     media_source: int
     sample_rate: int
     channel_count: int
-    input: str = "external"
-    keep_open: bool = True
+    input: str
+    keep_open: bool
 
 
 @dataclass
@@ -390,16 +397,17 @@ class _FakeVideoDescription:
     width: int
     height: int
     fps: int
-    input: str = "external"
-    keep_open: bool = True
+    input: str
+    keep_open: bool
 
 
 @dataclass
 class _FakeMediaDescription:
-    microphone: _FakeAudioDescription | None = None
-    speaker: _FakeAudioDescription | None = None
-    camera: _FakeVideoDescription | None = None
-    screen: _FakeVideoDescription | None = None
+    # Real ntgcalls v3 pybind11 binding exposes no defaults: all 4 arguments are required.
+    microphone: _FakeAudioDescription | None
+    speaker: _FakeAudioDescription | None
+    camera: _FakeVideoDescription | None
+    screen: _FakeVideoDescription | None
 
 
 @dataclass
@@ -429,12 +437,33 @@ class _FakeRTCServer:
     peer_tag: bytes | None = None
 
 
-@dataclass
 class _FakeFrameData:
-    absolute_capture_timestamp_ms: int = 0
-    rotation: int = 0
-    width: int = 0
-    height: int = 0
+    """Matches ntgcalls v3 pybind11 overloads: FrameData() or FrameData(ts, VideoRotation, w, h)."""
+
+    def __init__(
+        self,
+        absolute_capture_timestamp_ms: int | None = None,
+        rotation: _FakeVideoRotation | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> None:
+        if absolute_capture_timestamp_ms is None and rotation is None and width is None and height is None:
+            self.absolute_capture_timestamp_ms = 0
+            self.rotation = _FakeVideoRotation.VIDEO_ROTATION_0
+            self.width = 0
+            self.height = 0
+            return
+        if not isinstance(rotation, _FakeVideoRotation):
+            raise TypeError(
+                "__init__(): incompatible constructor arguments: rotation must be VideoRotation, "
+                f"got {type(rotation).__name__}"
+            )
+        if absolute_capture_timestamp_ms is None or width is None or height is None:
+            raise TypeError("__init__(): incompatible constructor arguments")
+        self.absolute_capture_timestamp_ms = int(absolute_capture_timestamp_ms)
+        self.rotation = rotation
+        self.width = int(width)
+        self.height = int(height)
 
 
 @dataclass
@@ -535,6 +564,7 @@ def make_fake_ntgcalls_module(instance: FakeNTgCallsInstance | None = None):
         StreamMode=_FakeStreamMode,
         StreamDevice=_FakeStreamDevice,
         StreamStatus=_FakeStreamStatus,
+        VideoRotation=_FakeVideoRotation,
         AudioDescription=_FakeAudioDescription,
         VideoDescription=_FakeVideoDescription,
         MediaDescription=_FakeMediaDescription,
@@ -1264,7 +1294,13 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.ntg.emit_remote_frames(
             999,
             self.ntg_mod.StreamDevice.SPEAKER,
-            [self.ntg_mod.Frame(ssrc=11, data=uplink_pcm, frame_data=self.ntg_mod.FrameData(1000, 0, 0, 0))],
+            [
+                self.ntg_mod.Frame(
+                    ssrc=11,
+                    data=uplink_pcm,
+                    frame_data=self.ntg_mod.FrameData(1000, self.ntg_mod.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                )
+            ],
         )
         await self._wait_until(lambda: len(self.media.sent_bytes) >= 1)
         wxcm = decode_wxcm_frame(self.media.sent_bytes[0])
@@ -1418,7 +1454,9 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
                     self.ntg_mod.Frame(
                         ssrc=22,
                         data=src_i420,
-                        frame_data=self.ntg_mod.FrameData(1000 + idx * 50, 90, 160, 120),
+                        frame_data=self.ntg_mod.FrameData(
+                            1000 + idx * 50, self.ntg_mod.VideoRotation.VIDEO_ROTATION_90, 160, 120
+                        ),
                     )
                 ],
             )
@@ -2376,7 +2414,13 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             999,
             self.ntg_mod.StreamMode.CAPTURE,
             self.ntg_mod.StreamDevice.SPEAKER,
-            [self.ntg_mod.Frame(ssrc=1, data=b"\x11\x22" * 320, frame_data=self.ntg_mod.FrameData(1, 0, 0, 0))],
+            [
+                self.ntg_mod.Frame(
+                    ssrc=1,
+                    data=b"\x11\x22" * 320,
+                    frame_data=self.ntg_mod.FrameData(1, self.ntg_mod.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                )
+            ],
         )
         await asyncio.sleep(0.03)
         self.assertEqual(self.media.sent_bytes, [])
@@ -2387,7 +2431,13 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             999,
             self.ntg_mod.StreamMode.PLAYBACK,
             self.ntg_mod.StreamDevice.SPEAKER,
-            [self.ntg_mod.Frame(ssrc=1, data=backing, frame_data=self.ntg_mod.FrameData(2, 0, 0, 0))],
+            [
+                self.ntg_mod.Frame(
+                    ssrc=1,
+                    data=backing,
+                    frame_data=self.ntg_mod.FrameData(2, self.ntg_mod.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                )
+            ],
         )
         backing[:] = b"\x00" * 640
         for _ in range(40):
@@ -3098,6 +3148,112 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b._voip_ntg_video_dims(), (480, 640, 15))
         panel_480, _ = self.b._voip_panel_view()
         self.assertIn("480p@15fps", panel_480)
+
+    async def test_ntgcalls_v3_strict_media_description_and_frame_data_constructors(self):
+        """All MediaDescription and FrameData calls must satisfy ntgcalls v3 pybind11 strict signatures."""
+        from unittest import mock
+        from bridge.voip_media import VoipCallSession
+
+        modules: list[tuple[str, object, FakeNTgCallsInstance]] = [("strict-fake", self.ntg_mod, self.ntg)]
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            real_ntg = None
+        if real_ntg is not None:
+            real_inst = FakeNTgCallsInstance()
+            real_wrapped = SimpleNamespace(
+                NTgCalls=lambda: real_inst,
+                MediaSource=real_ntg.MediaSource,
+                StreamMode=real_ntg.StreamMode,
+                StreamDevice=real_ntg.StreamDevice,
+                StreamStatus=real_ntg.StreamStatus,
+                VideoRotation=real_ntg.VideoRotation,
+                AudioDescription=real_ntg.AudioDescription,
+                VideoDescription=real_ntg.VideoDescription,
+                MediaDescription=real_ntg.MediaDescription,
+                DhConfig=real_ntg.DhConfig,
+                AuthParams=real_ntg.AuthParams,
+                RTCServer=real_ntg.RTCServer,
+                FrameData=real_ntg.FrameData,
+                Frame=real_ntg.Frame,
+                RemoteSource=real_ntg.RemoteSource,
+            )
+            modules.append(("real-ntgcalls", real_wrapped, real_inst))
+
+        for label, ntg_mod, ntg_inst in modules:
+            with self.subTest(binding=label):
+                self.b._ntg_module_override = ntg_mod
+                self.b._ntg = None
+                self.b._active_voip_call = None
+
+                # 1. Test ring: MediaDescription(microphone=..., speaker=None, camera=None, screen=None)
+                ok = await self.b.start_voip_test_ring()
+                self.assertTrue(ok, f"start_voip_test_ring failed under {label}")
+                cap_desc = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))]
+                self.assertIsNotNone(cap_desc.microphone)
+                self.assertIsNone(cap_desc.speaker)
+                self.assertIsNone(cap_desc.camera)
+                self.assertIsNone(cap_desc.screen)
+
+                # Test tone chime must actually send external audio frames using VideoRotation enum in FrameData
+                ctx = self.b._active_voip_call
+                assert ctx is not None
+                with mock.patch("bridge.voip._TEST_TONE_PLAY_SECONDS", 0.05):
+                    await self.b._play_test_tone_and_hangup(ctx)
+                self.assertGreaterEqual(len(ntg_inst.external_frames), 1, f"test chime dropped frames under {label}")
+                self.assertEqual(int(ntg_inst.external_frames[0][3].rotation), 0)
+
+                # 2. _configure_ntg_call_streams (voice & video)
+                await self.b._configure_ntg_call_streams(ntg_mod, ntg_inst, 999, is_video=False)
+                cap_v = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))]
+                play_v = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.PLAYBACK))]
+                self.assertIsNotNone(cap_v.microphone)
+                self.assertIsNone(cap_v.camera)
+                self.assertIsNotNone(play_v.speaker)
+                self.assertIsNone(play_v.camera)
+
+                await self.b._configure_ntg_call_streams(ntg_mod, ntg_inst, 999, is_video=True)
+                cap_vid = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))]
+                play_vid = ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.PLAYBACK))]
+                self.assertIsNotNone(cap_vid.camera)
+                self.assertIsNotNone(play_vid.camera)
+
+                # 3. VoipCallSession.sync_remote_camera_capture + audio/video FrameData sends
+                entry = {
+                    "call_id": f"cid-{label}",
+                    "kind": "direct",
+                    "call_type": "video",
+                    "direction": "incoming",
+                    "stage": "connected",
+                    "terminal": False,
+                    "remote_camera": True,
+                }
+                sess = VoipCallSession(
+                    self.b,
+                    entry,
+                    "tok",
+                    True,
+                    user_id=999,
+                    ntg_mod=ntg_mod,
+                    ntg=ntg_inst,
+                    is_video=True,
+                )
+                ntg_inst.external_frames.clear()
+                await sess.sync_remote_camera_capture(False)
+                self.assertIsNone(ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))].camera)
+                await sess.sync_remote_camera_capture(True)
+                self.assertIsNotNone(ntg_inst.stream_sources[(999, int(ntg_mod.StreamMode.CAPTURE))].camera)
+
+                await sess._on_wx_audio_chunk({"pcm": b"\x00\x01" * 320})
+                await sess._on_decoded_rx_video(b"\x00" * (160 * 120 * 3 // 2), 160, 120, 90)
+                await sess._on_decoded_rx_video(b"\x00" * (160 * 120 * 3 // 2), 160, 120, 360)
+                mic_out = [f for f in ntg_inst.external_frames if f[1] == int(ntg_mod.StreamDevice.MICROPHONE)]
+                cam_out = [f for f in ntg_inst.external_frames if f[1] == int(ntg_mod.StreamDevice.CAMERA)]
+                self.assertEqual(len(mic_out), 1, f"audio FrameData rejected under {label}")
+                self.assertEqual(len(cam_out), 2, f"video FrameData rejected under {label}")
+                self.assertEqual(int(cam_out[0][3].rotation), 90)
+                self.assertEqual(int(cam_out[1][3].rotation), 0)
+                await sess.close()
 
 
 if __name__ == "__main__":

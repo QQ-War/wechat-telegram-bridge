@@ -38,6 +38,37 @@ _RAW_READ_CHUNK_BYTES = 4096
 _INITIAL_AVIO_PRIME_BYTES = 32768
 
 
+def make_ntg_media_description(
+    ntg_mod: Any,
+    *,
+    microphone: Any = None,
+    speaker: Any = None,
+    camera: Any = None,
+    screen: Any = None,
+) -> Any:
+    """Build `ntgcalls.MediaDescription` with all 4 arguments required by pybind11 in `ntgcalls` v3."""
+    return ntg_mod.MediaDescription(
+        microphone=microphone,
+        speaker=speaker,
+        camera=camera,
+        screen=screen,
+    )
+
+
+def make_ntg_frame_data(
+    ntg_mod: Any,
+    timestamp_ms: int,
+    rotation_deg: int = 0,
+    width: int = 0,
+    height: int = 0,
+) -> Any:
+    """Build `ntgcalls.FrameData` using `ntgcalls.VideoRotation` as required by pybind11 in `ntgcalls` v3."""
+    norm_deg = (round(int(rotation_deg) / 90) % 4) * 90
+    rot_enum = getattr(ntg_mod, "VideoRotation", None)
+    rot_val: Any = rot_enum(norm_deg) if rot_enum is not None else norm_deg
+    return ntg_mod.FrameData(int(timestamp_ms), rot_val, int(width), int(height))
+
+
 def _decode_jpeg_to_i420(payload: bytes, out_w: int, out_h: int) -> bytes | None:
     """Decode a single JPEG frame into a letterboxed (out_w x out_h) planar I420 buffer using Pillow."""
     from PIL import Image
@@ -1349,7 +1380,7 @@ class VoipCallSession:
             await self.ntg.set_stream_sources(
                 self.user_id,
                 self.ntg_mod.StreamMode.CAPTURE,
-                self.ntg_mod.MediaDescription(microphone=mic_desc, camera=cam_cap),
+                make_ntg_media_description(self.ntg_mod, microphone=mic_desc, camera=cam_cap),
             )
 
     async def run(self) -> None:
@@ -1383,7 +1414,7 @@ class VoipCallSession:
                                 self.user_id,
                                 self.ntg_mod.StreamDevice.MICROPHONE,
                                 rb_pcm,
-                                self.ntg_mod.FrameData(ts_ms, 0, 0, 0),
+                                make_ntg_frame_data(self.ntg_mod, ts_ms),
                             )
                         next_tick = max(next_tick + frame_sec, loop.time())
                     wait_s = min(remaining, max(0.004, next_tick - loop.time()))
@@ -1599,7 +1630,7 @@ class VoipCallSession:
                     self.user_id,
                     self.ntg_mod.StreamDevice.MICROPHONE,
                     chunk,
-                    self.ntg_mod.FrameData(ts_ms, 0, 0, 0),
+                    make_ntg_frame_data(self.ntg_mod, ts_ms),
                 )
 
     async def _mixer_pump_loop(self) -> None:
@@ -1621,7 +1652,7 @@ class VoipCallSession:
                         self.user_id,
                         self.ntg_mod.StreamDevice.MICROPHONE,
                         mixed,
-                        self.ntg_mod.FrameData(ts_ms, 0, 0, 0),
+                        make_ntg_frame_data(self.ntg_mod, ts_ms),
                     )
                 next_tick = max(next_tick + frame_sec, loop.time())
         except asyncio.CancelledError:
@@ -1689,7 +1720,7 @@ class VoipCallSession:
                 self.user_id,
                 self.ntg_mod.StreamDevice.CAMERA,
                 i420,
-                self.ntg_mod.FrameData(ts_ms, int(rotation_deg), int(width), int(height)),
+                make_ntg_frame_data(self.ntg_mod, ts_ms, int(rotation_deg), int(width), int(height)),
             )
 
     async def _on_encoded_tx_video(self, kind: int, flags: int, payload: bytes) -> None:

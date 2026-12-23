@@ -17,7 +17,13 @@ from telethon import Button, TelegramClient, errors, events, functions, types, u
 
 from .formatting import _esc
 from .login import _describe_code_delivery, build_code_keypad_buttons, qr_png
-from .voip_media import RingbackToneGenerator, VoipCallSession, ffmpeg_supports_libx264
+from .voip_media import (
+    RingbackToneGenerator,
+    VoipCallSession,
+    ffmpeg_supports_libx264,
+    make_ntg_frame_data,
+    make_ntg_media_description,
+)
 from .wechat import WeChatError
 
 log = logging.getLogger("bridge.voip")
@@ -1173,7 +1179,9 @@ class VoipMixin:
             await ntg.create_p2p_call(uid)
             created_ntg = True
             await ntg.set_stream_sources(
-                uid, ntg_mod.StreamMode.CAPTURE, ntg_mod.MediaDescription(microphone=audio_desc)
+                uid,
+                ntg_mod.StreamMode.CAPTURE,
+                make_ntg_media_description(ntg_mod, microphone=audio_desc),
             )
             dh_cfg = await self._get_voip_dh_config(ntg_mod)
             g_a_hash = await ntg.init_exchange(uid, dh_cfg, None)
@@ -1240,7 +1248,7 @@ class VoipMixin:
             ts_ms = int(time.monotonic() * 1000)
             with contextlib.suppress(Exception):
                 await ntg.send_external_frame(
-                    uid, ntg_mod.StreamDevice.MICROPHONE, frame, ntg_mod.FrameData(ts_ms, 0, 0, 0)
+                    uid, ntg_mod.StreamDevice.MICROPHONE, frame, make_ntg_frame_data(ntg_mod, ts_ms)
                 )
             await asyncio.sleep(0.02)
         if self._active_voip_call is ctx:
@@ -1653,12 +1661,12 @@ class VoipMixin:
         await ntg.set_stream_sources(
             uid,
             ntg_mod.StreamMode.CAPTURE,
-            ntg_mod.MediaDescription(microphone=mic_desc, camera=cam_cap),
+            make_ntg_media_description(ntg_mod, microphone=mic_desc, camera=cam_cap),
         )
         await ntg.set_stream_sources(
             uid,
             ntg_mod.StreamMode.PLAYBACK,
-            ntg_mod.MediaDescription(speaker=spk_desc, camera=cam_play),
+            make_ntg_media_description(ntg_mod, speaker=spk_desc, camera=cam_play),
         )
         return vw, vh, vfps
 
