@@ -507,38 +507,45 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(0.05)
                 self.assertGreaterEqual(len(h264_packets), 6)
 
-                three_pkt_dec_out: list[tuple[int, int, int]] = []
+                for burst_round in range(12):
+                    three_pkt_dec_out: list[tuple[int, int, int]] = []
 
-                async def on_dec_3pkt(i420: bytes, w: int, h: int, rot: int) -> None:
-                    three_pkt_dec_out.append((w, h, rot))
+                    async def on_dec_3pkt(
+                        i420: bytes, w: int, h: int, rot: int, _out: list[tuple[int, int, int]] = three_pkt_dec_out
+                    ) -> None:
+                        _out.append((w, h, rot))
 
-                dec_3pkt = FFmpegVideoDecoder(
-                    out_width=160,
-                    out_height=120,
-                    on_frame=on_dec_3pkt,
-                    ffmpeg_path=ffmpeg,
-                )
-                try:
-                    for k, fl, au in h264_packets[:3]:
-                        await dec_3pkt.push_packet(k, fl, au)
-                    for _ in range(30):
-                        if three_pkt_dec_out:
-                            break
-                        await asyncio.sleep(0.05)
-                    self.assertGreaterEqual(
-                        len(three_pkt_dec_out),
-                        1,
-                        "3-packet 160x120 H.264 burst hung inside FFmpeg startup probing",
+                    dec_3pkt = FFmpegVideoDecoder(
+                        out_width=160,
+                        out_height=120,
+                        on_frame=on_dec_3pkt,
+                        ffmpeg_path=ffmpeg,
                     )
-                    for k, fl, au in h264_packets[3:6]:
-                        await dec_3pkt.push_packet(k, fl, au)
-                    for _ in range(30):
-                        if len(three_pkt_dec_out) >= 4:
-                            break
-                        await asyncio.sleep(0.05)
-                    self.assertGreaterEqual(len(three_pkt_dec_out), 4)
-                finally:
-                    await dec_3pkt.close()
+                    try:
+                        for k, fl, au in h264_packets[:3]:
+                            await dec_3pkt.push_packet(k, fl, au)
+                        for _ in range(15):
+                            if three_pkt_dec_out:
+                                break
+                            await asyncio.sleep(0.03)
+                        self.assertGreaterEqual(
+                            len(three_pkt_dec_out),
+                            1,
+                            f"round {burst_round}: 3-packet 160x120 H.264 burst hung inside FFmpeg startup probing",
+                        )
+                        for k, fl, au in h264_packets[3:6]:
+                            await dec_3pkt.push_packet(k, fl, au)
+                        for _ in range(15):
+                            if len(three_pkt_dec_out) >= 4:
+                                break
+                            await asyncio.sleep(0.03)
+                        self.assertGreaterEqual(
+                            len(three_pkt_dec_out),
+                            4,
+                            f"round {burst_round}: coalesced steady-state H.264 burst stalled at {len(three_pkt_dec_out)} frames",
+                        )
+                    finally:
+                        await dec_3pkt.close()
 
                 # Feeding IDR + follow-up frames decodes I420 frames and propagates rotation=90
                 for k, fl, au in h264_packets:

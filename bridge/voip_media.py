@@ -60,6 +60,11 @@ _RAW_READ_CHUNK_BYTES = 4096
 _STEADY_READ_CHUNK_BYTES = 1024
 _INITIAL_AVIO_PRIME_BYTES = 32768
 _STARTUP_PRIME_FRAMES = 3
+# Let spawned ffmpeg finish dynamic linking + avformat_find_stream_info on the 32 KiB AU #0 prime before AU #1 enters
+# pipe:0, and separate sub-frame bursts by >=8 ms so each AU triggers its own input_thread read() wakeup (0 ms added to
+# real-time 15-60 fps video streams).
+_DECODER_STARTUP_SETTLE_SECONDS = 0.055
+_DECODER_BURST_AU_GAP_SECONDS = 0.008
 
 
 def ntg_audio_frame_samples(sample_rate: int) -> int:
@@ -1278,6 +1283,8 @@ class FFmpegVideoDecoder:
         self._rot_queue: deque[tuple[int, int, float]] = deque(maxlen=64)
         self.last_frame_timing: tuple[int, float] = (0, 0.0)  # (wx_timestamp_micros, arrival_monotonic)
         self._primed_frames: int = 0
+        self._proc_started_at: float = 0.0
+        self._last_stdin_write_at: float = 0.0
         self._accepted_kind: int | None = None
         self._queue: asyncio.Queue[tuple[int, int, bytes, int, float] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task | None = None
@@ -1407,6 +1414,8 @@ class FFmpegVideoDecoder:
         self._cur_pad = pad_canvas
         self._rot_queue.clear()
         self._primed_frames = 0
+        self._proc_started_at = time.monotonic()
+        self._last_stdin_write_at = 0.0
         self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h))
         self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-decoder({demuxer})"))
         return proc
@@ -1468,6 +1477,15 @@ class FFmpegVideoDecoder:
                 proc = await self._ensure_proc(kind, dec_w, dec_h, pad_canvas=pad_canvas)
                 if proc is None or proc.stdin is None:
                     continue
+                if kind in (WXCM_KIND_H264, WXCM_KIND_H265) and self._primed_frames >= 1:
+                    earliest = self._last_stdin_write_at + _DECODER_BURST_AU_GAP_SECONDS
+                    if self._primed_frames == 1:
+                        earliest = max(earliest, self._proc_started_at + _DECODER_STARTUP_SETTLE_SECONDS)
+                    wait_s = earliest - time.monotonic()
+                    if wait_s > 0:
+                        await asyncio.sleep(wait_s)
+                        if self._closed or self._proc is not proc or proc.stdin is None or proc.returncode is not None:
+                            continue
                 if self._primed_frames == 0 and pkt_cfg is None and (cached_cfg := self._cached_config.get(kind)):
                     payload = cached_cfg + payload
                 meta = (rot, wx_ts_us, arr_at)
@@ -1489,6 +1507,7 @@ class FFmpegVideoDecoder:
                 try:
                     proc.stdin.write(framed + pad)
                     await proc.stdin.drain()
+                    self._last_stdin_write_at = time.monotonic()
                 except (ConnectionError, BrokenPipeError, OSError):
                     if kind in (WXCM_KIND_H264, WXCM_KIND_H265):
                         self._seen_kf = False
