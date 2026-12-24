@@ -308,7 +308,17 @@ class VoipMixin:
                         )
                     )
                 if copied:
-                    _schedule_from_ntg(loop, self._on_ntg_frames_threadsafe, int(uid), int(dev), copied)
+                    ctx = self._active_voip_call
+                    sess = (
+                        ctx.get("media_session")
+                        if (not self._voip_closing and ctx is not None and ctx.get("user_id") == int(uid))
+                        else None
+                    )
+                    mloop = getattr(sess, "media_loop", None) if sess is not None else None
+                    if sess is not None and mloop is not None and mloop is not loop:
+                        _schedule_from_ntg(mloop, sess.enqueue_ntg_frames, int(dev), copied)
+                    else:
+                        _schedule_from_ntg(loop, self._on_ntg_frames_threadsafe, int(uid), int(dev), copied)
 
             inst.on_frames(_on_frames_cb)
             def _on_remote_src_cb(uid: int, src: Any) -> None:

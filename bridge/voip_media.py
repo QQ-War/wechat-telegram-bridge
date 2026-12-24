@@ -11,6 +11,7 @@ import math
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Awaitable, Callable
 
@@ -21,6 +22,7 @@ from .wechat import (
     WXCM_KIND_JPEG,
     WXCM_KIND_PCM_S16LE,
     WXCM_MAX_VIDEO_PAYLOAD,
+    WeChatClient,
     WeChatError,
     encode_wxcm_frame,
 )
@@ -31,6 +33,11 @@ log = logging.getLogger("bridge.voip")
 TX_BACKLOG_SOFT_MS = 120.0
 TX_BACKLOG_HARD_MS = 300.0
 TX_QUIET_PEAK = 400
+TX_JITTER_GRACE_MS = 160.0
+VOIP_TX_SOFT_MS = 240.0
+VOIP_TX_HARD_MS = 500.0
+VOIP_TX_JITTER_GRACE_MS = 200.0
+VOIP_RX_START_BUFFER_MS = 160.0
 # ntgcalls AudioSink::frame_time() is fixed at 10 ms (100 frames/s); AudioStreamer::send_data ignores data.size()
 # and unconditionally reads (sample_rate * 2 // 100) * channel_count bytes per send_external_frame() call.
 NTG_AUDIO_FRAME_MS = 10
@@ -156,6 +163,30 @@ class PcmFrameSlicer:
         self._buf.clear()
 
 
+def _last_pcm16_sample(chunk: bytes, default: int = 0) -> int:
+    usable = len(chunk) & ~1
+    if usable < 2:
+        return default
+    return int.from_bytes(chunk[usable - 2 : usable], "little", signed=True)
+
+
+def _crossfade_pcm16_head(chunk: bytes, prev_sample: int, fade_samples: int = 8) -> bytes:
+    usable = len(chunk) & ~1
+    if usable <= 0:
+        return chunk
+    arr = array.array("h")
+    arr.frombytes(chunk[:usable])
+    if sys.byteorder != "little":
+        arr.byteswap()
+    fade_n = min(fade_samples, len(arr))
+    for i in range(fade_n):
+        alpha = (i + 1) / (fade_n + 1)
+        arr[i] = max(-32768, min(32767, round(prev_sample * (1.0 - alpha) + arr[i] * alpha)))
+    if sys.byteorder != "little":
+        arr.byteswap()
+    return arr.tobytes()
+
+
 class UplinkBacklogTrimmer:
     """Estimate queued samples in agent-wechat's wall-clock uplink and shed surplus chunks."""
 
@@ -166,11 +197,13 @@ class UplinkBacklogTrimmer:
         soft_ms: float = TX_BACKLOG_SOFT_MS,
         hard_ms: float = TX_BACKLOG_HARD_MS,
         quiet_peak: int = TX_QUIET_PEAK,
+        jitter_grace_ms: float = TX_JITTER_GRACE_MS,
     ) -> None:
         self.sample_rate = max(1, int(sample_rate))
         self.soft_ms = float(soft_ms)
         self.hard_ms = float(hard_ms)
         self.quiet_peak = int(quiet_peak)
+        self.jitter_grace_ms = max(0.0, float(jitter_grace_ms))
         self.trimmed_samples = 0
         self._backlog = 0.0
         self._last_at = 0.0
@@ -183,7 +216,10 @@ class UplinkBacklogTrimmer:
         ts = time.monotonic() if now is None else float(now)
         rate = self.sample_rate
         if self._last_at > 0.0 and ts > self._last_at:
-            self._backlog = max(0.0, self._backlog - (ts - self._last_at) * rate)
+            # Allow bounded starvation credit (-jitter_grace_ms) so a 1.0x real-time stream catching up after
+            # a jitter or event-loop stall never ratchets _backlog upward into false consonant drops.
+            min_backlog = -(rate * self.jitter_grace_ms / 1000.0)
+            self._backlog = max(min_backlog, self._backlog - (ts - self._last_at) * rate)
         self._last_at = ts
         after_ms = (self._backlog + num_samples) * 1000.0 / rate
         if after_ms > self.hard_ms or (after_ms > self.soft_ms and peak < self.quiet_peak):
@@ -194,17 +230,36 @@ class UplinkBacklogTrimmer:
 
 
 class _MixerTrack:
-    __slots__ = ("samples", "active", "last_sample", "updated_at")
+    __slots__ = (
+        "samples",
+        "read_pos",
+        "active",
+        "catching_up",
+        "last_sample",
+        "fade_from",
+        "last_seq",
+        "target_samples",
+        "underrun_at",
+        "mid_speech_underrun",
+        "updated_at",
+    )
 
-    def __init__(self, now: float) -> None:
-        self.samples: deque[int] = deque()
+    def __init__(self, now: float, target_samples: int) -> None:
+        self.samples: array.array = array.array("h")
+        self.read_pos: float = 0.0
         self.active: bool = False
+        self.catching_up: bool = False
         self.last_sample: int = 0
+        self.fade_from: int | None = None
+        self.last_seq: int | None = None
+        self.target_samples: int = target_samples
+        self.underrun_at: float = -1e9
+        self.mid_speech_underrun: bool = False
         self.updated_at: float = now
 
 
 class ConferenceAudioMixer:
-    """Per-track adaptive jitter buffer and soft-clipped multi-party PCM16 mixer for WeChat group voice calls."""
+    """Thread-safe adaptive elastic jitter buffer & multi-party PCM16 mixer for 1v1 and conference VoIP calls."""
 
     def __init__(
         self,
@@ -214,113 +269,250 @@ class ConferenceAudioMixer:
         start_buffer_ms: float = 80.0,
         max_backlog_ms: float = 400.0,
         idle_timeout_s: float = 30.0,
+        fast_resume_ms: float = 40.0,
+        tail_flush_s: float = 0.18,
     ) -> None:
         self.sample_rate = max(1, int(sample_rate))
         self.frame_samples = max(1, int(frame_samples))
         self.start_samples = max(self.frame_samples, round(self.sample_rate * start_buffer_ms / 1000.0))
-        self.max_samples = max(self.start_samples + self.frame_samples, round(self.sample_rate * max_backlog_ms / 1000.0))
+        self.max_samples = max(
+            self.start_samples + self.frame_samples * 2,
+            round(self.sample_rate * max_backlog_ms / 1000.0),
+        )
+        self.fast_resume_samples = max(
+            self.frame_samples,
+            min(self.start_samples, round(self.sample_rate * fast_resume_ms / 1000.0)),
+        )
+        self.max_target_samples = min(
+            max(self.start_samples, round(self.sample_rate * 260.0 / 1000.0)),
+            self.max_samples - self.frame_samples,
+        )
+        self.elastic_high_extra = max(self.frame_samples * 3, round(self.sample_rate * 0.100))
+        self.elastic_low_extra = max(self.frame_samples, round(self.sample_rate * 0.040))
         self.idle_timeout_s = float(idle_timeout_s)
+        self.tail_flush_s = max(0.04, float(tail_flush_s))
+        self._lock = threading.Lock()
         self._tracks: dict[int, _MixerTrack] = {}
         self._silence = b"\x00" * (self.frame_samples * 2)
 
     @property
     def track_count(self) -> int:
-        return len(self._tracks)
+        with self._lock:
+            return len(self._tracks)
 
     def remove_track(self, track_id: int) -> None:
-        self._tracks.pop(int(track_id), None)
+        with self._lock:
+            self._tracks.pop(int(track_id), None)
 
     def clear(self) -> None:
-        self._tracks.clear()
+        with self._lock:
+            self._tracks.clear()
 
-    def push_track(self, track_id: int, pcm: bytes, *, now: float | None = None) -> None:
+    def push_track(
+        self,
+        track_id: int,
+        pcm: bytes,
+        *,
+        now: float | None = None,
+        sequence: int | None = None,
+    ) -> None:
         usable = len(pcm) & ~1
         if usable <= 0:
             return
         ts = time.monotonic() if now is None else float(now)
-        tid = int(track_id)
-        tr = self._tracks.get(tid)
-        if tr is None:
-            tr = _MixerTrack(ts)
-            self._tracks[tid] = tr
-        else:
-            tr.updated_at = ts
-
         arr = array.array("h")
         arr.frombytes(pcm[:usable])
         if sys.byteorder != "little":
             arr.byteswap()
-        tr.samples.extend(arr)
 
-        if len(tr.samples) > self.max_samples:
-            drop = len(tr.samples) - self.start_samples
-            prev = tr.last_sample
-            for _ in range(drop):
-                prev = tr.samples.popleft()
-            # Short 8-sample linear crossfade to avoid a discontinuity click after overrun trim.
-            fade_n = min(8, len(tr.samples))
-            for i in range(fade_n):
-                alpha = (i + 1) / (fade_n + 1)
-                tr.samples[i] = round(prev * (1.0 - alpha) + tr.samples[i] * alpha)
+        tid = int(track_id)
+        with self._lock:
+            tr = self._tracks.get(tid)
+            if tr is None:
+                tr = _MixerTrack(ts, self.start_samples)
+                self._tracks[tid] = tr
+            else:
+                tr.updated_at = ts
+
+            if sequence is not None:
+                seq_i = int(sequence)
+                if tr.last_seq is not None and seq_i > tr.last_seq + 1 and len(arr) > 0:
+                    cur_i = int(tr.read_pos)
+                    prev_s = tr.samples[-1] if len(tr.samples) > cur_i else tr.last_sample
+                    fade_n = min(8, len(arr))
+                    for i in range(fade_n):
+                        alpha = (i + 1) / (fade_n + 1)
+                        arr[i] = max(-32768, min(32767, round(prev_s * (1.0 - alpha) + arr[i] * alpha)))
+                tr.last_seq = seq_i
+
+            tr.samples.extend(arr)
+            avail = len(tr.samples) - tr.read_pos
+            if avail > self.max_samples:
+                keep = max(tr.target_samples, self.start_samples)
+                new_start = max(0, len(tr.samples) - keep)
+                prev_s = tr.samples[new_start - 1] if new_start > 0 else tr.last_sample
+                del tr.samples[:new_start]
+                tr.read_pos = 0.0
+                fade_n = min(8, len(tr.samples))
+                for i in range(fade_n):
+                    alpha = (i + 1) / (fade_n + 1)
+                    tr.samples[i] = max(
+                        -32768, min(32767, round(prev_s * (1.0 - alpha) + tr.samples[i] * alpha))
+                    )
 
     def mix_frame(self, *, now: float | None = None) -> bytes:
-        if not self._tracks:
-            return self._silence
         ts = time.monotonic() if now is None else float(now)
         n = self.frame_samples
-        acc: list[int] | None = None
+        with self._lock:
+            if not self._tracks:
+                return self._silence
+            acc: list[int] | None = None
+            contributing = 0
 
-        for tid, tr in list(self._tracks.items()):
-            if not tr.samples and (ts - tr.updated_at) > self.idle_timeout_s:
-                self._tracks.pop(tid, None)
-                continue
-            if not tr.active:
-                if len(tr.samples) < self.start_samples:
-                    if tr.last_sample != 0:
-                        if acc is None:
-                            acc = [0] * n
-                        cur = float(tr.last_sample)
-                        for i in range(n):
+            for tid, tr in list(self._tracks.items()):
+                avail = len(tr.samples) - tr.read_pos
+                if avail <= 0.5 and (ts - tr.updated_at) > self.idle_timeout_s:
+                    self._tracks.pop(tid, None)
+                    continue
+                if not tr.active:
+                    if avail <= 0.5 and (ts - tr.updated_at) > 1.5:
+                        tr.target_samples = self.start_samples
+                    is_fast_resume = tr.mid_speech_underrun and (ts - tr.underrun_at) <= 0.22
+                    if is_fast_resume:
+                        need = self.fast_resume_samples
+                    elif avail >= n and (ts - tr.updated_at) >= self.tail_flush_s:
+                        need = n
+                    else:
+                        need = tr.target_samples
+
+                    if avail < need:
+                        if tr.last_sample != 0:
+                            if acc is None:
+                                acc = [0] * n
+                            cur = float(tr.last_sample)
+                            for i in range(n):
+                                cur *= 0.85
+                                if abs(cur) < 1.0:
+                                    cur = 0.0
+                                    break
+                                acc[i] += round(cur)
+                            tr.last_sample = round(cur)
+                        continue
+
+                    if is_fast_resume:
+                        tr.target_samples = min(
+                            self.max_target_samples,
+                            tr.target_samples + max(self.frame_samples, round(self.sample_rate * 0.025)),
+                        )
+                    tr.active = True
+                    tr.catching_up = False
+                    tr.mid_speech_underrun = False
+                    tr.fade_from = tr.last_sample
+
+                contributing += 1
+                if acc is None:
+                    acc = [0] * n
+
+                if tr.catching_up:
+                    if avail <= tr.target_samples + self.elastic_low_extra or avail < n * 2:
+                        tr.catching_up = False
+                        tr.read_pos = float(min(len(tr.samples), round(tr.read_pos)))
+                elif avail > tr.target_samples + self.elastic_high_extra and avail >= n * 2:
+                    tr.catching_up = True
+
+                step = 1.015 if tr.catching_up else 1.0
+
+                buf = tr.samples
+                buf_len = len(buf)
+                track_vals = [0] * n
+                take = 0
+                frame_peak = 0
+                if step == 1.0 and tr.read_pos == int(tr.read_pos):
+                    start_i = int(tr.read_pos)
+                    rem = buf_len - start_i
+                    take = n if rem >= n else rem
+                    for i in range(take):
+                        v = buf[start_i + i]
+                        track_vals[i] = v
+                        av = -v if v < 0 else v
+                        if av > frame_peak:
+                            frame_peak = av
+                    tr.read_pos = float(start_i + take)
+                else:
+                    pos = tr.read_pos
+                    for i in range(n):
+                        idx = int(pos)
+                        if idx >= buf_len:
+                            break
+                        frac = pos - idx
+                        if frac <= 1e-6 or idx + 1 >= buf_len:
+                            v = buf[idx]
+                        else:
+                            s0 = buf[idx]
+                            v = round(s0 + (buf[idx + 1] - s0) * frac)
+                        track_vals[i] = v
+                        av = -v if v < 0 else v
+                        if av > frame_peak:
+                            frame_peak = av
+                        pos += step
+                        take = i + 1
+                    tr.read_pos = pos
+
+                if tr.fade_from is not None and take > 0:
+                    prev_s = tr.fade_from
+                    tr.fade_from = None
+                    if prev_s != track_vals[0]:
+                        fade_n = min(8, take)
+                        for i in range(fade_n):
+                            alpha = (i + 1) / (fade_n + 1)
+                            track_vals[i] = round(prev_s * (1.0 - alpha) + track_vals[i] * alpha)
+
+                last = track_vals[take - 1] if take > 0 else tr.last_sample
+                for i in range(take):
+                    acc[i] += track_vals[i]
+
+                if take < n or int(tr.read_pos) >= buf_len:
+                    if take < n:
+                        tr.active = False
+                        tr.mid_speech_underrun = frame_peak > 400 or abs(last) > 400
+                        if tr.mid_speech_underrun:
+                            tr.underrun_at = ts
+                        del tr.samples[:]
+                        tr.read_pos = 0.0
+                        cur = float(last)
+                        for i in range(take, n):
                             cur *= 0.85
                             if abs(cur) < 1.0:
                                 cur = 0.0
                                 break
                             acc[i] += round(cur)
-                        tr.last_sample = round(cur)
-                    continue
-                tr.active = True
+                        last = round(cur)
+                    elif int(tr.read_pos) >= buf_len:
+                        del tr.samples[:]
+                        tr.read_pos = 0.0
+                elif int(tr.read_pos) >= 2048:
+                    drop_n = int(tr.read_pos)
+                    del tr.samples[:drop_n]
+                    tr.read_pos -= drop_n
+
+                tr.last_sample = last
 
             if acc is None:
-                acc = [0] * n
-            q = tr.samples
-            avail = len(q)
-            take = n if avail >= n else avail
-            last = tr.last_sample
-            for i in range(take):
-                last = q.popleft()
-                acc[i] += last
-            if take < n:
-                tr.active = False
-                cur = float(last)
-                for i in range(take, n):
-                    cur *= 0.85
-                    if abs(cur) < 1.0:
-                        cur = 0.0
-                        break
-                    acc[i] += round(cur)
-                last = round(cur)
-            tr.last_sample = last
+                return self._silence
 
-        if acc is None:
-            return self._silence
-
-        out = array.array("h", (
-            s if -16384 <= s <= 16384 else soft_clip_s16(float(s))
-            for s in acc
-        ))
-        if sys.byteorder != "little":
-            out.byteswap()
-        return out.tobytes()
+            if contributing <= 1:
+                out = array.array(
+                    "h",
+                    (-32768 if s < -32768 else (32767 if s > 32767 else s) for s in acc),
+                )
+            else:
+                out = array.array(
+                    "h",
+                    (s if -16384 <= s <= 16384 else soft_clip_s16(float(s)) for s in acc),
+                )
+            if sys.byteorder != "little":
+                out.byteswap()
+            return out.tobytes()
 
 
 class RingbackToneGenerator:
@@ -1566,17 +1758,33 @@ class VoipCallSession:
         self._tx_seq = 0
         self._tx_samples = 0
         self._tx_last_ts = -1
+        self._tx_last_sample = 0
+        self._tx_had_drop = False
         self._rx_audio_ts_ms = 0
 
         self._rx_slicer = PcmFrameSlicer(frame_bytes=self.ntg_frame * 2)
         self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
-        self._tx_trimmer = UplinkBacklogTrimmer(sample_rate=self.rate)
-        self._mixer: ConferenceAudioMixer | None = (
-            ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.ntg_frame) if self.is_conference else None
+        self._tx_trimmer = UplinkBacklogTrimmer(
+            sample_rate=self.rate,
+            soft_ms=VOIP_TX_SOFT_MS,
+            hard_ms=VOIP_TX_HARD_MS,
+            jitter_grace_ms=VOIP_TX_JITTER_GRACE_MS,
+        )
+        # Use adaptive jitter buffering + continuous 10ms keepalive pump for BOTH 1v1 and conference calls so
+        # ntgcalls's 60ms Opus packetizer never traps tail syllables or triggers NetEq Expand/FastAccelerate.
+        self._mixer: ConferenceAudioMixer | None = ConferenceAudioMixer(
+            sample_rate=self.rate,
+            frame_samples=self.ntg_frame,
+            start_buffer_ms=VOIP_RX_START_BUFFER_MS,
         )
         self._tx_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=128)
         self._tx_audio_task: asyncio.Task | None = None
         self._mixer_task: asyncio.Task | None = None
+        self.bridge_loop: asyncio.AbstractEventLoop | None = None
+        self.media_loop: asyncio.AbstractEventLoop | None = None
+        self._media_main_task: asyncio.Task | None = None
+        self._media_thread: threading.Thread | None = None
+        self._media_thread_done: asyncio.Future[None] | None = None
 
         self._video_decoder: FFmpegVideoDecoder | None = None
         self._video_encoder: FFmpegVideoEncoder | None = None
@@ -1607,6 +1815,12 @@ class VoipCallSession:
         self.ending_task: asyncio.Task | None = None
         self.closed = False
 
+    @staticmethod
+    def _uses_real_wechat_call_media(wx_client: Any) -> bool:
+        cm = getattr(wx_client, "call_media", None)
+        raw_fn = getattr(cm, "__func__", None)
+        return raw_fn is not None and raw_fn is getattr(WeChatClient, "call_media", None)
+
     def _next_audio_capture_ts_ms(self) -> int:
         now_ms = int(time.monotonic() * 1000)
         if self._rx_audio_ts_ms <= 0 or abs(now_ms - self._rx_audio_ts_ms) > 120:
@@ -1619,6 +1833,17 @@ class VoipCallSession:
         """Event-loop callback delivering thread-copied `(raw_bytes, width, height, rotation)` tuples from `NTgCalls`."""
         if self.closed or self.entry.get("terminal"):
             return
+        mloop = self.media_loop
+        if mloop is not None:
+            try:
+                cur_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                cur_loop = None
+            if cur_loop is not mloop:
+                if not mloop.is_closed():
+                    with contextlib.suppress(RuntimeError):
+                        mloop.call_soon_threadsafe(self.enqueue_ntg_frames, device, copied_frames)
+                return
         dev = int(device)
         if dev == int(self.ntg_mod.StreamDevice.MICROPHONE):
             if self.muted or self.media is None:
@@ -1677,11 +1902,43 @@ class VoipCallSession:
                         with contextlib.suppress(Exception):
                             await sock.command({"type": "call.camera", "callId": self.call_id, "enabled": want_cam})
                     if want_cam:
-                        if self._video_encoder is not None:
-                            self._video_encoder.force_keyframe()
-                        await self._start_video_send()
+                        await self._resume_video_send_threadsafe()
                     continue
                 break
+
+    async def _resume_video_send_on_media_loop(self) -> None:
+        if self._video_encoder is not None:
+            self._video_encoder.force_keyframe()
+        await self._start_video_send()
+
+    async def _resume_video_send_threadsafe(self) -> None:
+        mloop = self.media_loop
+        if mloop is not None and mloop is not asyncio.get_running_loop():
+            if not mloop.is_closed():
+                fut = asyncio.run_coroutine_threadsafe(self._resume_video_send_on_media_loop(), mloop)
+                with contextlib.suppress(Exception):
+                    await asyncio.wrap_future(fut)
+            return
+        await self._resume_video_send_on_media_loop()
+
+    async def _bridge_sock_command(self, payload: dict, *, min_proto: int = 0) -> None:
+        async def _send_on_bridge() -> None:
+            csock = getattr(self.bridge, "_calls_sock", None)
+            if csock is None or csock.closed:
+                return
+            if min_proto and getattr(csock, "protocol_version", 3) < min_proto:
+                return
+            with contextlib.suppress(Exception):
+                await csock.command(payload)
+
+        bloop = self.bridge_loop
+        if bloop is not None and bloop is not asyncio.get_running_loop():
+            if not bloop.is_closed():
+                fut = asyncio.run_coroutine_threadsafe(_send_on_bridge(), bloop)
+                with contextlib.suppress(Exception):
+                    await asyncio.wrap_future(fut)
+            return
+        await _send_on_bridge()
 
     async def on_remote_source_change(self, remote_src: Any) -> None:
         if self.note_remote_source_change(remote_src):
@@ -1690,6 +1947,13 @@ class VoipCallSession:
     async def sync_remote_camera_capture(self, enabled: bool) -> None:
         """Update `NTgCalls` CAPTURE video source when the remote WeChat peer enables/disables their camera."""
         if not self.is_video or self.closed or self.entry.get("terminal"):
+            return
+        mloop = self.media_loop
+        if mloop is not None and mloop is not asyncio.get_running_loop():
+            if not mloop.is_closed():
+                fut = asyncio.run_coroutine_threadsafe(self.sync_remote_camera_capture(enabled), mloop)
+                with contextlib.suppress(Exception):
+                    await asyncio.wrap_future(fut)
             return
         want = bool(enabled)
         if want == self._remote_capture_cam_on:
@@ -1757,9 +2021,174 @@ class VoipCallSession:
                 make_ntg_media_description(self.ntg_mod, microphone=mic_play, camera=cam_play),
             )
 
+    async def _run_connected_media(self) -> None:
+        sock, ready = await self.bridge.wx.call_media(
+            self.call_id, self.bridge._calls_client_id, self.owner_token
+        )
+        self.media = sock
+        send = _find_audio_send_track(ready)
+        fmt = send.get("format") or self.bridge._calls_audio_format
+        if int(fmt.get("channels") or 1) != 1:
+            raise ValueError(f"Unsupported call audio format: {fmt}")
+        new_rate = int(fmt.get("sampleRate") or 16000)
+        new_frame = max(1, new_rate * int(fmt.get("frameMs") or 20) // 1000)
+        if (new_rate, new_frame) != (self.rate, self.frame):
+            rate_changed = new_rate != self.rate
+            self.rate, self.frame = new_rate, new_frame
+            self.ntg_frame = ntg_audio_frame_samples(self.rate)
+            self._rx_slicer = PcmFrameSlicer(frame_bytes=self.ntg_frame * 2)
+            self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
+            self._tx_trimmer = UplinkBacklogTrimmer(
+                sample_rate=self.rate,
+                soft_ms=VOIP_TX_SOFT_MS,
+                hard_ms=VOIP_TX_HARD_MS,
+                jitter_grace_ms=VOIP_TX_JITTER_GRACE_MS,
+            )
+            self._mixer = ConferenceAudioMixer(
+                sample_rate=self.rate,
+                frame_samples=self.ntg_frame,
+                start_buffer_ms=VOIP_RX_START_BUFFER_MS,
+            )
+            if rate_changed:
+                await self._reconfigure_ntg_audio_rate()
+
+        self.send_track = send.get("id")
+        self.send_gen = send.get("generation")
+        vsend = _find_video_send_track(ready)
+        if vsend is not None:
+            self.video_send_track = vsend.get("id")
+            self.video_send_gen = vsend.get("generation")
+            self.video_send_format = vsend.get("format") if isinstance(vsend.get("format"), dict) else {}
+            self.video_send_active = bool(vsend.get("active", self.camera_enabled))
+
+        for rtrack in ready.get("receiveTracks") or ():
+            if isinstance(rtrack, dict) and rtrack.get("media") == "video":
+                self._register_video_rx_track(rtrack)
+
+        if self.closed:
+            return
+
+        if self.is_video:
+            self._video_decoder = FFmpegVideoDecoder(
+                out_width=self.tg_video_width,
+                out_height=self.tg_video_height,
+                on_frame=self._on_decoded_rx_video,
+                on_keyframe_needed=self._on_rx_keyframe_needed,
+                max_pending=3,
+            )
+            vfmt = self.video_send_format or {}
+            vcodec = str(vfmt.get("codec") or self.preferred_video_codec)
+            def_w, def_h, def_fps = (
+                (
+                    max(self.tg_video_width, self.tg_video_height),
+                    min(self.tg_video_width, self.tg_video_height),
+                    self.tg_video_fps,
+                )
+                if vcodec == "h264"
+                else (640, 480, 15)
+            )
+            self._video_encoder = FFmpegVideoEncoder(
+                codec=vcodec,
+                max_width=int(vfmt.get("maxWidth") or def_w),
+                max_height=int(vfmt.get("maxHeight") or def_h),
+                max_fps=int(vfmt.get("maxFps") or def_fps),
+                bitrate_kbps=int(vfmt["bitrateKbps"]) if vfmt.get("bitrateKbps") else None,
+                on_packet=self._on_encoded_tx_video,
+            )
+
+        self._tx_audio_task = asyncio.create_task(self._tx_audio_loop())
+        if self._mixer is not None:
+            self._mixer_task = asyncio.create_task(self._mixer_pump_loop())
+
+        await self._start_send()
+        if self.is_video:
+            if self.video_send_active and self.camera_enabled:
+                await self._start_video_send()
+            await self._bridge_sock_command({"type": "call.watch", "callId": self.call_id, "enabled": True})
+            for tid, meta in list(self.video_rx_tracks.items()):
+                if meta.get("active", True) and meta.get("codec") in ("h264", "h265"):
+                    self._schedule_initial_keyframe(tid)
+
+        async for ev in sock.events():
+            etype = ev.get("type")
+            if etype == "audio.chunk":
+                await self._on_wx_audio_chunk(ev)
+            elif etype == "video.frame":
+                await self._on_wx_video_frame(ev)
+            elif etype in ("track.added", "track.updated"):
+                await self.on_track_event(ev)
+            elif etype == "track.removed":
+                await self._on_track_removed(ev.get("trackId"))
+            elif etype == "video.keyframe_requested":
+                if self._video_encoder is not None:
+                    self._video_encoder.force_keyframe()
+            elif etype in ("call.error", "protocol.error"):
+                log.warning("VoIP call %s media error from agent-wechat: %s", self.call_id, ev.get("code") or etype)
+
+    async def _cleanup_media_plane(self) -> None:
+        with contextlib.suppress(asyncio.QueueFull):
+            self._tx_audio_queue.put_nowait(None)
+        current = asyncio.current_task()
+        for kf_t in list(self._initial_kf_tasks.values()):
+            if not kf_t.done():
+                kf_t.cancel()
+        self._initial_kf_tasks.clear()
+
+        media_tasks = [self._mixer_task, self._tx_audio_task]
+        self._mixer_task = None
+        self._tx_audio_task = None
+        for t in media_tasks:
+            if t is not None and not t.done() and t is not current:
+                t.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await t
+
+        if self._video_decoder is not None:
+            await self._video_decoder.close()
+            self._video_decoder = None
+        if self._video_encoder is not None:
+            await self._video_encoder.close()
+            self._video_encoder = None
+        if self._mixer is not None:
+            self._mixer.clear()
+        if self.media is not None:
+            with contextlib.suppress(Exception):
+                await self.media.close()
+            self.media = None
+
+    async def _run_connected_media_guarded(self, mloop: asyncio.AbstractEventLoop) -> None:
+        self._media_main_task = asyncio.current_task()
+        self._tx_audio_queue = asyncio.Queue(maxsize=128)
+        self.media_loop = mloop
+        try:
+            if not self.closed and not self.entry.get("terminal"):
+                await self._run_connected_media()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            self.media_loop = None
+            await self._cleanup_media_plane()
+            self._media_main_task = None
+
+    def _abort_on_media_loop(self) -> None:
+        with contextlib.suppress(asyncio.QueueFull):
+            self._tx_audio_queue.put_nowait(None)
+        if self._media_main_task is not None and not self._media_main_task.done():
+            self._media_main_task.cancel()
+
+    @staticmethod
+    def _resolve_media_thread_done(fut: asyncio.Future[None], err: BaseException | None) -> None:
+        if fut.done():
+            return
+        if err is not None:
+            fut.set_exception(err)
+        else:
+            fut.set_result(None)
+
     async def run(self) -> None:
         try:
             loop = asyncio.get_running_loop()
+            self.bridge_loop = loop
             outgoing = self.entry.get("direction") == "outgoing"
             deadline = loop.time() + (OUTGOING_CONNECT_TIMEOUT_SECONDS if outgoing else CONNECT_TIMEOUT_SECONDS)
             ringback = RingbackToneGenerator(sample_rate=self.rate, frame_samples=self.ntg_frame) if outgoing else None
@@ -1811,103 +2240,43 @@ class VoipCallSession:
             if self.entry["terminal"] or self.closed:
                 return
 
-            sock, ready = await self.bridge.wx.call_media(
-                self.call_id, self.bridge._calls_client_id, self.owner_token
-            )
-            self.media = sock
-            send = _find_audio_send_track(ready)
-            fmt = send.get("format") or self.bridge._calls_audio_format
-            if int(fmt.get("channels") or 1) != 1:
-                raise ValueError(f"Unsupported call audio format: {fmt}")
-            new_rate = int(fmt.get("sampleRate") or 16000)
-            new_frame = max(1, new_rate * int(fmt.get("frameMs") or 20) // 1000)
-            if (new_rate, new_frame) != (self.rate, self.frame):
-                rate_changed = new_rate != self.rate
-                self.rate, self.frame = new_rate, new_frame
-                self.ntg_frame = ntg_audio_frame_samples(self.rate)
-                self._rx_slicer = PcmFrameSlicer(frame_bytes=self.ntg_frame * 2)
-                self._tx_slicer = PcmFrameSlicer(frame_bytes=self.frame * 2)
-                self._tx_trimmer = UplinkBacklogTrimmer(sample_rate=self.rate)
-                if self.is_conference:
-                    self._mixer = ConferenceAudioMixer(sample_rate=self.rate, frame_samples=self.ntg_frame)
-                if rate_changed:
-                    await self._reconfigure_ntg_audio_rate()
+            if self._uses_real_wechat_call_media(getattr(self.bridge, "wx", None)):
+                done_fut: asyncio.Future[None] = loop.create_future()
+                self._media_thread_done = done_fut
 
-            self.send_track = send.get("id")
-            self.send_gen = send.get("generation")
-            vsend = _find_video_send_track(ready)
-            if vsend is not None:
-                self.video_send_track = vsend.get("id")
-                self.video_send_gen = vsend.get("generation")
-                self.video_send_format = vsend.get("format") if isinstance(vsend.get("format"), dict) else {}
-                self.video_send_active = bool(vsend.get("active", self.camera_enabled))
+                def _thread_entry() -> None:
+                    mloop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(mloop)
+                    media_err: BaseException | None = None
+                    try:
+                        mloop.run_until_complete(self._run_connected_media_guarded(mloop))
+                    except BaseException as exc:  # noqa: BLE001
+                        if not isinstance(exc, asyncio.CancelledError):
+                            media_err = exc
+                    finally:
+                        self.media_loop = None
+                        with contextlib.suppress(Exception):
+                            mloop.run_until_complete(mloop.shutdown_asyncgens())
+                        mloop.close()
+                        if not loop.is_closed():
+                            with contextlib.suppress(RuntimeError):
+                                loop.call_soon_threadsafe(self._resolve_media_thread_done, done_fut, media_err)
 
-            for rtrack in ready.get("receiveTracks") or ():
-                if isinstance(rtrack, dict) and rtrack.get("media") == "video":
-                    self._register_video_rx_track(rtrack)
-
-            if self.closed:
-                return
-
-            if self.is_video:
-                self._video_decoder = FFmpegVideoDecoder(
-                    out_width=self.tg_video_width,
-                    out_height=self.tg_video_height,
-                    on_frame=self._on_decoded_rx_video,
-                    on_keyframe_needed=self._on_rx_keyframe_needed,
-                    max_pending=3,
+                mthread = threading.Thread(
+                    target=_thread_entry,
+                    name=f"voip-media-{str(self.call_id)[:16]}",
+                    daemon=True,
                 )
-                vfmt = self.video_send_format or {}
-                vcodec = str(vfmt.get("codec") or self.preferred_video_codec)
-                def_w, def_h, def_fps = (
-                    (
-                        max(self.tg_video_width, self.tg_video_height),
-                        min(self.tg_video_width, self.tg_video_height),
-                        self.tg_video_fps,
-                    )
-                    if vcodec == "h264"
-                    else (640, 480, 15)
-                )
-                self._video_encoder = FFmpegVideoEncoder(
-                    codec=vcodec,
-                    max_width=int(vfmt.get("maxWidth") or def_w),
-                    max_height=int(vfmt.get("maxHeight") or def_h),
-                    max_fps=int(vfmt.get("maxFps") or def_fps),
-                    bitrate_kbps=int(vfmt["bitrateKbps"]) if vfmt.get("bitrateKbps") else None,
-                    on_packet=self._on_encoded_tx_video,
-                )
-
-            self._tx_audio_task = asyncio.create_task(self._tx_audio_loop())
-            if self.is_conference and self._mixer is not None:
-                self._mixer_task = asyncio.create_task(self._mixer_pump_loop())
-
-            await self._start_send()
-            if self.is_video:
-                if self.video_send_active and self.camera_enabled:
-                    await self._start_video_send()
-                csock = getattr(self.bridge, "_calls_sock", None)
-                if csock is not None and not csock.closed:
-                    with contextlib.suppress(Exception):
-                        await csock.command({"type": "call.watch", "callId": self.call_id, "enabled": True})
-                for tid, meta in list(self.video_rx_tracks.items()):
-                    if meta.get("active", True) and meta.get("codec") in ("h264", "h265"):
-                        self._schedule_initial_keyframe(tid)
-
-            async for ev in sock.events():
-                etype = ev.get("type")
-                if etype == "audio.chunk":
-                    await self._on_wx_audio_chunk(ev)
-                elif etype == "video.frame":
-                    await self._on_wx_video_frame(ev)
-                elif etype in ("track.added", "track.updated"):
-                    await self.on_track_event(ev)
-                elif etype == "track.removed":
-                    await self._on_track_removed(ev.get("trackId"))
-                elif etype == "video.keyframe_requested":
-                    if self._video_encoder is not None:
-                        self._video_encoder.force_keyframe()
-                elif etype in ("call.error", "protocol.error"):
-                    log.warning("VoIP call %s media error from agent-wechat: %s", self.call_id, ev.get("code") or etype)
+                self._media_thread = mthread
+                mthread.start()
+                await asyncio.shield(done_fut)
+            else:
+                self.media_loop = loop
+                try:
+                    await self._run_connected_media()
+                finally:
+                    self.media_loop = None
+                    await self._cleanup_media_plane()
 
             if not self.closed and not self.entry["terminal"] and MEDIA_CLOSE_GRACE_SECONDS > 0:
                 grace_deadline = loop.time() + MEDIA_CLOSE_GRACE_SECONDS
@@ -1950,6 +2319,8 @@ class VoipCallSession:
             self._tx_seq = 0
             self._tx_samples = 0
             self._tx_last_ts = -1
+            self._tx_last_sample = 0
+            self._tx_had_drop = False
             self._tx_trimmer.reset()
             await self.media.send_json(
                 {"type": "track.start", "trackId": self.send_track, "generation": self.send_gen}
@@ -2006,8 +2377,10 @@ class VoipCallSession:
         raw_pcm = ev.get("pcm")
         if not isinstance(raw_pcm, (bytes, bytearray)) or not raw_pcm:
             return
-        if self._mixer is not None:
-            self._mixer.push_track(int(ev.get("trackId") or 0), bytes(raw_pcm))
+        if self._mixer is not None and self._mixer_task is not None:
+            raw_seq = ev.get("sequence")
+            seq = int(raw_seq) if isinstance(raw_seq, int) else None
+            self._mixer.push_track(int(ev.get("trackId") or 0), bytes(raw_pcm), sequence=seq)
             return
         for chunk in self._rx_slicer.push(raw_pcm):
             ts_ms = self._next_audio_capture_ts_ms()
@@ -2032,7 +2405,7 @@ class VoipCallSession:
                     continue
                 if self.closed or self.entry["terminal"]:
                     break
-                if now - next_tick > 0.08:
+                if now - next_tick > 0.18:
                     next_tick = now
                 while now >= next_tick and not self.closed and not self.entry["terminal"]:
                     mixed = self._mixer.mix_frame()
@@ -2067,7 +2440,12 @@ class VoipCallSession:
                     n_samples = len(chunk) // 2
                     peak = pcm_peak(chunk)
                     if self._tx_trimmer.should_drop(n_samples, peak):
+                        self._tx_had_drop = True
                         continue
+                    if self._tx_had_drop:
+                        chunk = _crossfade_pcm16_head(chunk, self._tx_last_sample)
+                        self._tx_had_drop = False
+                    self._tx_last_sample = _last_pcm16_sample(chunk, self._tx_last_sample)
                     self._tx_seq += 1
                     ts = self._tx_samples * 1_000_000 // max(1, self.rate)
                     if ts <= self._tx_last_ts:
@@ -2163,10 +2541,7 @@ class VoipCallSession:
         if now - self._tx_last_kf_req < KEYFRAME_REQ_COOLDOWN:
             return
         self._tx_last_kf_req = now
-        sock = getattr(self.bridge, "_calls_sock", None)
-        if sock is not None and not sock.closed and getattr(sock, "protocol_version", 3) >= 4:
-            with contextlib.suppress(Exception):
-                await sock.command({"type": "call.clear_video", "callId": self.call_id})
+        await self._bridge_sock_command({"type": "call.clear_video", "callId": self.call_id}, min_proto=4)
 
     async def _on_track_removed(self, track_id: Any) -> None:
         if isinstance(track_id, int):
@@ -2180,6 +2555,13 @@ class VoipCallSession:
                     kf_t.cancel()
 
     async def on_track_event(self, event: dict) -> None:
+        mloop = self.media_loop
+        if mloop is not None and mloop is not asyncio.get_running_loop():
+            if not mloop.is_closed():
+                fut = asyncio.run_coroutine_threadsafe(self.on_track_event(event), mloop)
+                with contextlib.suppress(Exception):
+                    await asyncio.wrap_future(fut)
+            return
         if event.get("type") == "track.removed":
             await self._on_track_removed(event.get("trackId"))
             return
@@ -2232,41 +2614,33 @@ class VoipCallSession:
             await self.close()
 
     async def close(self) -> None:
-        if self.closed:
-            return
+        was_closed = self.closed
         self.closed = True
         self.changed.set()
-        with contextlib.suppress(asyncio.QueueFull):
-            self._tx_audio_queue.put_nowait(None)
+
+        cur_loop = asyncio.get_running_loop()
+        mloop = self.media_loop
+        if mloop is not None and mloop is not cur_loop and not mloop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                mloop.call_soon_threadsafe(self._abort_on_media_loop)
+
+        if self._media_thread_done is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.shield(self._media_thread_done)
+        elif not was_closed:
+            await self._cleanup_media_plane()
+
+        if was_closed:
+            return
 
         current = asyncio.current_task()
-        for kf_t in list(self._initial_kf_tasks.values()):
-            if not kf_t.done():
-                kf_t.cancel()
-        self._initial_kf_tasks.clear()
-
-        aux_tasks = [self._mixer_task, self._tx_audio_task, self.ending_task, self.task]
-        self._mixer_task = None
-        self._tx_audio_task = None
+        aux_tasks = [self.ending_task, self.task]
         self.ending_task = None
         for t in aux_tasks:
             if t is not None and not t.done() and t is not current:
                 t.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await t
-
-        if self._video_decoder is not None:
-            await self._video_decoder.close()
-            self._video_decoder = None
-        if self._video_encoder is not None:
-            await self._video_encoder.close()
-            self._video_encoder = None
-        if self._mixer is not None:
-            self._mixer.clear()
-        if self.media is not None:
-            with contextlib.suppress(Exception):
-                await self.media.close()
-            self.media = None
 
         sessions = getattr(self.bridge, "_voip_sessions", None)
         if isinstance(sessions, dict) and sessions.get(self.call_id) is self:

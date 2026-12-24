@@ -152,6 +152,30 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
         # After 0.35s wall-clock drain, backlog clears and chunks flow again
         self.assertFalse(trimmer.should_drop(320, 100, now=10.35))
 
+    def test_uplink_backlog_trimmer_jitter_grace_prevents_false_consonant_drops(self):
+        """A 1.0x real-time stream experiencing 160ms jitter pauses + catch-up bursts must drop 0 quiet consonants."""
+        trimmer = UplinkBacklogTrimmer(sample_rate=16000, soft_ms=120.0, hard_ms=300.0, quiet_peak=400)
+        stall_starts = (2.00, 3.80, 5.60, 7.40, 9.20)
+        for idx in range(500):  # 500 * 20ms = 10.0s @ exact 1.0x real-time
+            ideal_t = 1.0 + idx * 0.020
+            arrive_t = ideal_t
+            for st in stall_starts:
+                if st <= ideal_t < st + 0.160:
+                    arrive_t = st + 0.160
+                    break
+            peak = 220 if (idx % 4 == 3) else 5000  # every 4th 20ms chunk is a quiet consonant (<400)
+            trimmer.should_drop(320, peak, now=arrive_t)
+        self.assertEqual(
+            trimmer.trimmed_samples,
+            0,
+            f"1.0x real-time uplink falsely dropped {trimmer.trimmed_samples} consonant samples after jitter pauses",
+        )
+
+        # Genuine clock-overrun surplus burst (+520ms at once) must still trim above watermarks
+        for idx in range(26):
+            trimmer.should_drop(320, 220 if (idx % 2 == 0) else 5000, now=12.0)
+        self.assertGreater(trimmer.trimmed_samples, 0)
+
     def test_conference_audio_mixer_sums_tracks_and_soft_clips(self):
         mixer = ConferenceAudioMixer(sample_rate=16000, frame_samples=320, start_buffer_ms=40.0)
         # Silence when no track has reached 40ms start buffer
@@ -177,6 +201,80 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
         single_samples = array.array("h")
         single_samples.frombytes(mixed_single)
         self.assertEqual(single_samples[10], 12000)
+
+    def test_conference_audio_mixer_single_track_linear_fast_resume_and_elastic_catchup(self):
+        """Single loud track stays linear (no tanh distortion), packet-loss gaps crossfade, and surplus drains smoothly."""
+        import math
+
+        mixer = ConferenceAudioMixer(sample_rate=16000, frame_samples=160, start_buffer_ms=80.0)
+        loud_single = array.array("h", [24000] * (160 * 10)).tobytes()  # 100ms >= 80ms
+        mixer.push_track(1, loud_single, now=1.0)
+        _ = mixer.mix_frame(now=1.0)  # activation frame (may apply short fade-in)
+        f1 = array.array("h")
+        f1.frombytes(mixer.mix_frame(now=1.01))
+        self.assertEqual(list(f1), [24000] * 160, "Single active speaker >16384 must not suffer tanh distortion")
+
+        # Two loud speakers together (24000 + 15000 = 39000 > 32767) still soft-clip smoothly without wraparound
+        mixer.push_track(1, loud_single, now=1.02)
+        mixer.push_track(2, array.array("h", [15000] * (160 * 10)).tobytes(), now=1.02)
+        f_two = array.array("h")
+        f_two.frombytes(mixer.mix_frame(now=1.02))
+        self.assertGreater(max(f_two), 24000)
+        self.assertLessEqual(max(f_two), 32767)
+        mixer.remove_track(2)
+        f_back = array.array("h")
+        f_back.frombytes(mixer.mix_frame(now=1.03))
+        self.assertEqual(list(f_back), [24000] * 160)
+
+        # Mid-phrase brief underrun (10ms dry) fast-resumes immediately on next 40ms packet (<80ms start_buffer_ms)
+        mixer.clear()
+        mixer.push_track(1, array.array("h", [10000] * (160 * 8)).tobytes(), now=2.0)
+        for step in range(9):  # 8 active frames + 1 underrun frame
+            mixer.mix_frame(now=2.0 + step * 0.01)
+        mixer.push_track(1, array.array("h", [10000] * 640).tobytes(), now=2.10)
+        resumed = mixer.mix_frame(now=2.10)
+        self.assertGreaterEqual(pcm_peak(resumed), 9500, "Mid-phrase underrun should fast-resume on 40ms packet")
+
+        # WXCM sequence gap (packet loss) crossfades smoothly instead of popping +12000 -> -12000 in 1 sample
+        mixer.clear()
+        mixer.push_track(1, array.array("h", [12000] * (160 * 8)).tobytes(), now=3.0, sequence=10)
+        mixer.push_track(1, array.array("h", [-12000] * (160 * 4)).tobytes(), now=3.04, sequence=12)
+        joined = array.array("h")
+        for step in range(11):
+            joined.frombytes(mixer.mix_frame(now=3.04 + step * 0.01))
+        max_step = max(abs(joined[i] - joined[i - 1]) for i in range(1, len(joined)))
+        self.assertLess(max_step, 5000, f"Sequence-gap packet loss caused {max_step} click discontinuity")
+
+        # Surplus jitter backlog (340ms < 400ms max_backlog_ms) drains smoothly via elastic ~1.015x interpolation
+        mixer.clear()
+        pos = 0
+
+        def _tone_chunk(n_samples: int) -> bytes:
+            nonlocal pos
+            raw = array.array(
+                "h",
+                [round(10000 * math.sin(2.0 * math.pi * 200.0 * (pos + i) / 16000.0)) for i in range(n_samples)],
+            ).tobytes()
+            pos += n_samples
+            return raw
+
+        mixer.push_track(1, _tone_chunk(5440), now=4.0)  # 340ms = 34 frames
+        drained = array.array("h")
+        for step in range(160):  # 1.6s of 1.0x steady inflow (160 in per frame)
+            t_now = 4.0 + step * 0.01
+            drained.frombytes(mixer.mix_frame(now=t_now))
+            mixer.push_track(1, _tone_chunk(160), now=t_now)
+        rem_frames = 0
+        while True:
+            tail = mixer.mix_frame(now=5.7 + rem_frames * 0.01)
+            if pcm_peak(tail) < 200:
+                break
+            drained.frombytes(tail)
+            rem_frames += 1
+            self.assertLess(rem_frames, 50)
+        self.assertLessEqual(rem_frames, 32, f"Surplus jitter backlog did not drain ({rem_frames} frames left)")
+        max_elastic_step = max(abs(drained[i] - drained[i - 1]) for i in range(20, len(drained) - 20))
+        self.assertLess(max_elastic_step, 1200, f"Elastic catch-up introduced {max_elastic_step} discontinuity")
 
     def test_ringback_tone_cadence_and_smooth_envelope(self):
         gen = RingbackToneGenerator(sample_rate=16000, frame_samples=320, on_seconds=1.0, off_seconds=3.0)
@@ -3689,6 +3787,429 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.b._ntg = None
                 bridge_ntg = None
                 await asyncio.to_thread(ntg_ref.clear)
+
+    async def test_real_ntgcalls_speech_clarity_under_main_loop_freeze_and_dtx_jitter(self):
+        """Real ntgcalls WebRTC P2P + real CallsSocket WS under +90ms jitter, 440ms DTX gap, and two 180ms main-loop freezes."""
+        import json
+        import math
+        import os
+        import threading
+        import time
+        from aiohttp import WSMsgType, web
+        from bridge.wechat import WeChatClient, encode_wxcm_frame
+
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("ntgcalls binary not installed")
+
+        p_bytes = bytes.fromhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+
+        def _synth_fm_phrase(base_hz: float, mod_hz: float, rate_hz: float, dur_s: float = 0.80) -> bytes:
+            sr = 16000
+            total = round(sr * dur_s)
+            ramp = round(sr * 0.020)
+            phase = 0.0
+            out = array.array("h", [0] * total)
+            for i in range(total):
+                t = i / sr
+                inst_f = base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * t)
+                phase += 2.0 * math.pi * inst_f / sr
+                env = 1.0
+                if i < ramp:
+                    env = 0.5 * (1.0 - math.cos(math.pi * i / ramp))
+                elif total - 1 - i < ramp:
+                    env = 0.5 * (1.0 - math.cos(math.pi * (total - 1 - i) / ramp))
+                out[i] = round(11000.0 * env * math.sin(phase))
+            return out.tobytes()
+
+        def _zc_freq_hz(win: array.array, sr: int = 48000) -> float:
+            crossings: list[float] = []
+            prev = float(win[0])
+            for idx in range(1, len(win)):
+                cur = float(win[idx])
+                if prev <= 0.0 < cur:
+                    frac = -prev / max(1e-6, cur - prev)
+                    crossings.append((idx - 1) + frac)
+                prev = cur
+            if len(crossings) < 2:
+                return 0.0
+            span = crossings[-1] - crossings[0]
+            return ((len(crossings) - 1) * sr / span) if span > 0 else 0.0
+
+        def _fm_trajectory_error(
+            seg_wins: list[array.array], base_hz: float, mod_hz: float, rate_hz: float
+        ) -> tuple[float, int]:
+            # Trim 3 edge windows (60ms) on each side to exclude raised-cosine onset/offset ramps
+            core = seg_wins[3:-3] if len(seg_wins) > 8 else seg_wins
+            meas = [_zc_freq_hz(w, 48000) for w in core]
+            best_rms = 1e9
+            best_bad = len(meas)
+            for shift_idx in range(-75, 76):  # search [-150ms, +150ms] constant phase offset in 2ms steps
+                tau = 0.060 + shift_idx * 0.002
+                errs = [
+                    abs(m - (base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * (tau + k * 0.020))))
+                    for k, m in enumerate(meas)
+                ]
+                rms = math.sqrt(sum(e * e for e in errs) / max(1, len(errs)))
+                if rms < best_rms:
+                    best_rms = rms
+                    best_bad = sum(1 for e in errs if e > 45.0)
+            return best_rms, best_bad
+
+        phrase1_pcm = _synth_fm_phrase(480.0, 180.0, 2.5, 0.80)
+        phrase2_pcm = _synth_fm_phrase(760.0, 180.0, 3.0, 0.80)
+
+        # External thread running mock agent-wechat WS media server + remote Telegram peer audio sender
+        wx_uplink_wxcm: list[bytes] = []
+        server_ready = threading.Event()
+        track_started_ev = threading.Event()
+        stream_done_ev = threading.Event()
+        stop_wx_ev = threading.Event()
+        wx_port_box: list[int] = []
+        active_ws_box: list[web.WebSocketResponse] = []
+        wx_loop_box: list[asyncio.AbstractEventLoop] = []
+
+        def _wx_daemon_thread() -> None:
+            wloop = asyncio.new_event_loop()
+            asyncio.set_event_loop(wloop)
+            wx_loop_box.append(wloop)
+
+            async def _media_ws_handler(request: web.Request) -> web.WebSocketResponse:
+                ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+                await ws.prepare(request)
+                active_ws_box.append(ws)
+                async for msg in ws:
+                    if msg.type == WSMsgType.TEXT:
+                        data = json.loads(msg.data)
+                        if data.get("type") == "media.attach":
+                            await ws.send_str(
+                                json.dumps(
+                                    {
+                                        "type": "media.ready",
+                                        "protocolVersion": 4,
+                                        "sendTracks": [
+                                            {
+                                                "media": "audio",
+                                                "id": 1,
+                                                "generation": 1,
+                                                "direction": "send",
+                                                "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                                            }
+                                        ],
+                                        "receiveTracks": [
+                                            {
+                                                "media": "audio",
+                                                "id": 2,
+                                                "generation": 1,
+                                                "direction": "receive",
+                                                "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                                            }
+                                        ],
+                                    }
+                                )
+                            )
+                        elif data.get("type") == "track.start":
+                            track_started_ev.set()
+                    elif msg.type == WSMsgType.BINARY:
+                        wx_uplink_wxcm.append(bytes(msg.data))
+                return ws
+
+            async def _serve() -> None:
+                app = web.Application()
+                app.router.add_get("/api/v1/accounts/{acc}/calls/{cid}/media", _media_ws_handler)
+                runner = web.AppRunner(app)
+                await runner.setup()
+                site = web.TCPSite(runner, "127.0.0.1", 0)
+                await site.start()
+                sockets = site._server.sockets  # type: ignore[union-attr]
+                wx_port_box.append(int(sockets[0].getsockname()[1]))
+                server_ready.set()
+                while not stop_wx_ev.is_set():
+                    await asyncio.sleep(0.02)
+                for ws in list(active_ws_box):
+                    if not ws.closed:
+                        await ws.close()
+                await runner.cleanup()
+
+            try:
+                wloop.run_until_complete(_serve())
+            finally:
+                wloop.close()
+
+        wx_thread = threading.Thread(target=_wx_daemon_thread, name="test-agent-wechat-ws", daemon=True)
+        wx_thread.start()
+        self.assertTrue(server_ready.wait(timeout=5.0))
+        wx_loop = wx_loop_box[0]
+
+        loop = asyncio.get_running_loop()
+        orig_base = self.b.wx.base
+        orig_acc = self.b.wx.account
+        orig_call_media = self.b.wx.call_media
+        self.b.wx.base = f"http://127.0.0.1:{wx_port_box[0]}/api/v1/"
+        self.b.wx.account = "acc_1"
+        self.b.wx.call_media = WeChatClient.call_media.__get__(self.b.wx, WeChatClient)
+
+        self.b._ntg_module_override = real_ntg
+        self.b._ntg = None
+        _, bridge_ntg = self.b._ensure_ntg()
+        peer_ntg = real_ntg.NTgCalls()
+        peer_rx_pcm = bytearray()
+        connected = asyncio.Event()
+        conn_tags: set[str] = set()
+
+        bridge_ntg.on_signaling_data(
+            lambda uid, data, p=peer_ntg: loop.call_soon_threadsafe(p.send_signaling_data, 2, bytes(data))
+        )
+        peer_ntg.on_signaling_data(
+            lambda uid, data, b_ntg=bridge_ntg: loop.call_soon_threadsafe(b_ntg.send_signaling_data, 999, bytes(data))
+        )
+
+        def _note_conn(tag: str, st: object) -> None:
+            if "CONNECTED" in str(getattr(st, "state", st)).upper():
+                conn_tags.add(tag)
+                if len(conn_tags) >= 2:
+                    loop.call_soon_threadsafe(connected.set)
+
+        bridge_ntg.on_connection_change(lambda uid, st: _note_conn("bridge", st))
+        peer_ntg.on_connection_change(lambda uid, st: _note_conn("peer", st))
+        peer_ntg.on_frames(lambda uid, mode, dev, frames: [peer_rx_pcm.extend(bytes(f.data)) for f in frames])
+
+        entry = self.b._new_call_entry(
+            "real-speech-1",
+            kind="direct",
+            call_type="voice",
+            caller_id="wxid_alice",
+            caller_name="Alice",
+            thread_id="wxid_alice",
+            stage="connected",
+            revision=1,
+        )
+        entry.update(claimed_by="voip", answered_by_tg=True, answered_by_voip=True)
+        ctx = {
+            "mode": "incoming_offer",
+            "user_id": 999,
+            "wx_call_id": "real-speech-1",
+            "entry": entry,
+            "video": False,
+            "accepted": True,
+            "tasks": set(),
+        }
+        self.b._active_voip_call = ctx
+
+        try:
+            await bridge_ntg.create_p2p_call(999)
+            await self.b._configure_ntg_call_streams(real_ntg, bridge_ntg, 999, is_video=False)
+
+            await peer_ntg.create_p2p_call(2)
+            peer_desc = real_ntg.AudioDescription(real_ntg.MediaSource.EXTERNAL, 48000, 1, "external", True)
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.CAPTURE, real_ntg.MediaDescription(peer_desc, None, None, None)
+            )
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.PLAYBACK, real_ntg.MediaDescription(peer_desc, None, None, None)
+            )
+
+            g_a_hash = await bridge_ntg.init_exchange(999, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), None)
+            g_b = await peer_ntg.init_exchange(2, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), g_a_hash)
+            auth = await bridge_ntg.exchange_keys(999, g_b, 0)
+            await peer_ntg.exchange_keys(2, auth.g_a_or_b, auth.key_fingerprint)
+
+            vers = bridge_ntg.get_protocol().library_versions
+            await bridge_ntg.connect_p2p(999, [], vers, True, None)
+            await peer_ntg.connect_p2p(2, [], vers, True, None)
+            await asyncio.wait_for(connected.wait(), timeout=5.0)
+
+            self.b._start_voip_media_session(ctx, entry, "ot-speech", True)
+            await asyncio.to_thread(track_started_ev.wait, 3.0)
+            self.assertTrue(track_started_ev.is_set(), "VoipCallSession did not send track.start over CallsSocket")
+            await asyncio.sleep(0.08)
+            peer_rx_pcm.clear()
+
+            async def _external_media_workload(p_ntg=peer_ntg) -> None:
+                ws = active_ws_box[0]
+                t0 = wloop_now = asyncio.get_running_loop().time()
+                _ = wloop_now
+                # Build FIFO TCP arrival schedule for Phrase 1 (0..800ms), 440ms DTX gap, Phrase 2 (1240..2040ms)
+                jitter_p1 = {5: 0.075, 6: 0.045, 12: 0.085, 13: 0.050, 17: 0.035}
+                jitter_p2 = {2: 0.040, 6: 0.090, 7: 0.055, 14: 0.070}
+                schedule: list[tuple[float, int, int, bytes]] = []
+                last_send = 0.0
+                seq = 0
+                for idx in range(20):
+                    ideal = idx * 0.040
+                    send_at = max(last_send, ideal + jitter_p1.get(idx, 0.0))
+                    last_send = send_at
+                    seq += 1
+                    chunk = phrase1_pcm[idx * 1280:(idx + 1) * 1280]
+                    schedule.append((send_at, seq, idx * 40_000, chunk))
+                base_p2 = 0.800 + 0.440  # 440ms DTX silence gap with zero WeChat packets
+                for idx in range(20):
+                    ideal = base_p2 + idx * 0.040
+                    send_at = max(last_send, ideal + jitter_p2.get(idx, 0.0))
+                    last_send = send_at
+                    seq += 1
+                    chunk = phrase2_pcm[idx * 1280:(idx + 1) * 1280]
+                    schedule.append((send_at, seq, 1_240_000 + idx * 40_000, chunk))
+
+                async def _send_wx_downlink() -> None:
+                    rloop = asyncio.get_running_loop()
+                    for send_off, s_no, ts_us, pcm_chunk in schedule:
+                        rem = (t0 + send_off) - rloop.time()
+                        if rem > 0:
+                            await asyncio.sleep(rem)
+                        frame = encode_wxcm_frame(
+                            2, 1, pcm_chunk, kind=WXCM_KIND_PCM_S16LE, sequence=s_no, timestamp_micros=ts_us
+                        )
+                        await ws.send_bytes(frame)
+
+                async def _send_tg_uplink() -> None:
+                    rloop = asyncio.get_running_loop()
+                    tg_pos = 0
+                    for step in range(108):  # 2.16s of 48kHz speech: 60ms vowels (11000) + 60ms consonants (240)
+                        amp = 240.0 if (step % 6 >= 3) else 11000.0
+                        ts_ms = int(rloop.time() * 1000)
+                        for _ in range(2):
+                            tg_10ms = array.array(
+                                "h",
+                                [
+                                    round(amp * math.sin(2.0 * math.pi * 660.0 * (tg_pos + i) / 48000.0))
+                                    for i in range(480)
+                                ],
+                            ).tobytes()
+                            tg_pos += 480
+                            await p_ntg.send_external_frame(
+                                2,
+                                real_ntg.StreamDevice.MICROPHONE,
+                                tg_10ms,
+                                real_ntg.FrameData(ts_ms, real_ntg.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                            )
+                        rem = (t0 + (step + 1) * 0.020) - rloop.time()
+                        if rem > 0:
+                            await asyncio.sleep(rem)
+
+                await asyncio.gather(_send_wx_downlink(), _send_tg_uplink())
+                stream_done_ev.set()
+
+            asyncio.run_coroutine_threadsafe(_external_media_workload(), wx_loop)
+
+            # Block the Bridge's main asyncio event loop TWICE for 180ms (simulating SQLite WAL commit / heavy batch)
+            await asyncio.sleep(0.32)
+            prev_slow = loop.slow_callback_duration
+            loop.slow_callback_duration = 0.5
+            try:
+                time.sleep(0.180)
+                await asyncio.sleep(0.95)
+                time.sleep(0.180)
+                await asyncio.sleep(0)
+            finally:
+                loop.slow_callback_duration = prev_slow
+
+            await asyncio.to_thread(stream_done_ev.wait, 6.0)
+            self.assertTrue(stream_done_ev.is_set())
+            await asyncio.sleep(0.45)
+
+            # 1) Downlink clarity: segment received 48kHz audio into 20ms (960-sample) windows
+            rx_samples = array.array("h")
+            rx_samples.frombytes(bytes(peer_rx_pcm[: len(peer_rx_pcm) & ~1]))
+            win_n = 960
+            wins = [rx_samples[i : i + win_n] for i in range(0, len(rx_samples) - win_n + 1, win_n)]
+            active_flags = [
+                math.sqrt(sum(float(s) * float(s) for s in w) / win_n) > 1800.0
+                for w in wins
+            ]
+            # Bridge single-window micro-dips (<=20ms) inside an active phrase
+            smoothed = list(active_flags)
+            for idx in range(1, len(smoothed) - 1):
+                if not smoothed[idx] and smoothed[idx - 1] and smoothed[idx + 1]:
+                    smoothed[idx] = True
+
+            segments: list[list[array.array]] = []
+            cur_seg: list[array.array] = []
+            for flag, w in zip(smoothed, wins, strict=True):
+                if flag:
+                    cur_seg.append(w)
+                elif cur_seg:
+                    if len(cur_seg) >= 5:
+                        segments.append(cur_seg)
+                    cur_seg = []
+            if len(cur_seg) >= 5:
+                segments.append(cur_seg)
+
+            self.assertEqual(
+                len(segments),
+                2,
+                f"Expected 2 intact speech phrases, got {len(segments)} segments "
+                f"(lengths={[len(s) * 20 for s in segments]}ms)",
+            )
+            p1_ms = len(segments[0]) * 20
+            p2_ms = len(segments[1]) * 20
+            self.assertTrue(
+                720 <= p1_ms <= 900,
+                f"Phrase 1 duration {p1_ms}ms distorted by dropouts or NetEq PLC static tail (expected 720..900ms)",
+            )
+            self.assertTrue(
+                720 <= p2_ms <= 900,
+                f"Phrase 2 duration {p2_ms}ms distorted by dropouts or NetEq PLC static tail (expected 720..900ms)",
+            )
+
+            rms1, bad1 = _fm_trajectory_error(segments[0], 480.0, 180.0, 2.5)
+            rms2, bad2 = _fm_trajectory_error(segments[1], 760.0, 180.0, 3.0)
+            self.assertEqual(bad1, 0, f"Phrase 1 had {bad1} time-crushed/garbled 20ms frames (RMS err={rms1:.1f}Hz)")
+            self.assertLess(rms1, 25.0, f"Phrase 1 FM speech trajectory distorted: RMS err={rms1:.1f}Hz")
+            self.assertEqual(bad2, 0, f"Phrase 2 had {bad2} time-crushed/garbled 20ms frames (RMS err={rms2:.1f}Hz)")
+            self.assertLess(rms2, 25.0, f"Phrase 2 FM speech trajectory distorted: RMS err={rms2:.1f}Hz")
+
+            # 2) Uplink clarity: continuous 20ms WXCM frames including quiet consonants survived both 180ms freezes
+            up_payloads: list[bytes] = []
+            for raw_wxcm in wx_uplink_wxcm:
+                parsed = decode_wxcm_frame(raw_wxcm)
+                if parsed and parsed["kind"] == WXCM_KIND_PCM_S16LE:
+                    self.assertEqual(len(parsed["payload"]), 640)
+                    up_payloads.append(parsed["payload"])
+            self.assertGreaterEqual(
+                len(up_payloads),
+                95,
+                f"Uplink lost frames during main-loop freeze: only {len(up_payloads)}/108 20ms chunks arrived",
+            )
+            quiet_consonants = [p for p in up_payloads if 60 <= pcm_peak(p) < 400]
+            self.assertGreaterEqual(
+                len(quiet_consonants),
+                20,
+                f"Quiet uplink consonants falsely trimmed after main-loop freezes: only {len(quiet_consonants)} survived",
+            )
+        finally:
+            entry["terminal"] = True
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            self.b.wx.base = orig_base
+            self.b.wx.account = orig_acc
+            self.b.wx.call_media = orig_call_media
+            stop_wx_ev.set()
+            try:
+                await peer_ntg.stop(2)
+            except Exception:
+                pass
+            peer_ref = [peer_ntg]
+            peer_ntg = None
+            await asyncio.to_thread(peer_ref.clear)
+            if self.b._ntg is bridge_ntg:
+                ntg_ref = [bridge_ntg]
+                self.b._ntg = None
+                bridge_ntg = None
+                await asyncio.to_thread(ntg_ref.clear)
+            await asyncio.to_thread(wx_thread.join, 3.0)
 
     async def test_portrait_video_aspect_preservation_both_directions(self):
         """Regression test for VoIP 1v1 portrait video distortion (WeChat 3.16x wide stretch & TG 4-sided black bars)."""
