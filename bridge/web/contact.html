@@ -2491,15 +2491,37 @@
     }
   }
 
+  function closeMiniAppAfterVoip() {
+    if (inTg || embedded) {
+      if (postTg('web_app_close')) return;
+      try {
+        if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.close === 'function') {
+          window.Telegram.WebApp.close();
+          return;
+        }
+      } catch (e) {}
+    }
+    try { window.close(); } catch (e) {}
+  }
+
   async function startContactCall(callType) {
     var c = state.contact;
     if (!c || !c.canCall || state.busyAction) return;
     haptic('light');
     state.busyAction = true;
-    showToast(callType === 'video' ? '正在打开视频通话…' : '正在打开语音通话…');
+    showToast(
+      c.nativeVoipCall
+        ? (callType === 'video' ? '正在发起原生视频呼叫…' : '正在发起原生语音呼叫…')
+        : (callType === 'video' ? '正在打开视频通话…' : '正在打开语音通话…')
+    );
     try {
       var res = await apiCall({action: 'start_call', callType: callType, name: c.displayName || c.id});
       closeModal();
+      if (res.nativeVoip) {
+        if (res.message) showToast(res.message);
+        if (res.closeApp !== false) closeMiniAppAfterVoip();
+        return;
+      }
       if (res.pageUrl) {
         var callDest = res.pageUrl + (inTg ? location.hash : '');
         if (embedded && postTg('contact_profile_navigate', {url: callDest, keepBack: false})) return;

@@ -446,9 +446,17 @@ class ContactsWebMixin:
             and wx_id != "filehelper"
             and not _is_official_account(wx_id)
         )
+        has_voip = bool(self.bridge.voip_ready)
         dial_err = self.bridge._dial_unavailable(wx_id) if can_call else ""
         can_voice_now = bool(can_call and not dial_err)
-        can_video_now = bool(can_voice_now and self.can_dial(False, video=True))
+        can_video_now = bool(
+            can_voice_now
+            and (
+                self.bridge.voip_can_dial(False, video=True)
+                if has_voip
+                else self.can_dial(False, video=True)
+            )
+        )
         raw_muted = contact.get("_threadMuted")
         if not isinstance(raw_muted, bool):
             raw_muted = contact.get("muted")
@@ -514,6 +522,7 @@ class ContactsWebMixin:
                 "canMessage": can_message,
                 "canCall": can_call,
                 "canVideoCall": bool(can_call and (can_video_now or not can_voice_now)),
+                "nativeVoipCall": has_voip,
                 "canAddFriend": can_add_friend,
                 "privacy": privacy_out,
                 "privacyVersion": version,
@@ -1134,7 +1143,21 @@ class ContactsWebMixin:
                         status=400,
                         headers={"Cache-Control": "no-store"},
                     )
-                if is_video and not self.can_dial(False, video=True):
+                has_voip = bool(self.bridge.voip_ready)
+                if has_voip:
+                    if is_video and not self.bridge.voip_can_dial(False, video=True):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 或编码环境不支持原生视频通话，请改用语音通话"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    if self.bridge._active_voip_call is not None:
+                        return web.json_response(
+                            {"error": "当前已有正在进行的原生通话，请挂断后再试"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                elif is_video and not self.can_dial(False, video=True):
                     return web.json_response(
                         {"error": "当前 agent-wechat 不支持发起微信视频通话，请改用语音通话"},
                         status=400,
@@ -1166,7 +1189,11 @@ class ContactsWebMixin:
                     "msg_id": None,
                     "cmd_msg_id": None,
                     "bot_cmd_msg_id": None,
-                    "status_text": "点击下方按钮，在通话页面授权设备后拨出",
+                    "status_text": (
+                        "点击下方按钮，话务小号将立即回拨你的 Telegram，接听即拨出"
+                        if has_voip
+                        else "点击下方按钮，在通话页面授权设备后拨出"
+                    ),
                     "live": True,
                     "dialing": False,
                     "call_id": None,
@@ -1177,6 +1204,29 @@ class ContactsWebMixin:
                 req["expire_task"] = exp_task
                 self.bridge._notice_tasks.add(exp_task)
                 exp_task.add_done_callback(self.bridge._notice_tasks.discard)
+                if has_voip:
+                    from ..voip import VoipCallError
+
+                    try:
+                        await self.bridge.start_voip_dial(req, video=is_video)
+                    except VoipCallError as e:
+                        await self.bridge._close_dial_request(req, f"⚠️ 原生回拨失败：{e}")
+                        return web.json_response(
+                            {"error": str(e)},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    return web.json_response(
+                        {
+                            "ticket": ticket,
+                            "ok": True,
+                            "callType": call_type,
+                            "nativeVoip": True,
+                            "closeApp": True,
+                            "message": "正在通过原生通话回拨你的 Telegram，请接听…",
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
                 call_token = self.token_for_dial(req, video=is_video)
                 page_url = f"{self.prefix}/call/{quote(call_token, safe='')}"
                 if self.app_name:

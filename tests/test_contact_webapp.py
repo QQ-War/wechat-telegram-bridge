@@ -796,6 +796,121 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
         for needle in ("发消息", "音视频通话", "open_chat", "start_call", "视频通话", "语音通话"):
             self.assertIn(needle, html_src)
 
+    async def test_contact_start_call_uses_native_voip_and_closes_when_ready(self):
+        from telethon import types
+        from bridge.web import load_text
+        from tests.fakes import _FakeCallsSocket
+        from tests.test_voip import FakeVoipClient, make_fake_ntgcalls_module
+
+        owner_init = _make_init_data(self.bot_token, 999)
+        self.daemon.add_thread(BOB, "老王")
+        self.b._calls_sock = _FakeCallsSocket()
+        self.b._calls_caps = {"directAudio": True, "directVideo": True}
+
+        voip_client = FakeVoipClient(authorized=True, me_id=778, need_2fa=False)
+        voip_client.entities[999] = types.InputPeerUser(user_id=999, access_hash=555000999)
+        ntg_mod, _ = make_fake_ntgcalls_module()
+        self.b.voip_user = voip_client
+        self.b._voip_client_injected = True
+        self.b._ntg_module_override = ntg_mod
+        await self.b.start_voip_if_authorized()
+        self.assertTrue(self.b.voip_ready)
+
+        # 1) Profile exposes nativeVoipCall=True and canVideoCall based on voip_can_dial
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"initData": owner_init, "action": "get"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            bob = await r.json()
+        self.assertTrue(bob["contact"]["canCall"])
+        self.assertTrue(bob["contact"]["canVideoCall"])
+        self.assertTrue(bob["contact"]["nativeVoipCall"])
+
+        # 2) start_call voice triggers native VoIP ring and requests Mini App auto-close (no web pageUrl)
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": bob["ticket"], "action": "start_call", "callType": "voice", "name": "老王"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            vc = await r.json()
+        self.assertTrue(vc["ok"])
+        self.assertEqual(vc["callType"], "voice")
+        self.assertTrue(vc["nativeVoip"])
+        self.assertTrue(vc["closeApp"])
+        self.assertNotIn("pageUrl", vc)
+        self.assertNotIn("callUrl", vc)
+
+        for _ in range(40):
+            if any(type(req).__name__ == "RequestCallRequest" for req in voip_client.requests):
+                break
+            await asyncio.sleep(0.01)
+        reqs = [req for req in voip_client.requests if type(req).__name__ == "RequestCallRequest"]
+        self.assertEqual(len(reqs), 1)
+        self.assertFalse(reqs[-1].video)
+
+        # 3) Concurrent start_call while a native call is ringing returns 400 busy error
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": vc["ticket"], "action": "start_call", "callType": "voice", "name": "老王"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("正在进行的原生通话", (await r.json())["error"])
+
+        # Tear down active VoIP ring, then test native video call
+        await self.b._teardown_active_voip_call(discard_tg=True, reason="hangup")
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": vc["ticket"], "action": "start_call", "callType": "video", "name": "老王"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            vid = await r.json()
+        self.assertTrue(vid["nativeVoip"])
+        self.assertTrue(vid["closeApp"])
+        self.assertEqual(vid["callType"], "video")
+        for _ in range(40):
+            if len([req for req in voip_client.requests if type(req).__name__ == "RequestCallRequest"]) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        reqs2 = [req for req in voip_client.requests if type(req).__name__ == "RequestCallRequest"]
+        self.assertEqual(len(reqs2), 2)
+        self.assertTrue(reqs2[-1].video)
+        await self.b._teardown_active_voip_call(discard_tg=True, reason="hangup")
+
+        # 4) When voip_video_codec='off', canVideoCall is False and video start_call is rejected
+        self.b.cfg.bridge.voip_video_codec = "off"
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": vid["ticket"], "action": "get"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            bob_off = await r.json()
+        self.assertFalse(bob_off["contact"]["canVideoCall"])
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": bob_off["ticket"], "action": "start_call", "callType": "video"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("视频通话", (await r.json())["error"])
+        self.b.cfg.bridge.voip_video_codec = "h264"
+
+        # 5) Pausing VoIP restores web pageUrl fallback
+        self.b.store.set("voip_enabled", "0")
+        self.assertFalse(self.b.voip_ready)
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": bob_off["ticket"], "action": "start_call", "callType": "voice"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            web_res = await r.json()
+        self.assertFalse(web_res.get("nativeVoip", False))
+        self.assertIn("/wxcall/call/", web_res["pageUrl"])
+
+        # 6) Contact Mini App frontend handles nativeVoip + web_app_close
+        html_src = load_text("contact.html")
+        self.assertIn("res.nativeVoip", html_src)
+        self.assertIn("web_app_close", html_src)
+
     async def test_add_group_member_friend_flags_discover_send_and_accept(self):
         from bridge.web import load_text
 

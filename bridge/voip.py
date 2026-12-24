@@ -1995,42 +1995,27 @@ class VoipMixin:
         )
         ctx["tasks"].add(t)
 
-    async def on_voip_dial_callback(self, event, payload: str) -> None:
-        if event.sender_id != self.owner_id:
-            await event.answer("只有桥接账号本人可以操作", alert=True)
-            return
-        dial_id, _, mode_s = payload.partition(":")
-        req = self._dial_requests.get(dial_id)
-        if req is None or not req.get("live") or req.get("call_id"):
-            await event.answer("呼叫已开始或已结束")
-            return
-        if req.get("dialing"):
-            await event.answer("正在发起呼叫…")
-            return
+    async def start_voip_dial(self, req: dict, *, video: bool = False) -> None:
+        """Start a native Telegram P2P VoIP callback ring for an outgoing dial request."""
         if not self.voip_ready or not self.owner_id:
-            await event.answer("原生 VoIP 话务小号尚未就绪，请先在机器人私聊发送 /voip 检查", alert=True)
-            return
+            raise VoipCallError("原生 VoIP 话务小号尚未就绪，请先在机器人私聊发送 /voip 检查")
         if self._active_voip_call is not None:
-            await event.answer("当前已有正在进行的原生通话，请挂断后再试", alert=True)
-            return
+            raise VoipCallError("当前已有正在进行的原生通话，请挂断后再试")
         conf = req.get("kind") == "conference"
-        is_video = mode_s == "video" and not conf
+        is_video = bool(video) and not conf
         if not self.voip_can_dial(conf, video=is_video):
-            await event.answer("当前 agent-wechat 或编码环境不支持该呼叫类型", alert=True)
-            return
+            raise VoipCallError("当前 agent-wechat 或编码环境不支持该呼叫类型")
         if conf:
             selected = list(req.get("selected") or ())
             if not selected:
-                await event.answer("请先勾选要邀请的群成员", alert=True)
-                return
+                raise VoipCallError("请先勾选要邀请的群成员")
             if len(selected) > VOIP_MAX_INVITEES:
-                await event.answer(f"一次最多邀请 {VOIP_MAX_INVITEES} 人", alert=True)
-                return
+                raise VoipCallError(f"一次最多邀请 {VOIP_MAX_INVITEES} 人")
 
         ctx: dict[str, Any] = {
             "mode": "outgoing_dial",
             "user_id": int(self.owner_id),
-            "dial_id": dial_id,
+            "dial_id": req["dial_id"],
             "dial_req": req,
             "video": is_video,
             "accepted": False,
@@ -2043,8 +2028,6 @@ class VoipMixin:
         req["voip_callback_ringing"] = True
         req["call_type"] = "video" if is_video else "voice"
         req["status_text"] = "🔔 正在回拨你的 Telegram，接听后立即拨出…"
-        await event.answer("正在回拨你的 Telegram，请接听…")
-        await self._sync_dial_msg(req)
         t = self._spawn_bg(
             self._ring_owner_for_ctx(
                 ctx,
@@ -2053,6 +2036,26 @@ class VoipMixin:
             )
         )
         ctx["tasks"].add(t)
+        await self._sync_dial_msg(req)
+
+    async def on_voip_dial_callback(self, event, payload: str) -> None:
+        if event.sender_id != self.owner_id:
+            await event.answer("只有桥接账号本人可以操作", alert=True)
+            return
+        dial_id, _, mode_s = payload.partition(":")
+        req = self._dial_requests.get(dial_id)
+        if req is None or not req.get("live") or req.get("call_id"):
+            await event.answer("呼叫已开始或已结束")
+            return
+        if req.get("dialing"):
+            await event.answer("正在发起呼叫…")
+            return
+        try:
+            await self.start_voip_dial(req, video=(mode_s == "video"))
+        except VoipCallError as e:
+            await event.answer(str(e), alert=True)
+            return
+        await event.answer("正在回拨你的 Telegram，请接听…")
 
     async def _ring_owner_for_ctx(self, ctx: dict[str, Any], *, first_name: str, last_name: str) -> None:
         uid = int(ctx["user_id"])
@@ -2128,6 +2131,11 @@ class VoipMixin:
                     if req.get("live"):
                         req["status_text"] = f"⚠️ 原生回拨失败：{_esc(str(e))}"
                         await self._sync_dial_msg(req)
+                        if not req.get("chat_id"):
+                            await self.notify(
+                                f"⚠️ 原生回拨失败（{_esc(req.get('name') or req.get('contact_id') or '')}）：{_esc(str(e))}",
+                                parse_mode="html",
+                            )
 
     async def _confirm_and_connect_tg_p2p(self, ctx: dict[str, Any], pcall: Any) -> None:
         ntg_mod, ntg = self._ensure_ntg()
