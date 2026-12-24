@@ -47,8 +47,11 @@ NTG_AUDIO_FRAME_MS = 10
 
 _LIBX264_CACHE: dict[str, bool] = {}
 _START_CODE_RE = re.compile(rb"\x00\x00\x00\x01|(?<!\x00)\x00\x00\x01")
+# Frame #0 primes 32 KiB (libavformat IO_BUFFER_SIZE) and frames #1..2 warm 4 KiB so avformat_find_stream_info +
+# ffmpeg_sched exit startup probing even on 3-packet Linux pipe2 bursts; steady-state frames (#3+) add only 4 zeros.
 _RAW_READ_CHUNK_BYTES = 4096
 _INITIAL_AVIO_PRIME_BYTES = 32768
+_STARTUP_PRIME_FRAMES = 3
 
 
 def ntg_audio_frame_samples(sample_rate: int) -> int:
@@ -1147,7 +1150,7 @@ class FFmpegVideoDecoder:
         self._cur_meta: tuple[int, int, float] = (0, 0, 0.0)
         self._rot_queue: deque[tuple[int, int, float]] = deque(maxlen=64)
         self.last_frame_timing: tuple[int, float] = (0, 0.0)  # (wx_timestamp_micros, arrival_monotonic)
-        self._primed_avio: bool = False
+        self._primed_frames: int = 0
         self._accepted_kind: int | None = None
         self._queue: asyncio.Queue[tuple[int, int, bytes, int, float] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task | None = None
@@ -1276,7 +1279,7 @@ class FFmpegVideoDecoder:
         self._cur_dims = (w, h)
         self._cur_pad = pad_canvas
         self._rot_queue.clear()
-        self._primed_avio = False
+        self._primed_frames = 0
         self._reader_task = asyncio.create_task(self._reader_loop(proc, w, h))
         self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-decoder({demuxer})"))
         return proc
@@ -1338,22 +1341,24 @@ class FFmpegVideoDecoder:
                 proc = await self._ensure_proc(kind, dec_w, dec_h, pad_canvas=pad_canvas)
                 if proc is None or proc.stdin is None:
                     continue
-                if not self._primed_avio and pkt_cfg is None and (cached_cfg := self._cached_config.get(kind)):
+                if self._primed_frames == 0 and pkt_cfg is None and (cached_cfg := self._cached_config.get(kind)):
                     payload = cached_cfg + payload
                 meta = (rot, wx_ts_us, arr_at)
                 self._cur_meta = meta
                 self._rot_queue.append(meta)
                 # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + 4 trailing zero bytes
                 # so libavcodec's raw h264/hevc parser closes and decodes this AU immediately with zero frame lag.
-                # Only frame #0 of each newly spawned FFmpeg process is primed to 32 KiB (libavformat IO_BUFFER_SIZE);
-                # steady-state frames via avio_read_partial need no 4 KiB zero-padding.
+                # Prime frame #0 to 32 KiB and frames #1..2 to 4 KiB so FFmpeg exits startup probing even when a short
+                # 3-packet burst coalesces inside a Linux pipe2 buffer; steady-state frames (#3+) add only 4 zero bytes.
                 aud = b"\x00\x00\x00\x01\x09\xf0" if kind == WXCM_KIND_H264 else b"\x00\x00\x00\x01\x46\x01\x50"
                 framed = payload + aud
-                if not self._primed_avio:
-                    self._primed_avio = True
+                if self._primed_frames == 0:
                     pad = b"\x00" * max(4, _INITIAL_AVIO_PRIME_BYTES - len(framed))
+                elif self._primed_frames < _STARTUP_PRIME_FRAMES:
+                    pad = b"\x00" * max(4, _RAW_READ_CHUNK_BYTES - len(framed))
                 else:
                     pad = b"\x00\x00\x00\x00"
+                self._primed_frames += 1
                 try:
                     proc.stdin.write(framed + pad)
                     await proc.stdin.drain()
@@ -1742,15 +1747,16 @@ class FFmpegVideoEncoder:
                         fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
                         await self._emit_packet(WXCM_KIND_H264, fl, au)
                     # Start next read without cancelling (safe on Windows Proactor IOCP & Linux epoll).
-                    # Full 64 KiB pipe chunks (>64 KiB IDR split across pipe writes) loop directly to await read_task.
-                    # Smaller single-write P-frames yield once (0ms OS timer sleep) and flush immediately; <64 KiB IDRs
-                    # coalesce briefly (3ms) in case MSVCRT split 4 KiB fwrite blocks.
+                    # Full >=32 KiB pipe chunks (libavformat IO_BUFFER_SIZE = 32768 multi-write IDRs) loop directly
+                    # to await read_task; smaller chunks enter a short I/O wait (4ms P-frame / 12ms <32 KiB IDR) so
+                    # Linux epoll coalesces any split pipe write without a 30ms per-frame penalty.
                     read_task = asyncio.create_task(proc.stdout.read(_ENCODER_PIPE_READ_BYTES))
-                    if len(chunk) < 65536:
-                        await asyncio.sleep(0)
-                        if not read_task.done() and splitter.pending_is_idr():
-                            await asyncio.wait({read_task}, timeout=0.003)
-                        if not read_task.done() and not self._closed and self._proc is proc:
+                    if len(chunk) < _INITIAL_AVIO_PRIME_BYTES:
+                        done, _ = await asyncio.wait(
+                            {read_task},
+                            timeout=0.012 if splitter.pending_is_idr() else 0.004,
+                        )
+                        if not done and not self._closed and self._proc is proc:
                             for au, is_kf in splitter.flush_if_vcl():
                                 if is_kf:
                                     self._awaiting_idr = False

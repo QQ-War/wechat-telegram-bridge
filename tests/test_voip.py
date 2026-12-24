@@ -419,6 +419,51 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(kf_requests), 1)
                 self.assertEqual(len(decoded_h264), 0)
 
+                # Even a strict 3-packet burst (IDR + 2 tiny 16B static P-frames, matching Linux pipe2 coalescing when
+                # len(h264_packets)==3) must exit FFmpeg startup probing and decode >=1 frame, and subsequent steady-state
+                # 4-zero-byte P-frames (#3+) must continue decoding cleanly without 4 KiB padding.
+                for _ in range(3):
+                    await enc_h264.push_i420(src_frame, 160, 120, rotation_deg=90)
+                    await asyncio.sleep(0.07)
+                for _ in range(40):
+                    if len(h264_packets) >= 6:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertGreaterEqual(len(h264_packets), 6)
+
+                three_pkt_dec_out: list[tuple[int, int, int]] = []
+
+                async def on_dec_3pkt(i420: bytes, w: int, h: int, rot: int) -> None:
+                    three_pkt_dec_out.append((w, h, rot))
+
+                dec_3pkt = FFmpegVideoDecoder(
+                    out_width=160,
+                    out_height=120,
+                    on_frame=on_dec_3pkt,
+                    ffmpeg_path=ffmpeg,
+                )
+                try:
+                    for k, fl, au in h264_packets[:3]:
+                        await dec_3pkt.push_packet(k, fl, au)
+                    for _ in range(30):
+                        if three_pkt_dec_out:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertGreaterEqual(
+                        len(three_pkt_dec_out),
+                        1,
+                        "3-packet 160x120 H.264 burst hung inside FFmpeg startup probing",
+                    )
+                    for k, fl, au in h264_packets[3:6]:
+                        await dec_3pkt.push_packet(k, fl, au)
+                    for _ in range(30):
+                        if len(three_pkt_dec_out) >= 4:
+                            break
+                        await asyncio.sleep(0.05)
+                    self.assertGreaterEqual(len(three_pkt_dec_out), 4)
+                finally:
+                    await dec_3pkt.close()
+
                 # Feeding IDR + follow-up frames decodes I420 frames and propagates rotation=90
                 for k, fl, au in h264_packets:
                     await dec_h264.push_packet(k, fl, au)
@@ -2607,8 +2652,9 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                     p.stdout.feed_eof()
                 await enc2.close()
 
-        # 3) Decoder primes frame #0 to 32 KiB, writes compact (<512B) steady-state P-frames without 4 KiB zero-pad,
-        # and drops post-discontinuity P-frames while immediately requesting a fresh keyframe
+        # 3) Decoder primes frame #0 to 32 KiB and frames #1..2 to 4 KiB (so FFmpeg startup probing exits cleanly on
+        # Linux pipe2), then writes compact (<512B) steady-state P-frames (#3+) without 4 KiB zero-pad, and drops
+        # post-discontinuity P-frames while immediately requesting a fresh keyframe
         dec_stdin_writes: list[bytes] = []
         dec_procs: list[SimpleNamespace] = []
 
@@ -2657,17 +2703,21 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertGreaterEqual(len(dec_stdin_writes[0]), 32768)
 
                 await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
-                await self._wait_until(lambda: len(dec_stdin_writes) == 2, timeout=1.0)
+                await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
+                await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
+                await self._wait_until(lambda: len(dec_stdin_writes) == 4, timeout=1.0)
+                self.assertEqual(len(dec_stdin_writes[1]), 4096)
+                self.assertEqual(len(dec_stdin_writes[2]), 4096)
                 self.assertLess(
-                    len(dec_stdin_writes[1]),
+                    len(dec_stdin_writes[3]),
                     512,
-                    f"Steady-state decoder P-frame padded {len(dec_stdin_writes[1])} bytes of zeros",
+                    f"Steady-state decoder P-frame (#3+) padded {len(dec_stdin_writes[3])} bytes of zeros",
                 )
 
                 # Post-drop discontinuity P-frame via VoipCallSession._on_wx_video_frame must request keyframe & skip decode
                 await dec.push_packet(WXCM_KIND_H264, 0x00, small_p, discontinuity=True)
                 await asyncio.sleep(0.02)
-                self.assertEqual(len(dec_stdin_writes), 2, "Broken P-frame after discontinuity must not reach decoder")
+                self.assertEqual(len(dec_stdin_writes), 4, "Broken P-frame after discontinuity must not reach decoder")
                 self.assertEqual(len(kf_needed), 1)
             finally:
                 for p in dec_procs:
