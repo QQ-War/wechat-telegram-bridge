@@ -48,8 +48,10 @@ NTG_AUDIO_FRAME_MS = 10
 _LIBX264_CACHE: dict[str, bool] = {}
 _START_CODE_RE = re.compile(rb"\x00\x00\x00\x01|(?<!\x00)\x00\x00\x01")
 # Frame #0 primes 32 KiB (libavformat IO_BUFFER_SIZE) and frames #1..2 warm 4 KiB so avformat_find_stream_info +
-# ffmpeg_sched exit startup probing even on 3-packet Linux pipe2 bursts; steady-state frames (#3+) add only 4 zeros.
+# ffmpeg_sched exit startup probing even on 3-packet Linux pipe2 bursts; steady-state frames (#3+) align sub-1 KiB AUs
+# to 1024B (libavformat RAW_PACKET_SIZE) while adding only 4 zero bytes to >=1 KiB video frames.
 _RAW_READ_CHUNK_BYTES = 4096
+_STEADY_READ_CHUNK_BYTES = 1024
 _INITIAL_AVIO_PRIME_BYTES = 32768
 _STARTUP_PRIME_FRAMES = 3
 
@@ -1357,7 +1359,7 @@ class FFmpegVideoDecoder:
                 elif self._primed_frames < _STARTUP_PRIME_FRAMES:
                     pad = b"\x00" * max(4, _RAW_READ_CHUNK_BYTES - len(framed))
                 else:
-                    pad = b"\x00\x00\x00\x00"
+                    pad = b"\x00" * max(4, _STEADY_READ_CHUNK_BYTES - len(framed))
                 self._primed_frames += 1
                 try:
                     proc.stdin.write(framed + pad)

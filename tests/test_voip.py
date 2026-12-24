@@ -2705,19 +2705,18 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
                 await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
                 await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
-                await self._wait_until(lambda: len(dec_stdin_writes) == 4, timeout=1.0)
+                normal_p = b"\x00\x00\x00\x01\x41\x9a" + (b"\x33" * 1500)
+                await dec.push_packet(WXCM_KIND_H264, 0x00, normal_p)
+                await self._wait_until(lambda: len(dec_stdin_writes) == 5, timeout=1.0)
                 self.assertEqual(len(dec_stdin_writes[1]), 4096)
                 self.assertEqual(len(dec_stdin_writes[2]), 4096)
-                self.assertLess(
-                    len(dec_stdin_writes[3]),
-                    512,
-                    f"Steady-state decoder P-frame (#3+) padded {len(dec_stdin_writes[3])} bytes of zeros",
-                )
+                self.assertEqual(len(dec_stdin_writes[3]), 1024)
+                self.assertEqual(len(dec_stdin_writes[4]), len(normal_p) + 6 + 4)
 
                 # Post-drop discontinuity P-frame via VoipCallSession._on_wx_video_frame must request keyframe & skip decode
                 await dec.push_packet(WXCM_KIND_H264, 0x00, small_p, discontinuity=True)
                 await asyncio.sleep(0.02)
-                self.assertEqual(len(dec_stdin_writes), 4, "Broken P-frame after discontinuity must not reach decoder")
+                self.assertEqual(len(dec_stdin_writes), 5, "Broken P-frame after discontinuity must not reach decoder")
                 self.assertEqual(len(kf_needed), 1)
             finally:
                 for p in dec_procs:
