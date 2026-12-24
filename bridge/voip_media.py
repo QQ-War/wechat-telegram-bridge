@@ -38,6 +38,9 @@ VOIP_TX_SOFT_MS = 240.0
 VOIP_TX_HARD_MS = 500.0
 VOIP_TX_JITTER_GRACE_MS = 200.0
 VOIP_RX_START_BUFFER_MS = 160.0
+# Mean packetization lead of ntgcalls's 60ms Opus ptime relative to immediate WebRTC video RTP send.
+VOIP_NTG_AUDIO_PIPELINE_LEAD_MS = 30.0
+VOIP_MAX_AV_SYNC_DELAY_SECONDS = 0.220
 # ntgcalls AudioSink::frame_time() is fixed at 10 ms (100 frames/s); AudioStreamer::send_data ignores data.size()
 # and unconditionally reads (sample_rate * 2 // 100) * channel_count bytes per send_external_frame() call.
 NTG_AUDIO_FRAME_MS = 10
@@ -106,6 +109,32 @@ def _decode_jpeg_to_i420(payload: bytes, max_w: int, max_h: int) -> tuple[bytes,
         u_plane = cb_ch.resize(half, Image.Resampling.BILINEAR).tobytes()
         v_plane = cr_ch.resize(half, Image.Resampling.BILINEAR).tobytes()
         return y_ch.tobytes() + u_plane + v_plane, scaled_w, scaled_h
+
+
+def _scale_i420_planar(raw: bytes, src_w: int, src_h: int, dst_w: int, dst_h: int) -> bytes:
+    """Scale planar I420 (YUV420p) buffer from `(src_w, src_h)` to even `(dst_w, dst_h)` using Pillow C SIMD."""
+    if (src_w, src_h) == (dst_w, dst_h):
+        return raw
+    from PIL import Image
+
+    y_sz = src_w * src_h
+    c_sw, c_sh = src_w // 2, src_h // 2
+    uv_sz = c_sw * c_sh
+    c_dw, c_dh = dst_w // 2, dst_h // 2
+    mv = memoryview(raw)
+    filt = Image.Resampling.BILINEAR
+    y_out = Image.frombuffer("L", (src_w, src_h), mv[:y_sz], "raw", "L", 0, 1).resize((dst_w, dst_h), filt).tobytes()
+    u_out = (
+        Image.frombuffer("L", (c_sw, c_sh), mv[y_sz : y_sz + uv_sz], "raw", "L", 0, 1)
+        .resize((c_dw, c_dh), filt)
+        .tobytes()
+    )
+    v_out = (
+        Image.frombuffer("L", (c_sw, c_sh), mv[y_sz + uv_sz : y_sz + 2 * uv_sz], "raw", "L", 0, 1)
+        .resize((c_dw, c_dh), filt)
+        .tobytes()
+    )
+    return y_out + u_out + v_out
 
 
 def pcm_peak(data: bytes) -> int:
@@ -299,6 +328,18 @@ class ConferenceAudioMixer:
     def track_count(self) -> int:
         with self._lock:
             return len(self._tracks)
+
+    def max_buffered_ms(self) -> float:
+        """Return the highest currently buffered audio duration (ms) across active tracks."""
+        with self._lock:
+            if not self._tracks:
+                return 0.0
+            best = 0.0
+            for tr in self._tracks.values():
+                avail = len(tr.samples) - tr.read_pos
+                if avail > best:
+                    best = avail
+            return best * 1000.0 / self.sample_rate
 
     def remove_track(self, track_id: int) -> None:
         with self._lock:
@@ -691,6 +732,16 @@ class AnnexBSplitter:
         if keep_from > 0:
             del self._buf[:keep_from]
         return emitted
+
+    def pending_is_idr(self) -> bool:
+        """True when buffered NAL units belong to an IDR keyframe AU."""
+        if self._is_idr:
+            return True
+        for m in _START_CODE_RE.finditer(self._buf):
+            pos = m.end()
+            if pos < len(self._buf) and (self._buf[pos] & 0x1F) == 5:
+                return True
+        return False
 
     def flush_if_vcl(self) -> list[tuple[bytes, bool]]:
         """Emit the buffered trailing NAL immediately when it already completes a single-slice VCL frame."""
@@ -1086,11 +1137,12 @@ class FFmpegVideoDecoder:
         self._cur_pad: bool = False
         self._sps_dims: dict[int, tuple[int, int]] = {}
         self._cached_config: dict[int, bytes] = {}
-        self._cur_rot: int = 0
-        self._rot_queue: deque[int] = deque(maxlen=64)
+        self._cur_meta: tuple[int, int, float] = (0, 0, 0.0)
+        self._rot_queue: deque[tuple[int, int, float]] = deque(maxlen=64)
+        self.last_frame_timing: tuple[int, float] = (0, 0.0)  # (wx_timestamp_micros, arrival_monotonic)
         self._primed_avio: bool = False
         self._accepted_kind: int | None = None
-        self._queue: asyncio.Queue[tuple[int, int, bytes] | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[int, int, bytes, int, float] | None] = asyncio.Queue()
         self._writer_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
         self._stderr_task: asyncio.Task | None = None
@@ -1111,9 +1163,18 @@ class FFmpegVideoDecoder:
         except Exception:
             log.debug("Keyframe request callback failed", exc_info=True)
 
-    async def push_packet(self, kind: int, flags: int, payload: bytes) -> None:
+    async def push_packet(
+        self,
+        kind: int,
+        flags: int,
+        payload: bytes,
+        *,
+        discontinuity: bool = False,
+        timestamp_micros: int = 0,
+    ) -> None:
         if self._closed or not payload or len(payload) > WXCM_MAX_VIDEO_PAYLOAD:
             return
+        arrival_at = time.monotonic()
         inter_coded = kind in (WXCM_KIND_H264, WXCM_KIND_H265)
         is_kf = bool(flags & 0x01)
         if kind != self._accepted_kind:
@@ -1130,6 +1191,10 @@ class FFmpegVideoDecoder:
                     self._sps_dims[kind] = sps_size
             if not has_vcl and cfg_nalus is not None:
                 return  # Parameter-set-only AU cached for the following VCL slice
+            if discontinuity and not is_kf:
+                self._need_kf = True
+                await self._request_kf_maybe()
+                return
             if self._proc is not None and self._proc.returncode is not None:
                 self._seen_kf = False
                 self._need_kf = True
@@ -1153,7 +1218,7 @@ class FFmpegVideoDecoder:
 
         if self._writer_task is None:
             self._writer_task = asyncio.create_task(self._writer_loop())
-        await self._queue.put((kind, flags, payload))
+        await self._queue.put((kind, flags, payload, max(0, int(timestamp_micros)), arrival_at))
 
     async def _ensure_proc(
         self, kind: int, out_w: int, out_h: int, *, pad_canvas: bool = False
@@ -1215,7 +1280,7 @@ class FFmpegVideoDecoder:
                 item = await self._queue.get()
                 if item is None:
                     break
-                kind, flags, payload = item
+                kind, flags, payload, wx_ts_us, arr_at = item
                 if kind == WXCM_KIND_JPEG:
                     if self._proc is not None:
                         await self._stop_proc()
@@ -1226,6 +1291,7 @@ class FFmpegVideoDecoder:
                         dec_jpg = None
                     if dec_jpg is not None and not self._closed:
                         i420, jw, jh = dec_jpg
+                        self.last_frame_timing = (wx_ts_us, arr_at)
                         await self.on_frame(i420, jw, jh, rot)
                     continue
                 if (
@@ -1267,16 +1333,20 @@ class FFmpegVideoDecoder:
                     continue
                 if not self._primed_avio and pkt_cfg is None and (cached_cfg := self._cached_config.get(kind)):
                     payload = cached_cfg + payload
-                self._cur_rot = rot
-                self._rot_queue.append(rot)
-                # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + trailing_zero_8bits (0x00)
+                meta = (rot, wx_ts_us, arr_at)
+                self._cur_meta = meta
+                self._rot_queue.append(meta)
+                # Append an ITU-T Access Unit Delimiter (H.264 NAL 9 / HEVC NAL 35) + 4 trailing zero bytes
                 # so libavcodec's raw h264/hevc parser closes and decodes this AU immediately with zero frame lag.
-                # Prime the first packet of each newly spawned FFmpeg process to 32 KiB (libavformat IO_BUFFER_SIZE).
+                # Only frame #0 of each newly spawned FFmpeg process is primed to 32 KiB (libavformat IO_BUFFER_SIZE);
+                # steady-state frames via avio_read_partial need no 4 KiB zero-padding.
                 aud = b"\x00\x00\x00\x01\x09\xf0" if kind == WXCM_KIND_H264 else b"\x00\x00\x00\x01\x46\x01\x50"
                 framed = payload + aud
-                target_chunk = _RAW_READ_CHUNK_BYTES if self._primed_avio else _INITIAL_AVIO_PRIME_BYTES
-                self._primed_avio = True
-                pad = b"\x00" * max(0, target_chunk - len(framed))
+                if not self._primed_avio:
+                    self._primed_avio = True
+                    pad = b"\x00" * max(4, _INITIAL_AVIO_PRIME_BYTES - len(framed))
+                else:
+                    pad = b"\x00\x00\x00\x00"
                 try:
                     proc.stdin.write(framed + pad)
                     await proc.stdin.drain()
@@ -1301,7 +1371,8 @@ class FFmpegVideoDecoder:
         try:
             while not self._closed:
                 raw = await proc.stdout.readexactly(frame_bytes)
-                frame_rot = self._rot_queue.popleft() if self._rot_queue else self._cur_rot
+                frame_rot, wx_ts_us, arr_at = self._rot_queue.popleft() if self._rot_queue else self._cur_meta
+                self.last_frame_timing = (wx_ts_us, arr_at)
                 await self.on_frame(raw, width, height, frame_rot)
         except (asyncio.IncompleteReadError, ConnectionError, OSError):
             if not self._closed and self._proc is proc and self._cur_kind in (WXCM_KIND_H264, WXCM_KIND_H265):
@@ -1359,7 +1430,7 @@ def _clamp_oriented_dims(width: int, height: int, long_cap: int, short_cap: int)
     return min(short_cap, w), min(long_cap, h)
 
 
-_ENCODER_RESTART_DEBOUNCE_SECONDS = 0.2
+_ENCODER_RESTART_DEBOUNCE_SECONDS = 1.0
 _ENCODER_PIPE_READ_BYTES = 262144
 
 
@@ -1393,12 +1464,14 @@ class FFmpegVideoEncoder:
 
         self._proc: asyncio.subprocess.Process | None = None
         self._proc_sig: tuple[int, int, int] | None = None  # (src_w, src_h, rot_for_filter)
-        self._cur_rot: int = 0
-        self._rot_queue: deque[int] = deque(maxlen=64)
+        self._cur_meta: tuple[int, float] = (0, 0.0)
+        self._rot_queue: deque[tuple[int, float]] = deque(maxlen=64)
+        self.last_packet_capture_at: float = 0.0
         self._force_kf = False
+        self._awaiting_idr = False
         self._limits_dirty = False
         self._last_restart_at: float = -1e9
-        self._latest: tuple[bytes, int, int, int] | None = None
+        self._latest: tuple[bytes, int, int, int, float] | None = None
         self._wakeup = asyncio.Event()
         self._writer_task: asyncio.Task | None = None
         self._reader_task: asyncio.Task | None = None
@@ -1407,7 +1480,7 @@ class FFmpegVideoEncoder:
 
     def force_keyframe(self) -> None:
         """Force the next encoded H.264 output frame to be an SPS+PPS+IDR keyframe."""
-        if self.codec == "h264":
+        if self.codec == "h264" and not self._awaiting_idr:
             self._force_kf = True
 
     def update_limits(
@@ -1454,7 +1527,7 @@ class FFmpegVideoEncoder:
         if len(data) > expected:
             data = data[:expected]
         # Latest-frame slot: overwrite any unconsumed frame so slow encoding never accumulates multi-second lag.
-        self._latest = (data, int(width), int(height), int(rotation_deg) % 360)
+        self._latest = (data, int(width), int(height), int(rotation_deg) % 360, time.monotonic())
         if self._writer_task is None:
             self._writer_task = asyncio.create_task(self._writer_loop())
         self._wakeup.set()
@@ -1467,8 +1540,10 @@ class FFmpegVideoEncoder:
         filter_rot = rotation_deg if self.codec == "jpeg" else 0
         sig = (src_w, src_h, filter_rot)
         now = time.monotonic()
-        want_kf_restart = self._force_kf and (
-            self._limits_dirty or (now - self._last_restart_at) >= _ENCODER_RESTART_DEBOUNCE_SECONDS
+        want_kf_restart = (
+            self._force_kf
+            and not self._awaiting_idr
+            and (self._limits_dirty or (now - self._last_restart_at) >= _ENCODER_RESTART_DEBOUNCE_SECONDS)
         )
         if (
             not want_kf_restart
@@ -1550,11 +1625,37 @@ class FFmpegVideoEncoder:
         )
         self._proc = proc
         self._proc_sig = sig
+        self._awaiting_idr = self.codec == "h264"
         self._rot_queue.clear()
         self._last_restart_at = time.monotonic()
         self._reader_task = asyncio.create_task(self._reader_loop(proc, self.codec))
         self._stderr_task = asyncio.create_task(_drain_ffmpeg_stderr(proc, f"video-encoder({self.codec})"))
         return proc
+
+    def _can_scale_into_running_proc(self, src_w: int, src_h: int, rotation_deg: int) -> tuple[int, int] | None:
+        if (
+            self._limits_dirty
+            or self._proc is None
+            or self._proc.returncode is not None
+            or self._proc_sig is None
+        ):
+            return None
+        if (
+            self._force_kf
+            and not self._awaiting_idr
+            and (time.monotonic() - self._last_restart_at) >= _ENCODER_RESTART_DEBOUNCE_SECONDS
+        ):
+            return None
+        filter_rot = rotation_deg if self.codec == "jpeg" else 0
+        pw, ph, prot = self._proc_sig
+        if prot != filter_rot or (src_w, src_h) == (pw, ph):
+            return None
+        if (src_w >= src_h) != (pw >= ph):
+            return None
+        # Reuse running FFmpeg pipe when WebRTC dynamically steps resolution at the same aspect ratio (<=3% diff)
+        if abs(src_w * ph - pw * src_h) <= max(1, pw * ph) * 3 // 100:
+            return pw, ph
+        return None
 
     async def _writer_loop(self) -> None:
         last_sent = 0.0
@@ -1576,12 +1677,17 @@ class FFmpegVideoEncoder:
                     if self._latest is not None:
                         item = self._latest
                         self._latest = None
-                raw, sw, sh, rot = item
+                raw, sw, sh, rot, cap_at = item
+                scale_target = self._can_scale_into_running_proc(sw, sh, rot)
+                if scale_target is not None:
+                    tw, th = scale_target
+                    raw = await asyncio.to_thread(_scale_i420_planar, raw, sw, sh, tw, th)
+                    sw, sh = tw, th
                 proc = await self._ensure_proc(sw, sh, rot)
                 if proc is None or proc.stdin is None:
                     continue
-                self._cur_rot = rot
-                self._rot_queue.append(rot)
+                self._cur_meta = (rot, cap_at)
+                self._rot_queue.append((rot, cap_at))
                 try:
                     proc.stdin.write(raw)
                     await proc.stdin.drain()
@@ -1601,7 +1707,9 @@ class FFmpegVideoEncoder:
             await self.on_packet(kind, flags, payload)
 
     def _pop_frame_rot(self) -> int:
-        return self._rot_queue.popleft() if self._rot_queue else self._cur_rot
+        rot, cap_at = self._rot_queue.popleft() if self._rot_queue else self._cur_meta
+        self.last_packet_capture_at = cap_at
+        return rot
 
     async def _reader_loop(self, proc: asyncio.subprocess.Process, codec: str) -> None:
         assert proc.stdout is not None
@@ -1616,21 +1724,29 @@ class FFmpegVideoEncoder:
                         read_task = None
                         if not self._closed and self._proc is proc:
                             for au, is_kf in splitter.flush():
+                                if is_kf:
+                                    self._awaiting_idr = False
                                 fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
                                 await self._emit_packet(WXCM_KIND_H264, fl, au)
                         break
                     for au, is_kf in splitter.feed(chunk):
+                        if is_kf:
+                            self._awaiting_idr = False
                         fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
                         await self._emit_packet(WXCM_KIND_H264, fl, au)
-                    # Start next read without cancelling on timeout (safe on Windows Proactor IOCP & Linux epoll).
-                    # Only flush a trailing single-slice VCL frame when a partial pipe chunk was followed by a full
-                    # inter-frame idle pause (>= 45 ms), so >64 KiB IDR frames written across multiple pipe chunks
-                    # coalesce completely without truncation.
+                    # Start next read without cancelling (safe on Windows Proactor IOCP & Linux epoll).
+                    # Full 64 KiB pipe chunks (>64 KiB IDR split across pipe writes) loop directly to await read_task.
+                    # Smaller single-write P-frames yield once (0ms OS timer sleep) and flush immediately; <64 KiB IDRs
+                    # coalesce briefly (3ms) in case MSVCRT split 4 KiB fwrite blocks.
                     read_task = asyncio.create_task(proc.stdout.read(_ENCODER_PIPE_READ_BYTES))
                     if len(chunk) < 65536:
-                        done, _ = await asyncio.wait({read_task}, timeout=0.030)
-                        if not done and not self._closed and self._proc is proc:
+                        await asyncio.sleep(0)
+                        if not read_task.done() and splitter.pending_is_idr():
+                            await asyncio.wait({read_task}, timeout=0.003)
+                        if not read_task.done() and not self._closed and self._proc is proc:
                             for au, is_kf in splitter.flush_if_vcl():
+                                if is_kf:
+                                    self._awaiting_idr = False
                                 fl = (0x01 if is_kf else 0x00) | rotation_to_wxcm_flag(self._pop_frame_rot())
                                 await self._emit_packet(WXCM_KIND_H264, fl, au)
             else:
@@ -1655,6 +1771,7 @@ class FFmpegVideoEncoder:
     async def _stop_proc(self) -> None:
         proc, self._proc = self._proc, None
         self._proc_sig = None
+        self._awaiting_idr = False
         reader, self._reader_task = self._reader_task, None
         err_t, self._stderr_task = self._stderr_task, None
         current = asyncio.current_task()
@@ -1793,6 +1910,8 @@ class VoipCallSession:
         self.video_send_format: dict | None = None
         self.video_send_active: bool = False
         self._video_started_key: tuple[int, int] | None = None
+        self._av_tx_origin: float | None = None
+        self._tx_clock_us: int = 0
         self._vtx_seq = 0
         self._vtx_started_at = time.monotonic()
         self._vtx_last_ts = -1
@@ -1802,6 +1921,10 @@ class VoipCallSession:
         self._rx_seen_kf: set[int] = set()
         self._rx_last_kf_req: dict[int, float] = {}
         self._initial_kf_tasks: dict[int, asyncio.Task] = {}
+        self._rx_audio_wx_ref: tuple[float, float] | None = None  # (audio_end_wx_ms, playout_wall_monotonic)
+        self._rx_video_sync_queue: deque[tuple[float, bytes, int, int, int]] = deque(maxlen=8)
+        self._rx_video_sync_wakeup = asyncio.Event()
+        self._rx_video_sync_task: asyncio.Task | None = None
 
         self.muted = False
         self._desired_muted: bool | None = None
@@ -1956,6 +2079,8 @@ class VoipCallSession:
                     await asyncio.wrap_future(fut)
             return
         want = bool(enabled)
+        if not want:
+            self._rx_video_sync_queue.clear()
         if want == self._remote_capture_cam_on:
             return
         self._remote_capture_cam_on = want
@@ -2134,9 +2259,11 @@ class VoipCallSession:
                 kf_t.cancel()
         self._initial_kf_tasks.clear()
 
-        media_tasks = [self._mixer_task, self._tx_audio_task]
+        media_tasks = [self._mixer_task, self._tx_audio_task, self._rx_video_sync_task]
         self._mixer_task = None
         self._tx_audio_task = None
+        self._rx_video_sync_task = None
+        self._rx_video_sync_queue.clear()
         for t in media_tasks:
             if t is not None and not t.done() and t is not current:
                 t.cancel()
@@ -2159,6 +2286,7 @@ class VoipCallSession:
     async def _run_connected_media_guarded(self, mloop: asyncio.AbstractEventLoop) -> None:
         self._media_main_task = asyncio.current_task()
         self._tx_audio_queue = asyncio.Queue(maxsize=128)
+        self._rx_video_sync_wakeup = asyncio.Event()
         self.media_loop = mloop
         try:
             if not self.closed and not self.entry.get("terminal"):
@@ -2314,10 +2442,19 @@ class VoipCallSession:
             "active": bool(track.get("active", True)),
         }
 
+    def _ensure_av_tx_origin(self) -> float:
+        if self._av_tx_origin is None:
+            now = time.monotonic()
+            self._av_tx_origin = now
+            self._vtx_started_at = now
+        return self._av_tx_origin
+
     async def _start_send(self) -> None:
         if self.media is not None and self.send_track is not None and self.send_gen is not None:
+            origin = self._ensure_av_tx_origin()
             self._tx_seq = 0
             self._tx_samples = 0
+            self._tx_clock_us = max(0, round((time.monotonic() - origin) * 1_000_000))
             self._tx_last_ts = -1
             self._tx_last_sample = 0
             self._tx_had_drop = False
@@ -2332,6 +2469,7 @@ class VoipCallSession:
         key = (self.video_send_track, self.video_send_gen)
         if self._video_started_key == key:
             return
+        self._ensure_av_tx_origin()
         self._vtx_seq = 0
         self._tx_need_kf = False
         self._video_started_key = key
@@ -2378,9 +2516,17 @@ class VoipCallSession:
         if not isinstance(raw_pcm, (bytes, bytearray)) or not raw_pcm:
             return
         if self._mixer is not None and self._mixer_task is not None:
+            pre_buf_ms = self._mixer.max_buffered_ms()
             raw_seq = ev.get("sequence")
             seq = int(raw_seq) if isinstance(raw_seq, int) else None
             self._mixer.push_track(int(ev.get("trackId") or 0), bytes(raw_pcm), sequence=seq)
+            wx_ts_us = int(ev.get("timestampMicros") or 0)
+            if wx_ts_us > 0 or self._rx_audio_wx_ref is not None:
+                chunk_ms = ((len(raw_pcm) & ~1) // 2) * 1000.0 / max(1, self.rate)
+                if wx_ts_us > 0:
+                    end_wx_ms = wx_ts_us / 1000.0 + chunk_ms
+                    playout_wall = time.monotonic() + (pre_buf_ms + chunk_ms + VOIP_NTG_AUDIO_PIPELINE_LEAD_MS) / 1000.0
+                    self._rx_audio_wx_ref = (end_wx_ms, playout_wall)
             return
         for chunk in self._rx_slicer.push(raw_pcm):
             ts_ms = self._next_audio_capture_ts_ms()
@@ -2447,10 +2593,17 @@ class VoipCallSession:
                         self._tx_had_drop = False
                     self._tx_last_sample = _last_pcm16_sample(chunk, self._tx_last_sample)
                     self._tx_seq += 1
-                    ts = self._tx_samples * 1_000_000 // max(1, self.rate)
+                    chunk_us = n_samples * 1_000_000 // max(1, self.rate)
+                    wall_us = max(0, round((time.monotonic() - self._ensure_av_tx_origin()) * 1_000_000))
+                    if wall_us - self._tx_clock_us > 80_000:
+                        self._tx_clock_us = max(self._tx_clock_us, wall_us - chunk_us)
+                    elif self._tx_clock_us - wall_us > 250_000:
+                        self._tx_clock_us = max(self._tx_last_ts + 1, wall_us)
+                    ts = self._tx_clock_us
                     if ts <= self._tx_last_ts:
                         ts = self._tx_last_ts + 1
                     self._tx_last_ts = ts
+                    self._tx_clock_us = ts + chunk_us
                     self._tx_samples += n_samples
                     frame = encode_wxcm_frame(
                         self.send_track,
@@ -2478,9 +2631,32 @@ class VoipCallSession:
             self._rx_seen_kf.add(tid)
             if kf_t := self._initial_kf_tasks.pop(tid, None):
                 kf_t.cancel()
-        await self._video_decoder.push_packet(kind, flags, bytes(payload))
+        await self._video_decoder.push_packet(
+            kind,
+            flags,
+            bytes(payload),
+            discontinuity=bool(ev.get("discontinuity")),
+            timestamp_micros=int(ev.get("timestampMicros") or 0),
+        )
 
-    async def _on_decoded_rx_video(self, i420: bytes, width: int, height: int, rotation_deg: int) -> None:
+    def _compute_rx_video_sync_delay_s(self, now: float) -> float:
+        if self._mixer is None or self._mixer_task is None:
+            return 0.0
+        v_wx_us, v_arr_at = self._video_decoder.last_frame_timing if self._video_decoder is not None else (0, 0.0)
+        if v_wx_us > 0 and self._rx_audio_wx_ref is not None:
+            a_end_wx_ms, a_playout_wall = self._rx_audio_wx_ref
+            cur_a_wx_ms = a_end_wx_ms - (a_playout_wall - now) * 1000.0
+            lead_ms = (v_wx_us / 1000.0) - cur_a_wx_ms
+            if -500.0 <= lead_ms <= 500.0:
+                return min(VOIP_MAX_AV_SYNC_DELAY_SECONDS, max(0.0, lead_ms / 1000.0))
+        buf_ms = self._mixer.max_buffered_ms()
+        if buf_ms <= 0.0:
+            return 0.0
+        dec_elapsed_s = max(0.0, now - v_arr_at) if v_arr_at > 0.0 else 0.0
+        target_s = (buf_ms + VOIP_NTG_AUDIO_PIPELINE_LEAD_MS) / 1000.0 - dec_elapsed_s
+        return min(VOIP_MAX_AV_SYNC_DELAY_SECONDS, max(0.0, target_s))
+
+    async def _send_rx_video_to_ntg(self, i420: bytes, width: int, height: int, rotation_deg: int) -> None:
         if self.closed or self.entry["terminal"] or self.entry.get("remote_camera") is False:
             return
         ts_ms = int(time.monotonic() * 1000)
@@ -2491,6 +2667,42 @@ class VoipCallSession:
                 i420,
                 make_ntg_frame_data(self.ntg_mod, ts_ms, int(rotation_deg), int(width), int(height)),
             )
+
+    async def _rx_video_sync_loop(self) -> None:
+        try:
+            while not self.closed and not self.entry["terminal"]:
+                if not self._rx_video_sync_queue:
+                    self._rx_video_sync_wakeup.clear()
+                    if not self._rx_video_sync_queue:
+                        await self._rx_video_sync_wakeup.wait()
+                    continue
+                if self.entry.get("remote_camera") is False:
+                    self._rx_video_sync_queue.clear()
+                    continue
+                due_at, i420, w, h, rot = self._rx_video_sync_queue[0]
+                wait_s = due_at - time.monotonic()
+                if wait_s > 0.002:
+                    await asyncio.sleep(min(wait_s, VOIP_MAX_AV_SYNC_DELAY_SECONDS))
+                    continue
+                if not self._rx_video_sync_queue:
+                    continue
+                _, i420, w, h, rot = self._rx_video_sync_queue.popleft()
+                await self._send_rx_video_to_ntg(i420, w, h, rot)
+        except asyncio.CancelledError:
+            raise
+
+    async def _on_decoded_rx_video(self, i420: bytes, width: int, height: int, rotation_deg: int) -> None:
+        if self.closed or self.entry["terminal"] or self.entry.get("remote_camera") is False:
+            return
+        now = time.monotonic()
+        delay_s = self._compute_rx_video_sync_delay_s(now)
+        if delay_s <= 0.002 and not self._rx_video_sync_queue:
+            await self._send_rx_video_to_ntg(i420, width, height, rotation_deg)
+            return
+        self._rx_video_sync_queue.append((now + delay_s, i420, int(width), int(height), int(rotation_deg)))
+        if self._rx_video_sync_task is None or self._rx_video_sync_task.done():
+            self._rx_video_sync_task = asyncio.create_task(self._rx_video_sync_loop())
+        self._rx_video_sync_wakeup.set()
 
     async def _on_encoded_tx_video(self, kind: int, flags: int, payload: bytes) -> None:
         if (
@@ -2520,7 +2732,12 @@ class VoipCallSession:
                 return
             self._tx_need_kf = False
         self._vtx_seq += 1
-        ts_us = int((time.monotonic() - self._vtx_started_at) * 1_000_000)
+        if self._video_encoder is not None and self._video_encoder.last_packet_capture_at > 0.0:
+            cap_at = self._video_encoder.last_packet_capture_at
+            self._video_encoder.last_packet_capture_at = 0.0
+        else:
+            cap_at = time.monotonic()
+        ts_us = max(0, round((cap_at - self._ensure_av_tx_origin()) * 1_000_000))
         if ts_us <= self._vtx_last_ts:
             ts_us = self._vtx_last_ts + 1
         self._vtx_last_ts = ts_us

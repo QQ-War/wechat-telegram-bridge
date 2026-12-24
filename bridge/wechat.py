@@ -3021,13 +3021,14 @@ def _ws_mask(payload: bytes, mask: bytes) -> bytes:
 
 
 class _BoundedMediaQueue:
-    """Queue for CallsSocket that bounds binary media frames without ever dropping control/error/EOF items."""
+    """Queue for CallsSocket that bounds binary media frames while protecting audio & keyframes."""
 
     def __init__(self, max_media_frames: int = _WS_MAX_QUEUED_MEDIA_FRAMES):
         self._max_media_frames = max(1, int(max_media_frames))
         self._items: deque[tuple[dict | Exception | None, bool]] = deque()
         self._media_count = 0
         self.dropped_media_frames = 0
+        self._pending_discontinuity_tracks: set[int] = set()
         self._non_empty = asyncio.Event()
 
     def qsize(self) -> int:
@@ -3037,17 +3038,59 @@ class _BoundedMediaQueue:
     def media_count(self) -> int:
         return self._media_count
 
+    def _select_eviction_index(self) -> int | None:
+        """Prefer evicting oldest non-keyframe video, then oldest video keyframe, and audio only as last resort."""
+        first_video_kf: int | None = None
+        first_audio: int | None = None
+        for idx, (entry, entry_is_media) in enumerate(self._items):
+            if not entry_is_media:
+                continue
+            if isinstance(entry, dict) and entry.get("type") == "video.frame":
+                if not (int(entry.get("flags") or 0) & 0x01):
+                    return idx
+                if first_video_kf is None:
+                    first_video_kf = idx
+            elif first_audio is None:
+                first_audio = idx
+        if first_video_kf is not None:
+            return first_video_kf
+        return first_audio
+
+    def _mark_video_discontinuity_from(self, start_idx: int, track_id: int) -> None:
+        for idx in range(start_idx, len(self._items)):
+            entry, entry_is_media = self._items[idx]
+            if (
+                entry_is_media
+                and isinstance(entry, dict)
+                and entry.get("type") == "video.frame"
+                and int(entry.get("trackId") or 0) == track_id
+            ):
+                entry["discontinuity"] = True
+                return
+        self._pending_discontinuity_tracks.add(track_id)
+
     def put_nowait(self, item: dict | Exception | None, *, is_media: bool = False) -> None:
         if is_media:
             while self._media_count >= self._max_media_frames:
-                for idx, (_, entry_is_media) in enumerate(self._items):
-                    if entry_is_media:
-                        del self._items[idx]
-                        self._media_count -= 1
-                        self.dropped_media_frames += 1
-                        break
-                else:
+                drop_idx = self._select_eviction_index()
+                if drop_idx is None:
                     break
+                dropped_item, _ = self._items[drop_idx]
+                del self._items[drop_idx]
+                self._media_count -= 1
+                self.dropped_media_frames += 1
+                if isinstance(dropped_item, dict) and dropped_item.get("type") == "video.frame":
+                    if int(dropped_item.get("kind") or 0) in (WXCM_KIND_H264, WXCM_KIND_H265):
+                        self._mark_video_discontinuity_from(drop_idx, int(dropped_item.get("trackId") or 0))
+            if (
+                self._pending_discontinuity_tracks
+                and isinstance(item, dict)
+                and item.get("type") == "video.frame"
+            ):
+                tid = int(item.get("trackId") or 0)
+                if tid in self._pending_discontinuity_tracks:
+                    self._pending_discontinuity_tracks.discard(tid)
+                    item["discontinuity"] = True
             self._media_count += 1
         self._items.append((item, is_media))
         self._non_empty.set()
@@ -3162,7 +3205,9 @@ class CallsSocket:
         head.extend(mask)
         masked = _ws_mask(payload, mask)
         async with self._write_lock:
-            self.writer.write(bytes(head) + masked)
+            self.writer.write(bytes(head))
+            if masked:
+                self.writer.write(masked)
             await self.writer.drain()
 
     async def send_json(self, obj: dict) -> None:

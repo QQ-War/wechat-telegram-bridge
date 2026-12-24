@@ -704,6 +704,55 @@ class CallsSocketResilienceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([ev["sequence"] for ev in received[1:4]], [3, 4, 5])
         self.assertEqual(received[4]["seq"], "c2")
 
+    async def test_bounded_media_queue_protects_audio_and_keyframes_during_video_flood_and_marks_discontinuity(self):
+        reader = asyncio.StreamReader()
+        sock = wechat.CallsSocket(reader, _DummyWriter(), max_media_frames=4)
+
+        # 2 audio chunks + 1 H.264 IDR keyframe + 3 H.264 non-keyframe P-frames (6 media items into cap 4)
+        for seq in (1, 2):
+            reader.feed_data(
+                _ws_server_frame(
+                    0x2,
+                    wechat.encode_wxcm_frame(2, 1, f"pcm-{seq}".encode(), kind=wechat.WXCM_KIND_PCM_S16LE, sequence=seq),
+                )
+            )
+        reader.feed_data(
+            _ws_server_frame(
+                0x2,
+                wechat.encode_wxcm_frame(
+                    65538, 1, b"\x00\x00\x00\x01\x65idr", kind=wechat.WXCM_KIND_H264, flags=0x01, sequence=10
+                ),
+            )
+        )
+        for seq in (11, 12, 13):
+            reader.feed_data(
+                _ws_server_frame(
+                    0x2,
+                    wechat.encode_wxcm_frame(
+                        65538, 1, f"\x00\x00\x00\x01\x41p{seq}".encode(), kind=wechat.WXCM_KIND_H264, flags=0x00, sequence=seq
+                    ),
+                )
+            )
+        reader.feed_eof()
+
+        sock._reader_task = asyncio.create_task(sock._read_loop())
+        await sock._reader_task
+
+        received = [ev async for ev in sock.events()]
+        audio_seqs = [ev["sequence"] for ev in received if ev.get("type") == "audio.chunk"]
+        video_evs = [ev for ev in received if ev.get("type") == "video.frame"]
+        self.assertEqual(audio_seqs, [1, 2], "Video congestion must never evict queued audio chunks")
+        self.assertEqual(
+            [ev["sequence"] for ev in video_evs],
+            [10, 13],
+            "Oldest non-keyframe P-frames (11, 12) must be evicted before IDR keyframe (10)",
+        )
+        self.assertFalse(bool(video_evs[0].get("discontinuity")))
+        self.assertTrue(
+            bool(video_evs[1].get("discontinuity")),
+            "Surviving P-frame after dropped P-frames must carry discontinuity=True",
+        )
+
     async def test_malformed_json_text_frame_logs_warning_and_keeps_socket_alive(self):
         reader = asyncio.StreamReader()
         sock = wechat.CallsSocket(reader, _DummyWriter())

@@ -15,6 +15,7 @@ from urllib.parse import quote
 
 from aiohttp import WSMsgType, web
 
+from ..voip_media import _crossfade_pcm16_head, _last_pcm16_sample
 from ..web import load_bytes
 from ..wechat import (
     WXCM_KIND_H264,
@@ -92,6 +93,8 @@ TX_BACKLOG_SOFT_MS = 120
 TX_BACKLOG_HARD_MS = 300
 # Peak below which a mic chunk counts as quiet (~ -38 dBFS) and is preferred for trimming.
 TX_QUIET_PEAK = 400
+# Bounded starvation credit so WebView video-render jitter pauses + catch-up bursts never falsely trim quiet consonants.
+TX_JITTER_GRACE_MS = 160.0
 # Max queued socket bytes before dropping video frames so real-time audio never stalls behind video.
 VIDEO_WS_MAX_BUFFER = 64 * 1024
 KEYFRAME_REQ_COOLDOWN = 2.0
@@ -313,6 +316,8 @@ class CallSession:
         self._tx_seq = 0
         self._tx_samples = 0
         self._tx_last_ts = -1
+        self._tx_last_sample = 0
+        self._tx_had_drop = False
         # Video tracks (Calls Protocol v3)
         self.camera_enabled: bool = bool(camera_enabled)
         self.video_receive: bool = bool(video_receive)
@@ -628,6 +633,8 @@ class CallSession:
             self._tx_seq = 0
             self._tx_samples = 0
             self._tx_last_ts = -1
+            self._tx_last_sample = 0
+            self._tx_had_drop = False
             self._tx_backlog = 0.0
             await self.media.send_json({"type": "track.start", "trackId": self.send_track, "generation": self.send_gen})
 
@@ -785,7 +792,7 @@ class CallSession:
                 self._rx_seen_kf.add(track_id)
                 if kf_task := self._initial_kf_tasks.pop(track_id, None):
                     kf_task.cancel()
-            elif track_id not in self._rx_seen_kf:
+            elif track_id not in self._rx_seen_kf or ev.get("discontinuity"):
                 self._rx_need_kf.add(track_id)
         if inter_coded and track_id in self._rx_need_kf:
             if not is_keyframe:
@@ -833,7 +840,12 @@ class CallSession:
             if peak > self.tx_peak:
                 self.tx_peak = peak
         if self._trim_tx_backlog(len(data) // 2, peak):
+            self._tx_had_drop = True
             return
+        if self._tx_had_drop:
+            data = _crossfade_pcm16_head(data, self._tx_last_sample)
+            self._tx_had_drop = False
+        self._tx_last_sample = _last_pcm16_sample(data, self._tx_last_sample)
         try:
             self._tx_seq += 1
             ts = self._tx_samples * 1_000_000 // max(1, self.rate)
@@ -853,8 +865,9 @@ class CallSession:
         """Track agent-wechat's uplink queue; True means drop this chunk to keep WeChat's delay bounded."""
         now = time.monotonic()
         rate = max(1, self.rate)
-        if self._tx_backlog_at:
-            self._tx_backlog = max(0.0, self._tx_backlog - (now - self._tx_backlog_at) * rate)
+        if self._tx_backlog_at and now > self._tx_backlog_at:
+            min_backlog = -(rate * TX_JITTER_GRACE_MS / 1000.0)
+            self._tx_backlog = max(min_backlog, self._tx_backlog - (now - self._tx_backlog_at) * rate)
         self._tx_backlog_at = now
         after_ms = (self._tx_backlog + n) * 1000 / rate
         if after_ms > TX_BACKLOG_HARD_MS or (after_ms > TX_BACKLOG_SOFT_MS and peak < TX_QUIET_PEAK):
