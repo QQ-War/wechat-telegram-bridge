@@ -226,14 +226,20 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
         f_back.frombytes(mixer.mix_frame(now=1.03))
         self.assertEqual(list(f_back), [24000] * 160)
 
-        # Mid-phrase brief underrun (10ms dry) fast-resumes immediately on next 40ms packet (<80ms start_buffer_ms)
+        # Mid-phrase brief underrun (10ms dry) fast-resumes immediately on next 40ms packet (<80ms start_buffer_ms),
+        # even when the last sample before running dry lands exactly on a zero crossing (e.g. 500 Hz sine at sample 1280).
         mixer.clear()
-        mixer.push_track(1, array.array("h", [10000] * (160 * 8)).tobytes(), now=2.0)
+        ac_zero_end = array.array(
+            "h",
+            [round(10000.0 * math.sin(2.0 * math.pi * 500.0 * (i + 1) / 16000.0)) for i in range(160 * 8)],
+        )
+        self.assertEqual(ac_zero_end[-1], 0)
+        mixer.push_track(1, ac_zero_end.tobytes(), now=2.0)
         for step in range(9):  # 8 active frames + 1 underrun frame
             mixer.mix_frame(now=2.0 + step * 0.01)
-        mixer.push_track(1, array.array("h", [10000] * 640).tobytes(), now=2.10)
+        mixer.push_track(1, ac_zero_end[:640].tobytes(), now=2.10)
         resumed = mixer.mix_frame(now=2.10)
-        self.assertGreaterEqual(pcm_peak(resumed), 9500, "Mid-phrase underrun should fast-resume on 40ms packet")
+        self.assertGreaterEqual(pcm_peak(resumed), 9500, "Mid-phrase underrun at zero crossing should fast-resume")
 
         # WXCM sequence gap (packet loss) crossfades smoothly instead of popping +12000 -> -12000 in 1 sample
         mixer.clear()
@@ -4025,21 +4031,44 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         def _fm_trajectory_error(
             seg_wins: list[array.array], base_hz: float, mod_hz: float, rate_hz: float
         ) -> tuple[float, int]:
-            # Trim 3 edge windows (60ms) on each side to exclude raised-cosine onset/offset ramps
+            # Trim 3 edge windows (60ms) on each side to exclude raised-cosine onset/offset ramps.
+            # Allow up to 2 single-window (20ms) libwebrtc NetEq pitch-preserving PreemptiveExpand/Accelerate
+            # buffer adaptations across an 800ms phrase under +90ms Wi-Fi jitter while still flagging any
+            # garbled/noisy window (>45 Hz instantaneous pitch error) or multi-frame crush/dropout.
             core = seg_wins[3:-3] if len(seg_wins) > 8 else seg_wins
             meas = [_zc_freq_hz(w, 48000) for w in core]
+            if not meas:
+                return 0.0, 0
+            max_adj = 2
             best_rms = 1e9
             best_bad = len(meas)
             for shift_idx in range(-75, 76):  # search [-150ms, +150ms] constant phase offset in 2ms steps
                 tau = 0.060 + shift_idx * 0.002
-                errs = [
-                    abs(m - (base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * (tau + k * 0.020))))
-                    for k, m in enumerate(meas)
-                ]
-                rms = math.sqrt(sum(e * e for e in errs) / max(1, len(errs)))
+                # DP state: (net_step_offset in [-max_adj..max_adj], used_adjustments in [0..max_adj]) -> (sum_sq, bad)
+                dp: dict[tuple[int, int], tuple[float, int]] = {}
+                e0 = abs(meas[0] - (base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * tau)))
+                dp[(0, 0)] = (e0 * e0, 1 if e0 > 45.0 else 0)
+                for k in range(1, len(meas)):
+                    nxt: dict[tuple[int, int], tuple[float, int]] = {}
+                    m = meas[k]
+                    for (off, used), (sq_prev, bad_prev) in dp.items():
+                        for d_off, cost in ((0, 0), (-1, 1), (1, 1)):
+                            u2 = used + cost
+                            o2 = off + d_off
+                            if u2 > max_adj or abs(o2) > max_adj:
+                                continue
+                            t_ref = tau + (k + o2) * 0.020
+                            err = abs(m - (base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * t_ref)))
+                            cand = (sq_prev + err * err, bad_prev + (1 if err > 45.0 else 0))
+                            cur = nxt.get((o2, u2))
+                            if cur is None or cand[0] < cur[0]:
+                                nxt[(o2, u2)] = cand
+                    dp = nxt
+                sq_best, bad_cnt = min(dp.values(), key=lambda item: item[0])
+                rms = math.sqrt(sq_best / len(meas))
                 if rms < best_rms:
                     best_rms = rms
-                    best_bad = sum(1 for e in errs if e > 45.0)
+                    best_bad = bad_cnt
             return best_rms, best_bad
 
         phrase1_pcm = _synth_fm_phrase(480.0, 180.0, 2.5, 0.80)
@@ -4208,7 +4237,8 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.b._start_voip_media_session(ctx, entry, "ot-speech", True)
             await asyncio.to_thread(track_started_ev.wait, 3.0)
             self.assertTrue(track_started_ev.is_set(), "VoipCallSession did not send track.start over CallsSocket")
-            await asyncio.sleep(0.08)
+            # Allow 5 initial 60ms Opus keepalive RTP packets so libwebrtc NetEq settles initial playout cadence
+            await asyncio.sleep(0.30)
             peer_rx_pcm.clear()
 
             async def _external_media_workload(p_ntg=peer_ntg) -> None:

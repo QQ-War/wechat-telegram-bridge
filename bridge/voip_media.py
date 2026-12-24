@@ -265,6 +265,7 @@ class _MixerTrack:
         "active",
         "catching_up",
         "last_sample",
+        "last_active_peak",
         "fade_from",
         "last_seq",
         "target_samples",
@@ -279,6 +280,7 @@ class _MixerTrack:
         self.active: bool = False
         self.catching_up: bool = False
         self.last_sample: int = 0
+        self.last_active_peak: int = 0
         self.fade_from: int | None = None
         self.last_seq: int | None = None
         self.target_samples: int = target_samples
@@ -509,13 +511,18 @@ class ConferenceAudioMixer:
                             track_vals[i] = round(prev_s * (1.0 - alpha) + track_vals[i] * alpha)
 
                 last = track_vals[take - 1] if take > 0 else tr.last_sample
+                if take > 0:
+                    tr.last_active_peak = frame_peak
                 for i in range(take):
                     acc[i] += track_vals[i]
 
                 if take < n or int(tr.read_pos) >= buf_len:
                     if take < n:
                         tr.active = False
-                        tr.mid_speech_underrun = frame_peak > 400 or abs(last) > 400
+                        tr.mid_speech_underrun = (
+                            frame_peak > 400 or tr.last_active_peak > 400 or abs(last) > 400
+                        )
+                        tr.last_active_peak = 0
                         if tr.mid_speech_underrun:
                             tr.underrun_at = ts
                         del tr.samples[:]
