@@ -26,6 +26,7 @@ from bridge.voip_media import (
     PcmFrameSlicer,
     RingbackToneGenerator,
     UplinkBacklogTrimmer,
+    composite_i420_grid,
     ffmpeg_supports_libx264,
     pcm_peak,
     rotation_to_wxcm_flag,
@@ -122,6 +123,81 @@ def _make_i420_quadrant_frame(width: int, height: int, *, top_left_y: int = 220,
 
 
 class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_composite_i420_grid_layouts_rotation_and_dark_background(self):
+        def _solid_i420(w: int, h: int, y_val: int) -> bytes:
+            uv_n = (w // 2) * (h // 2)
+            return bytes([y_val]) * (w * h) + (b"\x80" * (uv_n * 2))
+
+        def _sample_yuv(buf: bytes, w: int, h: int, x: int, y: int) -> tuple[int, int, int]:
+            y_sz = w * h
+            uv_w = w // 2
+            uv_sz = uv_w * (h // 2)
+            yv = buf[y * w + x]
+            uv_idx = (y // 2) * uv_w + (x // 2)
+            return yv, buf[y_sz + uv_idx], buf[y_sz + uv_sz + uv_idx]
+
+        # 1) Single tile -> exact zero-copy native aspect-ratio passthrough (preserves rotation_deg)
+        t_single = _make_i420_quadrant_frame(320, 180, top_left_y=210, other_y=50)
+        out1, w1, h1, r1 = composite_i420_grid([(t_single, 320, 180, 90)], max_width=720, max_height=1280)
+        self.assertIs(out1, t_single)
+        self.assertEqual((w1, h1, r1), (320, 180, 90))
+
+        # 2) Two tiles -> 1x2 vertical split (upright rot=0), rotating 90 CW portrait tile & neutral dark charcoal margins
+        top_tile = _solid_i420(320, 240, 220)
+        bot_rot90 = _make_i420_quadrant_frame(320, 180, top_left_y=200, other_y=44)
+        out2, w2, h2, r2 = composite_i420_grid(
+            [(top_tile, 320, 240, 0), (bot_rot90, 320, 180, 90)],
+            max_width=640,
+            max_height=960,
+        )
+        self.assertEqual((w2, h2, r2), (640, 960, 0))
+        self.assertEqual(len(out2), w2 * h2 * 3 // 2)
+        top_y, top_u, top_v = _sample_yuv(out2, w2, h2, w2 // 2, h2 // 4)
+        self.assertAlmostEqual(top_y, 220, delta=2)
+        self.assertEqual((top_u, top_v), (128, 128))
+        margin_y, margin_u, margin_v = _sample_yuv(out2, w2, h2, 16, h2 * 3 // 4)
+        self.assertEqual((margin_y, margin_u, margin_v), (18, 128, 128))
+        upright_tr_y, _, _ = _sample_yuv(out2, w2, h2, w2 // 2 + 40, h2 // 2 + 80)
+        upright_tl_y, _, _ = _sample_yuv(out2, w2, h2, w2 // 2 - 40, h2 // 2 + 80)
+        self.assertGreater(upright_tr_y, 180)
+        self.assertLess(upright_tl_y, 65)
+
+        # 3) Three tiles -> 2x2 grid with 3rd tile centered horizontally on bottom row
+        out3, w3, h3, r3 = composite_i420_grid(
+            [
+                (_solid_i420(160, 120, 90), 160, 120, 0),
+                (_solid_i420(160, 120, 150), 160, 120, 0),
+                (_solid_i420(160, 120, 210), 160, 120, 0),
+            ],
+            max_width=480,
+            max_height=640,
+        )
+        self.assertEqual(r3, 0)
+        self.assertEqual(len(out3), w3 * h3 * 3 // 2)
+        self.assertAlmostEqual(_sample_yuv(out3, w3, h3, w3 // 4, h3 // 4)[0], 90, delta=2)
+        self.assertAlmostEqual(_sample_yuv(out3, w3, h3, w3 * 3 // 4, h3 // 4)[0], 150, delta=2)
+        self.assertAlmostEqual(_sample_yuv(out3, w3, h3, w3 // 2, h3 * 3 // 4)[0], 210, delta=2)
+        self.assertEqual(_sample_yuv(out3, w3, h3, 8, h3 * 3 // 4), (18, 128, 128))
+
+        # 4) Four tiles -> full 2x2 quadrants including 180 and 270 degree rotation normalization
+        t_rot180 = _make_i420_quadrant_frame(160, 120, top_left_y=232, other_y=60)
+        t_rot270 = _make_i420_quadrant_frame(160, 120, top_left_y=224, other_y=56)
+        out4, w4, h4, r4 = composite_i420_grid(
+            [
+                (_solid_i420(160, 120, 80), 160, 120, 0),
+                (_solid_i420(160, 120, 136), 160, 120, 0),
+                (t_rot180, 160, 120, 180),
+                (t_rot270, 160, 120, 270),
+            ],
+            max_width=640,
+            max_height=720,
+        )
+        self.assertEqual(r4, 0)
+        self.assertAlmostEqual(_sample_yuv(out4, w4, h4, w4 // 4, h4 // 4)[0], 80, delta=2)
+        self.assertAlmostEqual(_sample_yuv(out4, w4, h4, w4 * 3 // 4, h4 // 4)[0], 136, delta=2)
+        self.assertGreater(_sample_yuv(out4, w4, h4, w4 * 3 // 8, h4 * 3 // 4 + 40)[0], 200)
+        self.assertGreater(_sample_yuv(out4, w4, h4, w4 // 2 + 60, h4 * 3 // 4 + 40)[0], 195)
+
     def test_pcm_frame_slicer_handles_split_and_merged_chunks(self):
         slicer = PcmFrameSlicer(frame_bytes=640)
         self.assertEqual(slicer.push(b"\x01\x00" * 160), [])  # 320B < 640B
@@ -1929,23 +2005,28 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.b._active_voip_call)
 
     async def test_group_voice_invitation_multitrack_mixing_and_group_video_skips_voip(self):
-        # 1) Group VIDEO invitation skips native VoIP ring (stays Mini App only)
-        await self.b.handle_call_event(
-            {
-                "type": "conference.invitations",
-                "invitations": [
-                    {
-                        "invitationId": "inv-vid",
-                        "revision": 1,
-                        "callType": "video",
-                        "groupId": "room1@chatroom",
-                        "callerId": "wxid_alice",
-                    }
-                ],
-            }
-        )
-        await asyncio.sleep(0.03)
-        self.assertEqual([r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"], [])
+        # 1) Group VIDEO invitation skips native VoIP ring ONLY when voip_video_codec == "off"
+        self.b.cfg.bridge.voip_video_codec = "off"
+        try:
+            await self.b.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-vid",
+                            "revision": 1,
+                            "callType": "video",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+            await asyncio.sleep(0.03)
+            self.assertEqual([r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"], [])
+            await self.b.handle_call_event({"type": "conference.invitations", "invitations": []})
+        finally:
+            self.b.cfg.bridge.voip_video_codec = "h264"
 
         # 2) Group VOICE invitation rings natively; lock-screen decline stops ring without calling call.reject
         await self.b.handle_call_event(
@@ -2169,7 +2250,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("话务小号", dial_card.text)
             self.assertNotIn("通话页面", dial_card.text)
 
-            # 2) Group /call after selecting a member -> only native group voice button, no web URL buttons
+            # 2) Group /call after selecting a member -> native group voice + native group video buttons, no web URL buttons
             await bw.on_tg_message(tg_event(-702, 11, "/call"))
             gcard = bw.bot.sent[-1]
             pick_t0 = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"dialp:") and d.endswith(b":t0"))
@@ -2177,6 +2258,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(_button_urls(gcard), [])
             glabels = [label for label, _ in _callback_buttons(gcard)]
             self.assertIn("📞 原生群语音呼叫（1 人）", glabels)
+            self.assertIn("📹 原生群视频呼叫（1 人）", glabels)
 
             # 3) Incoming 1v1 voice & video offers -> no buttons at all (native call handles answer/decline)
             await bw.handle_call_event(
@@ -2434,7 +2516,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_bot_callback(_CallbackEvent(999, pick_t0, chat_id=-702, msg_id=gcard.id))
         gbtns = _callback_buttons(gcard)
         self.assertTrue(any(d.startswith(b"voipd:") and d.endswith(b":voice") for _, d in gbtns))
-        self.assertFalse(any(d.startswith(b"voipd:") and d.endswith(b":video") for _, d in gbtns))
+        self.assertTrue(any(d.startswith(b"voipd:") and d.endswith(b":video") for _, d in gbtns))
         g_voip_cb = next(d for _, d in gbtns if d.startswith(b"voipd:") and d.endswith(b":voice"))
         await self.b.on_bot_callback(_CallbackEvent(999, g_voip_cb, chat_id=-702, msg_id=gcard.id))
         await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
@@ -2563,6 +2645,542 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         )
         await self._wait_until(lambda: any(c.get("type") == "call.dial" for c in self.sock.commands))
         self.assertGreaterEqual(len(self.ntg.connected_p2p), 1)
+
+    async def test_native_group_video_invite_multitrack_grid_watch_cap_and_camera_off(self):
+        from PIL import Image
+        import io
+        from bridge.voip_media import parse_annexb_sps_size
+
+        # Even if user configured 1080p@24fps and host advertises 1920x1080@24, conference call.ready MUST cap at 640x480@15
+        self.b.cfg.bridge.voip_video_quality = "1080p"
+        self.b._calls_video_caps = {"maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}
+
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480, "maxFps": 15},
+                        },
+                    ],
+                    "receiveTracks": [
+                        {"media": "video", "id": 501, "direction": "receive", "participantId": "p1", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 502, "direction": "receive", "participantId": "p2", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 503, "direction": "receive", "participantId": "p3", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 504, "direction": "receive", "participantId": "p4", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 505, "direction": "receive", "participantId": "p5", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                    ],
+                },
+            ),
+        )
+
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.join":
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": "conf-vid-1",
+                                "revision": 2,
+                                "kind": "conference",
+                                "callType": "video",
+                                "groupId": "room1@chatroom",
+                                "direction": "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                                "participants": [
+                                    {"participantId": "p1", "contactId": "wxid_alice", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p2", "contactId": "wxid_bob", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p3", "contactId": "wxid_c", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p4", "contactId": "wxid_d", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p5", "contactId": "wxid_e", "membership": "joined", "cameraEnabled": True},
+                                ],
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "callId": "conf-vid-1", "ownerToken": "ot-cv1"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        await self.b.handle_call_event(
+            {
+                "type": "conference.invitations",
+                "invitations": [
+                    {
+                        "invitationId": "inv-gvid-1",
+                        "revision": 1,
+                        "callType": "video",
+                        "groupId": "room1@chatroom",
+                        "callerId": "wxid_alice",
+                    }
+                ],
+            }
+        )
+        await self._wait_until(
+            lambda: any(type(r).__name__ == "RequestCallRequest" for r in self.voip_client.requests)
+        )
+        req_call = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        self.assertTrue(req_call.video)
+        prof = [r for r in self.voip_client.requests if type(r).__name__ == "UpdateProfileRequest"][-1]
+        self.assertIn("📹", prof.first_name)
+        self.assertIn("Project Team", prof.first_name)
+
+        # Follow-up conference.invitations refresh with callType="video" MUST NOT tear down the ringing VoIP call
+        await self.b.handle_call_event(
+            {
+                "type": "conference.invitations",
+                "invitations": [
+                    {
+                        "invitationId": "inv-gvid-1",
+                        "revision": 2,
+                        "callType": "video",
+                        "groupId": "room1@chatroom",
+                        "callerId": "wxid_alice",
+                    }
+                ],
+            }
+        )
+        self.assertIsNotNone(self.b._active_voip_call)
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_call.protocol,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: len([s for s in self.media.sent if s.get("type") == "track.start"]) >= 2
+        )
+        ready_cmd = next(c for c in self.sock.commands if c["type"] == "call.ready" and c.get("ready"))
+        self.assertEqual(
+            (ready_cmd["video"]["maxWidth"], ready_cmd["video"]["maxHeight"], ready_cmd["video"]["maxFps"]),
+            (640, 480, 15),
+        )
+        join_cmd = next(c for c in self.sock.commands if c["type"] == "call.join")
+        self.assertIs(join_cmd.get("cameraEnabled"), True)
+
+        # 5th video track (505) exceeds 4-tile cap -> automatically unwatched via call.watch(trackId=505, enabled=False)
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.watch" and c.get("trackId") == 505 and c.get("enabled") is False
+                for c in self.sock.commands
+            )
+        )
+
+        # 1) Only Alice (track 501) sends a 160x120 video frame -> 1-up native 160x120 passthrough
+        self.ntg.external_frames.clear()
+        await self.media.queue.put(
+            {
+                "type": "video.frame",
+                "trackId": 501,
+                "kind": WXCM_KIND_JPEG,
+                "flags": 0,
+                "payload": _make_jpeg_bytes(160, 120, color=(225, 225, 225)),
+            }
+        )
+        await self._wait_until(
+            lambda: any(f[1] == self.ntg_mod.StreamDevice.CAMERA for f in self.ntg.external_frames)
+        )
+        cam1 = [f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.CAMERA][-1]
+        self.assertEqual((cam1[3].width, cam1[3].height), (160, 120))
+
+        # 2) Bob (track 502) also sends a 160x120 frame -> transitions to 2-up vertical split composite!
+        self.ntg.external_frames.clear()
+        await self.media.queue.put(
+            {
+                "type": "video.frame",
+                "trackId": 502,
+                "kind": WXCM_KIND_JPEG,
+                "flags": 0,
+                "payload": _make_jpeg_bytes(160, 120, color=(85, 85, 85)),
+            }
+        )
+        await self._wait_until(
+            lambda: any(
+                f[1] == self.ntg_mod.StreamDevice.CAMERA and f[3].height > 120
+                for f in self.ntg.external_frames
+            )
+        )
+        cam2 = [f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.CAMERA][-1]
+        gw, gh = cam2[3].width, cam2[3].height
+        self.assertGreater(gh, gw)
+        self.assertGreater(cam2[2][(gh // 4) * gw + (gw // 2)], 180)
+        self.assertLess(cam2[2][(gh * 3 // 4) * gw + (gw // 2)], 130)
+
+        # 3) Bob (p2) turns off camera via call.control -> MUST NOT blind Alice's video (entry["remote_camera"] bug),
+        # immediately snaps back to Alice's 1-up 160x120 AND promotes track 505 to watched!
+        self.ntg.external_frames.clear()
+        await self.b.handle_call_event(
+            {
+                "type": "call.control",
+                "callId": "conf-vid-1",
+                "participantId": "p2",
+                "control": {"kind": "camera", "enabled": False},
+            }
+        )
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.watch" and c.get("trackId") == 505 and c.get("enabled") is True
+                for c in self.sock.commands
+            )
+        )
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+        await self._wait_until(
+            lambda: any(
+                f[1] == self.ntg_mod.StreamDevice.CAMERA and (f[3].width, f[3].height) == (160, 120)
+                for f in self.ntg.external_frames
+            )
+        )
+
+        # 4) Uplink 960x720 camera frame from Telegram in a conference call is clamped to <= 640x480
+        self.media.sent_bytes.clear()
+        big_cam = _make_i420_quadrant_frame(960, 720)
+        for idx in range(2):
+            self.ntg.emit_remote_frames(
+                999,
+                self.ntg_mod.StreamDevice.CAMERA,
+                [
+                    self.ntg_mod.Frame(
+                        ssrc=77,
+                        data=big_cam,
+                        frame_data=self.ntg_mod.FrameData(
+                            3000 + idx * 80,
+                            self.ntg_mod.VideoRotation.VIDEO_ROTATION_0,
+                            960,
+                            720,
+                        ),
+                    )
+                ],
+            )
+            await asyncio.sleep(0.08)
+        await self._wait_until(lambda: len(self.media.sent_bytes) >= 1, timeout=3.0)
+        tx_pkt = decode_wxcm_frame(self.media.sent_bytes[0])
+        assert tx_pkt is not None
+        if tx_pkt["kind"] == WXCM_KIND_JPEG:
+            with Image.open(io.BytesIO(tx_pkt["payload"])) as im:
+                self.assertLessEqual(max(im.size), 640)
+                self.assertLessEqual(min(im.size), 480)
+        else:
+            sps_sz = parse_annexb_sps_size(WXCM_KIND_H264, tx_pkt["payload"])
+            assert sps_sz is not None
+            self.assertLessEqual(max(sps_sz), 640)
+            self.assertLessEqual(min(sps_sz), 480)
+
+        # 5) Remaining remote peers disable cameras -> CAPTURE.camera turns off cleanly (no frozen frame)
+        for pid in ("p1", "p3", "p4", "p5"):
+            await self.b.handle_call_event(
+                {
+                    "type": "call.control",
+                    "callId": "conf-vid-1",
+                    "participantId": pid,
+                    "control": {"kind": "camera", "enabled": False},
+                }
+            )
+        await self._wait_until(
+            lambda: self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera is None
+        )
+
+    async def test_native_group_video_dial_midcall_voice_upgrade_and_reverse_call(self):
+        self.b.store.link("room1@chatroom", -730, "Project Team")
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480, "maxFps": 15},
+                        },
+                    ],
+                    "receiveTracks": [],
+                },
+            ),
+        )
+
+        call_seq = 0
+
+        async def on_cmd(cmd: dict):
+            nonlocal call_seq
+            if cmd["type"] in ("call.dial", "call.join"):
+                call_seq += 1
+                cid = f"gvid-seq-{call_seq}"
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": cid,
+                                "revision": 2,
+                                "kind": "conference",
+                                "callType": cmd.get("callType") or ("video" if cmd.get("cameraEnabled") else "voice"),
+                                "groupId": "room1@chatroom",
+                                "direction": "outgoing" if cmd["type"] == "call.dial" else "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "callId": cid, "ownerToken": f"ot-{cid}"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+
+        # 1) Outgoing group /call -> press [📹 原生群视频呼叫（1 人）] -> video callback ring -> call.dial(video, cameraEnabled=True)
+        await self.b.on_tg_message(tg_event(-730, 81, "/call"))
+        gcard = self.b.bot.sent[-1]
+        pick_t0 = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+        await self.b.on_bot_callback(_CallbackEvent(999, pick_t0, chat_id=-730, msg_id=gcard.id))
+        vid_cb = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"voipd:") and d.endswith(b":video"))
+        await self.b.on_bot_callback(_CallbackEvent(999, vid_cb, chat_id=-730, msg_id=gcard.id))
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        req_c1 = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        self.assertTrue(req_c1.video)
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c1.protocol,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: any(c.get("type") == "call.dial" and c.get("callType") == "video" for c in self.sock.commands)
+        )
+        dial_cmd1 = next(c for c in self.sock.commands if c.get("type") == "call.dial")
+        self.assertIs(dial_cmd1.get("cameraEnabled"), True)
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-1"]["terminal"] = True
+
+        # 2) Group VOICE call -> starts with CAPTURE.camera = None, then seamlessly upgrades mid-call when remote video
+        # arrives OR owner turns on camera in Telegram!
+        self.sock.commands.clear()
+        self.media = _FakeMediaSocket()
+        await self.b.on_tg_message(tg_event(-730, 82, "/call"))
+        gcard2 = self.b.bot.sent[-1]
+        pick2 = next(d for _, d in _callback_buttons(gcard2) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+        await self.b.on_bot_callback(_CallbackEvent(999, pick2, chat_id=-730, msg_id=gcard2.id))
+        voice_cb2 = next(d for _, d in _callback_buttons(gcard2) if d.startswith(b"voipd:") and d.endswith(b":voice"))
+        await self.b.on_bot_callback(_CallbackEvent(999, voice_cb2, chat_id=-730, msg_id=gcard2.id))
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        req_c2 = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        self.assertFalse(req_c2.video)
+        self.assertIsNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.PLAYBACK))].camera)
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c2.protocol,
+                )
+            )
+        )
+        await self._wait_until(lambda: self.b.has_voip_session("gvid-seq-2"))
+        ready2 = next(c for c in self.sock.commands if c.get("type") == "call.ready" and c.get("ready"))
+        self.assertIn("video", ready2)
+
+        self.ntg.external_frames.clear()
+        await self.media.queue.put(
+            {
+                "type": "track.added",
+                "callId": "gvid-seq-2",
+                "track": {"media": "video", "id": 601, "direction": "receive", "participantId": "p1", "active": True, "format": {"codec": "jpeg"}},
+            }
+        )
+        await self.media.queue.put(
+            {"type": "video.frame", "trackId": 601, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": _make_jpeg_bytes(160, 120)}
+        )
+        await self._wait_until(
+            lambda: any(f[1] == self.ntg_mod.StreamDevice.CAMERA for f in self.ntg.external_frames)
+        )
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+
+        self.ntg.emit_remote_source(999, self.ntg_mod.StreamDevice.CAMERA, self.ntg_mod.StreamStatus.ACTIVE)
+        await self._wait_until(
+            lambda: any(c.get("type") == "call.camera" and c.get("enabled") is True for c in self.sock.commands)
+        )
+        await self._wait_until(
+            lambda: any(s.get("type") == "track.start" and s.get("trackId") == 65537 for s in self.media.sent)
+        )
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-2"]["terminal"] = True
+
+        # 3) Reverse incoming Telegram VIDEO call from owner bridges a selected group /call picker as group video!
+        self.sock.commands.clear()
+        self.media = _FakeMediaSocket()
+        await self.b.on_tg_message(tg_event(-730, 83, "/call"))
+        gcard3 = self.b.bot.sent[-1]
+        pick3 = next(d for _, d in _callback_buttons(gcard3) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+        await self.b.on_bot_callback(_CallbackEvent(999, pick3, chat_id=-730, msg_id=gcard3.id))
+
+        proto = types.PhoneCallProtocol(
+            min_layer=92, max_layer=92, udp_p2p=True, udp_reflector=True, library_versions=["8.0.0"]
+        )
+        conn = types.PhoneConnectionWebrtc(
+            id=1, ip="149.154.167.91", ipv6="", port=32000, username="u", password="p", turn=True, stun=True
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallRequested(
+                    id=5901,
+                    access_hash=901,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_hash=b"\x55" * 32,
+                    protocol=proto,
+                    video=True,
+                )
+            )
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCall(
+                    id=5901,
+                    access_hash=901,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_or_b=b"\xee" * 256,
+                    key_fingerprint=987654321,
+                    protocol=proto,
+                    connections=[conn],
+                    start_date=1700000001,
+                    p2p_allowed=True,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.dial"
+                and c.get("callType") == "video"
+                and (c.get("target") or {}).get("kind") == "conference"
+                for c in self.sock.commands
+            )
+        )
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-3"]["terminal"] = True
+
+        # 4) Reverse incoming Telegram VIDEO call from owner also joins a live unjoined conference video invitation!
+        self.sock.commands.clear()
+        self.media = _FakeMediaSocket()
+        await self.b.handle_call_event(
+            {
+                "type": "conference.invitations",
+                "invitations": [
+                    {
+                        "invitationId": "inv-rev-vid",
+                        "revision": 1,
+                        "callType": "video",
+                        "groupId": "room1@chatroom",
+                        "callerId": "wxid_alice",
+                    }
+                ],
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        # Simulate ring missed/timed out while invitation stays live in WeChat
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallDiscarded(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    reason=types.PhoneCallDiscardReasonMissed(),
+                )
+            )
+        )
+        await self._wait_until(lambda: self.b._active_voip_call is None)
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallRequested(
+                    id=5902,
+                    access_hash=902,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_hash=b"\x66" * 32,
+                    protocol=proto,
+                    video=True,
+                )
+            )
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCall(
+                    id=5902,
+                    access_hash=902,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_or_b=b"\xee" * 256,
+                    key_fingerprint=987654321,
+                    protocol=proto,
+                    connections=[conn],
+                    start_date=1700000001,
+                    p2p_allowed=True,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.join"
+                and c.get("invitationId") == "inv-rev-vid"
+                and c.get("cameraEnabled") is True
+                for c in self.sock.commands
+            )
+        )
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-4"]["terminal"] = True
 
 
 class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
@@ -5247,6 +5865,224 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sess_dn._compute_rx_video_sync_delay_s(time.monotonic()), 0.0)
         finally:
             entry_dn["terminal"] = True
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            try:
+                await peer_ntg.stop(2)
+            except Exception:
+                pass
+            peer_ref = [peer_ntg]
+            peer_ntg = None
+            await asyncio.to_thread(peer_ref.clear)
+            if self.b._ntg is bridge_ntg:
+                ntg_ref = [bridge_ntg]
+                self.b._ntg = None
+                bridge_ntg = None
+                await asyncio.to_thread(ntg_ref.clear)
+
+    async def test_real_ntgcalls_group_video_mosaic_1up_2up_4up_and_back(self):
+        """Real ntgcalls 3.0.7 WebRTC P2P conference video: 1-up -> 2-up split -> 4-up 2x2 grid -> 1-up."""
+        import os
+
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("ntgcalls binary not installed")
+
+        p_bytes = bytes.fromhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+
+        self.b._calls_caps["conferenceVideo"] = True
+        self.b.cfg.bridge.voip_video_codec = "jpeg"
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480, "maxFps": 15},
+                        },
+                    ],
+                    "receiveTracks": [
+                        {"media": "video", "id": 701, "direction": "receive", "participantId": "p1", "active": True, "format": {"codec": "jpeg"}},
+                        {"media": "video", "id": 702, "direction": "receive", "participantId": "p2", "active": True, "format": {"codec": "jpeg"}},
+                        {"media": "video", "id": 703, "direction": "receive", "participantId": "p3", "active": True, "format": {"codec": "jpeg"}},
+                        {"media": "video", "id": 704, "direction": "receive", "participantId": "p4", "active": True, "format": {"codec": "jpeg"}},
+                    ],
+                },
+            ),
+        )
+
+        loop = asyncio.get_running_loop()
+        self.b._ntg_module_override = real_ntg
+        self.b._ntg = None
+        _, bridge_ntg = self.b._ensure_ntg()
+        peer_ntg = real_ntg.NTgCalls()
+        connected = asyncio.Event()
+        conn_tags: set[str] = set()
+        rx_cam_frames: list[tuple[bytes, int, int]] = []
+
+        bridge_ntg.on_signaling_data(
+            lambda uid, data, p=peer_ntg: loop.call_soon_threadsafe(p.send_signaling_data, 2, bytes(data))
+        )
+        peer_ntg.on_signaling_data(
+            lambda uid, data, b_ntg=bridge_ntg: loop.call_soon_threadsafe(b_ntg.send_signaling_data, 999, bytes(data))
+        )
+
+        def _note_conn(tag: str, st: object) -> None:
+            if "CONNECTED" in str(getattr(st, "state", st)).upper():
+                conn_tags.add(tag)
+                if len(conn_tags) >= 2:
+                    loop.call_soon_threadsafe(connected.set)
+
+        def _on_peer_frames(uid: int, mode: int, dev: int, frames: object) -> None:
+            if int(dev) != int(real_ntg.StreamDevice.CAMERA):
+                return
+            for f in frames:  # type: ignore[attr-defined]
+                fd = f.frame_data
+                rx_cam_frames.append((bytes(f.data), int(fd.width), int(fd.height)))
+
+        bridge_ntg.on_connection_change(lambda uid, st: _note_conn("bridge", st))
+        peer_ntg.on_connection_change(lambda uid, st: _note_conn("peer", st))
+        peer_ntg.on_frames(_on_peer_frames)
+
+        entry_c = self.b._new_call_entry(
+            "real-conf-grid-1",
+            kind="conference",
+            call_type="video",
+            caller_id="wxid_alice",
+            caller_name="Alice",
+            thread_id="room1@chatroom",
+            stage="connected",
+            revision=1,
+        )
+        entry_c.update(
+            claimed_by="voip",
+            answered_by_tg=True,
+            answered_by_voip=True,
+            participants=[
+                {"participantId": "p1", "contactId": "wxid_alice", "membership": "joined", "cameraEnabled": True},
+                {"participantId": "p2", "contactId": "wxid_bob", "membership": "joined", "cameraEnabled": True},
+                {"participantId": "p3", "contactId": "wxid_c", "membership": "joined", "cameraEnabled": True},
+                {"participantId": "p4", "contactId": "wxid_d", "membership": "joined", "cameraEnabled": True},
+            ],
+        )
+        ctx = {
+            "mode": "incoming_invite",
+            "user_id": 999,
+            "wx_call_id": "real-conf-grid-1",
+            "entry": entry_c,
+            "video": True,
+            "video_capable": True,
+            "accepted": True,
+            "tasks": set(),
+        }
+        self.b._active_voip_call = ctx
+
+        jpg_p1 = _make_jpeg_bytes(160, 120, color=(235, 235, 235))
+        jpg_p2 = _make_jpeg_bytes(160, 120, color=(45, 45, 45))
+        jpg_p3 = _make_jpeg_bytes(160, 120, color=(115, 115, 115))
+        jpg_p4 = _make_jpeg_bytes(160, 120, color=(175, 175, 175))
+
+        try:
+            await bridge_ntg.create_p2p_call(999)
+            await self.b._configure_ntg_call_streams(real_ntg, bridge_ntg, 999, is_video=True)
+            await peer_ntg.create_p2p_call(2)
+            p_mic = real_ntg.AudioDescription(real_ntg.MediaSource.EXTERNAL, 48000, 1, "external", True)
+            p_cam_play = real_ntg.VideoDescription(real_ntg.MediaSource.EXTERNAL, 0, 0, 0, "external", True)
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.CAPTURE, real_ntg.MediaDescription(p_mic, None, None, None)
+            )
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.PLAYBACK, real_ntg.MediaDescription(p_mic, None, p_cam_play, None)
+            )
+
+            ga_h = await bridge_ntg.init_exchange(999, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), None)
+            gb = await peer_ntg.init_exchange(2, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), ga_h)
+            auth = await bridge_ntg.exchange_keys(999, gb, 0)
+            await peer_ntg.exchange_keys(2, auth.g_a_or_b, auth.key_fingerprint)
+            vers = bridge_ntg.get_protocol().library_versions
+            await bridge_ntg.connect_p2p(999, [], vers, True, None)
+            await peer_ntg.connect_p2p(2, [], vers, True, None)
+            await asyncio.wait_for(connected.wait(), timeout=5.0)
+
+            self.b._start_voip_media_session(ctx, entry_c, "ot-rcg", True)
+            await self._wait_until(lambda: any(s.get("type") == "track.start" for s in self.media.sent))
+
+            # Phase 1: 1-up native 160x120 over real WebRTC
+            rx_cam_frames.clear()
+            for _ in range(3):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await asyncio.sleep(0.05)
+            await self._wait_until(lambda: any((w, h) == (160, 120) for _, w, h in rx_cam_frames), timeout=3.0)
+
+            # Phase 2: 2-up vertical split (480x640 under jpeg dims) over real WebRTC
+            rx_cam_frames.clear()
+            for _ in range(3):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await self.media.queue.put({"type": "video.frame", "trackId": 702, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p2})
+                await asyncio.sleep(0.07)
+            await self._wait_until(lambda: any(h > w and w >= 400 for _, w, h in rx_cam_frames), timeout=3.0)
+            raw2, rw2, rh2 = next((r, w, h) for r, w, h in reversed(rx_cam_frames) if h > w and w >= 400)
+            self.assertGreater(raw2[(rh2 // 4) * rw2 + (rw2 // 2)], 175)
+            self.assertLess(raw2[(rh2 * 3 // 4) * rw2 + (rw2 // 2)], 95)
+
+            # Phase 3: 4-up 2x2 mosaic over real WebRTC
+            rx_cam_frames.clear()
+            for _ in range(3):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await self.media.queue.put({"type": "video.frame", "trackId": 702, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p2})
+                await self.media.queue.put({"type": "video.frame", "trackId": 703, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p3})
+                await self.media.queue.put({"type": "video.frame", "trackId": 704, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p4})
+                await asyncio.sleep(0.08)
+            await self._wait_until(lambda: len(rx_cam_frames) >= 2, timeout=3.0)
+            raw4, rw4, rh4 = rx_cam_frames[-1]
+            q_tl = raw4[(rh4 // 4) * rw4 + (rw4 // 4)]
+            q_tr = raw4[(rh4 // 4) * rw4 + (rw4 * 3 // 4)]
+            q_bl = raw4[(rh4 * 3 // 4) * rw4 + (rw4 // 4)]
+            q_br = raw4[(rh4 * 3 // 4) * rw4 + (rw4 * 3 // 4)]
+            self.assertGreater(q_tl, 175)
+            self.assertLess(q_tr, 95)
+            self.assertTrue(80 <= q_bl <= 150, f"unexpected q_bl={q_bl}")
+            self.assertTrue(135 <= q_br <= 215, f"unexpected q_br={q_br}")
+
+            # Phase 4: p2..p4 disable cameras -> snaps back to 160x120 1-up over real WebRTC!
+            rx_cam_frames.clear()
+            for pid in ("p2", "p3", "p4"):
+                await self.b.handle_call_event(
+                    {"type": "call.control", "callId": "real-conf-grid-1", "participantId": pid, "control": {"kind": "camera", "enabled": False}}
+                )
+            for _ in range(2):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await asyncio.sleep(0.05)
+            await self._wait_until(lambda: any((w, h) == (160, 120) for _, w, h in rx_cam_frames), timeout=3.0)
+        finally:
+            entry_c["terminal"] = True
             await self.b._teardown_active_voip_call(discard_tg=False)
             try:
                 await peer_ntg.stop(2)

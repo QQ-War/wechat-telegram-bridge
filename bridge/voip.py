@@ -792,7 +792,7 @@ class VoipMixin:
         if not self._voip_authorized or self.voip_me is None:
             return (
                 "📞 <b>原生 Telegram VoIP 话务桥接（未绑定小号）</b>\n\n"
-                "登录<b>第二个 Telegram 用户账号</b>作为「话务桥接小号」后，微信 1v1 语音、群语音与 1v1 视频来电将直接发起系统级 "
+                "登录<b>第二个 Telegram 用户账号</b>作为「话务桥接小号」后，微信 1v1 语音、群语音、1v1 视频与群视频来电将直接发起系统级 "
                 "Telegram 原生呼叫（支持 <b>iOS CallKit / Android 锁屏全屏响铃、蓝牙耳机接听、贴耳息屏与原生画中画悬浮窗</b>）。\n\n"
                 "• <b>💬 验证码登录（单台手机推荐）</b>：点按数字按钮输入小号收到的验证码，不发聊天文字防泄露作废。\n"
                 "• <b>📷 扫码登录</b>：直接用已登录小号的手机 Telegram 扫码。",
@@ -810,15 +810,15 @@ class VoipMixin:
             _VOIP_H264_QUALITY_TIERS["720p"],
         )[3]
         vcodec_label = {
-            "h264": h264_label,
-            "jpeg": "标清 MJPEG（640×480@15fps）",
+            "h264": f"{h264_label}；群视频 640×480@15fps 宫格",
+            "jpeg": "标清 MJPEG（640×480@15fps，含群视频宫格）",
             "off": "已关闭（视频走 Mini App）",
         }[vcodec]
         enabled = self.voip_enabled
         if self._voip_owner_peer is None:
             state_line = "🟡 <b>待激活呼叫通道</b>（请用你的主号给该小号发任意一条私聊消息）"
         elif enabled:
-            state_line = "🟢 <b>已就绪</b>（1v1 语音 / 群语音混音 / 1v1 视频）"
+            state_line = "🟢 <b>已就绪</b>（1v1 语音 / 群语音混音 / 1v1 与群视频）"
         else:
             state_line = "⏸ <b>已暂停</b>（来电仅推送聊天卡片）"
 
@@ -826,7 +826,7 @@ class VoipMixin:
             "📞 <b>原生 Telegram VoIP 话务桥接</b>\n",
             f"话务小号：<b>{name}</b>{handle} · <code>{uid}</code>",
             f"当前状态：{state_line}",
-            f"1v1 视频：{vcodec_label}",
+            f"原生视频：{vcodec_label}",
             "\n💡 <i>提醒：建议在主号「设置 → 隐私与安全 → 通话」中将话务小号加入「总是允许 (Always Allow)」。</i>",
         ]
         rows: list[list] = []
@@ -1800,6 +1800,9 @@ class VoipMixin:
     def voip_can_video_1v1(self) -> bool:
         return self._effective_voip_video_codec() != "off" and bool(self._calls_caps.get("directVideo"))
 
+    def voip_can_video_conf(self) -> bool:
+        return self._effective_voip_video_codec() != "off" and bool(self._calls_caps.get("conferenceVideo"))
+
     def voip_can_answer(self, entry: dict) -> bool:
         if entry.get("kind") != "direct" or not self._calls_caps.get("directAudio"):
             return False
@@ -1810,15 +1813,18 @@ class VoipMixin:
         return True
 
     def voip_can_join(self, inv: dict) -> bool:
-        if inv.get("call_type") == "video":
+        if not (self._calls_caps.get("conferenceJoin") and self._calls_caps.get("conferenceAudio")):
             return False
-        return bool(self._calls_caps.get("conferenceJoin") and self._calls_caps.get("conferenceAudio"))
+        if inv.get("call_type") == "video":
+            if self.cfg.bridge.voip_video_codec == "off":
+                return False
+            return bool(self._calls_caps.get("conferenceVideo"))
+        return True
 
     def voip_can_dial(self, conference: bool = False, *, video: bool = False) -> bool:
         if conference:
-            if video:
-                return False
-            return bool(self._calls_caps.get("conferenceCreate") and self._calls_caps.get("conferenceAudio"))
+            ok = bool(self._calls_caps.get("conferenceCreate") and self._calls_caps.get("conferenceAudio"))
+            return ok and (not video or self.voip_can_video_conf())
         ok = bool(self._calls_caps.get("directAudio"))
         return ok and (not video or self.voip_can_video_1v1())
 
@@ -1832,7 +1838,7 @@ class VoipMixin:
             and bool(self._calls_caps.get("conferenceInvite"))
         )
 
-    def _voip_ready_video_caps(self) -> dict:
+    def _voip_ready_video_caps(self, *, conference: bool = False) -> dict:
         eff = self._effective_voip_video_codec()
         hc = self._calls_video_caps or {}
 
@@ -1843,10 +1849,13 @@ class VoipMixin:
                 return default
 
         if eff == "h264":
-            long_cap, short_cap, fps_cap, _ = _VOIP_H264_QUALITY_TIERS.get(
-                getattr(self.cfg.bridge, "voip_video_quality", "720p"),
-                _VOIP_H264_QUALITY_TIERS["720p"],
-            )
+            if conference:
+                long_cap, short_cap, fps_cap = 640, 480, 15
+            else:
+                long_cap, short_cap, fps_cap, _ = _VOIP_H264_QUALITY_TIERS.get(
+                    getattr(self.cfg.bridge, "voip_video_quality", "720p"),
+                    _VOIP_H264_QUALITY_TIERS["720p"],
+                )
             send_codecs = ["h264", "jpeg"]
             rx_codecs = (
                 ["h265", "h264", "jpeg"]
@@ -1888,21 +1897,31 @@ class VoipMixin:
         return 480, 640, 15
 
     async def _configure_ntg_call_streams(
-        self, ntg_mod: Any, ntg: Any, uid: int, *, is_video: bool
+        self,
+        ntg_mod: Any,
+        ntg: Any,
+        uid: int,
+        *,
+        is_video: bool,
+        allow_video_upgrade: bool = False,
     ) -> tuple[int, int, int]:
         afmt = getattr(self, "_calls_audio_format", None) or {}
         rate = int(afmt.get("sampleRate") or 16000)
         mic_cap = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
         mic_play = ntg_mod.AudioDescription(ntg_mod.MediaSource.EXTERNAL, rate, 1, "external", True)
         vw, vh, vfps = self._voip_ntg_video_dims()
-        if is_video:
-            cam_cap = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
-            # Use 0x0 auto-resolution on PLAYBACK.camera so ntgcalls VideoReceiver preserves the remote WebRTC
-            # frame's native (width, height) instead of squashing landscape mobile buffers into portrait vw x vh.
-            cam_play = ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, 0, 0, 0, "external", True)
-        else:
-            cam_cap = None
-            cam_play = None
+        cam_cap = (
+            ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, vw, vh, vfps, "external", True)
+            if is_video
+            else None
+        )
+        # Use 0x0 auto-resolution on PLAYBACK.camera so ntgcalls VideoReceiver preserves the remote WebRTC
+        # frame's native (width, height) instead of squashing landscape mobile buffers into portrait vw x vh.
+        cam_play = (
+            ntg_mod.VideoDescription(ntg_mod.MediaSource.EXTERNAL, 0, 0, 0, "external", True)
+            if (is_video or allow_video_upgrade)
+            else None
+        )
         await ntg.set_stream_sources(
             uid,
             ntg_mod.StreamMode.CAPTURE,
@@ -1975,22 +1994,28 @@ class VoipMixin:
             or not self.voip_can_join(inv)
         ):
             return
+        video_capable = self.voip_can_video_conf()
+        is_video = inv.get("call_type") == "video" and video_capable
         ctx: dict[str, Any] = {
             "mode": "incoming_invite",
             "user_id": int(self.owner_id),
             "invitation_id": inv["invitation_id"],
             "invite": inv,
-            "video": False,
+            "video": is_video,
+            "video_capable": video_capable,
             "accepted": False,
             "started_at": time.monotonic(),
             "tasks": set(),
         }
         self._active_voip_call = ctx
+        icon = "📹" if is_video else "📞"
+        default_gname = "微信群视频" if is_video else "微信群通话"
+        last_suffix = "发起视频" if is_video else "发起"
         t = self._spawn_bg(
             self._ring_owner_for_ctx(
                 ctx,
-                first_name=f"📞 {inv.get('group_name') or '微信群通话'}",
-                last_name=f"{inv.get('caller_name') or '群成员'} 发起",
+                first_name=f"{icon} {inv.get('group_name') or default_gname}",
+                last_name=f"{inv.get('caller_name') or '群成员'} {last_suffix}",
             )
         )
         ctx["tasks"].add(t)
@@ -2002,7 +2027,7 @@ class VoipMixin:
         if self._active_voip_call is not None:
             raise VoipCallError("当前已有正在进行的原生通话，请挂断后再试")
         conf = req.get("kind") == "conference"
-        is_video = bool(video) and not conf
+        is_video = bool(video)
         if not self.voip_can_dial(conf, video=is_video):
             raise VoipCallError("当前 agent-wechat 或编码环境不支持该呼叫类型")
         if conf:
@@ -2012,12 +2037,14 @@ class VoipMixin:
             if len(selected) > VOIP_MAX_INVITEES:
                 raise VoipCallError(f"一次最多邀请 {VOIP_MAX_INVITEES} 人")
 
+        video_capable = is_video or (conf and self.voip_can_video_conf())
         ctx: dict[str, Any] = {
             "mode": "outgoing_dial",
             "user_id": int(self.owner_id),
             "dial_id": req["dial_id"],
             "dial_req": req,
             "video": is_video,
+            "video_capable": video_capable,
             "accepted": False,
             "started_at": time.monotonic(),
             "tasks": set(),
@@ -2028,11 +2055,12 @@ class VoipMixin:
         req["voip_callback_ringing"] = True
         req["call_type"] = "video" if is_video else "voice"
         req["status_text"] = "🔔 正在回拨你的 Telegram，接听后立即拨出…"
+        icon = "📹" if is_video else "📞"
         t = self._spawn_bg(
             self._ring_owner_for_ctx(
                 ctx,
-                first_name=f"📞 呼叫 {req.get('name') or req.get('contact_id') or ''}",
-                last_name="微信呼出",
+                first_name=f"{icon} 呼叫 {req.get('name') or req.get('contact_id') or ''}",
+                last_name="微信群视频呼出" if (conf and is_video) else "微信呼出",
             )
         )
         ctx["tasks"].add(t)
@@ -2060,6 +2088,7 @@ class VoipMixin:
     async def _ring_owner_for_ctx(self, ctx: dict[str, Any], *, first_name: str, last_name: str) -> None:
         uid = int(ctx["user_id"])
         is_video = bool(ctx.get("video"))
+        allow_video_upgrade = bool(ctx.get("video_capable"))
         created_ntg = False
         self._cancel_voip_restore_task()
         try:
@@ -2072,7 +2101,9 @@ class VoipMixin:
             ntg_mod, ntg = self._ensure_ntg()
             await ntg.create_p2p_call(uid)
             created_ntg = True
-            vw, vh, vfps = await self._configure_ntg_call_streams(ntg_mod, ntg, uid, is_video=is_video)
+            vw, vh, vfps = await self._configure_ntg_call_streams(
+                ntg_mod, ntg, uid, is_video=is_video, allow_video_upgrade=allow_video_upgrade
+            )
             ctx["tg_video_dims"] = (vw, vh, vfps)
             dh_cfg = await self._get_voip_dh_config(ntg_mod)
             g_a_hash = await ntg.init_exchange(uid, dh_cfg, None)
@@ -2171,7 +2202,11 @@ class VoipMixin:
     async def _claim_wechat_for_voip_ctx(self, ctx: dict[str, Any]) -> tuple[dict, str, bool]:
         mode = ctx.get("mode")
         is_video = bool(ctx.get("video"))
-        ready_video = self._voip_ready_video_caps() if is_video else None
+        is_conf = mode == "incoming_invite" or (
+            mode == "outgoing_dial" and (ctx.get("dial_req") or {}).get("kind") == "conference"
+        )
+        video_capable = bool(is_video or (is_conf and ctx.get("video_capable")))
+        ready_video = self._voip_ready_video_caps(conference=is_conf) if video_capable else None
 
         if mode == "incoming_offer":
             entry: dict = ctx["entry"]
@@ -2269,7 +2304,7 @@ class VoipMixin:
             try:
                 readied = True
                 ctx["wx_readied"] = True
-                res = await self._voip_wx_ready({"kind": "outgoing"})
+                res = await self._voip_wx_ready({"kind": "outgoing"}, video=ready_video)
                 if res.get("status") == "error":
                     readied = False
                     ctx["wx_readied"] = False
@@ -2279,7 +2314,7 @@ class VoipMixin:
                         "type": "call.join",
                         "invitationId": inv["invitation_id"],
                         "invitationRevision": inv.get("revision", 0),
-                        "cameraEnabled": False,
+                        "cameraEnabled": is_video,
                     }
                 )
                 if res.get("status") not in ("accepted", "replayed") or not res.get("callId"):
@@ -2291,7 +2326,7 @@ class VoipMixin:
                 entry = self._new_call_entry(
                     call_id,
                     kind="conference",
-                    call_type="voice",
+                    call_type="video" if (is_video or inv.get("call_type") == "video") else "voice",
                     caller_id=inv.get("caller_id") or "",
                     caller_name=inv.get("caller_name") or "",
                     thread_id=inv.get("group_id") or "",
@@ -2413,6 +2448,7 @@ class VoipMixin:
             ntg_mod=ntg_mod,
             ntg=ntg,
             is_video=bool(ctx.get("video")),
+            video_capable=bool(ctx.get("video_capable")),
             video_codec=self._effective_voip_video_codec(),
             tg_video_width=vw,
             tg_video_height=vh,
@@ -2668,7 +2704,7 @@ class VoipMixin:
             if (
                 (not inv.get("live") and not inv.get("joined_call"))
                 or inv.get("claimed_by") == "webapp"
-                or inv.get("call_type") == "video"
+                or (not inv.get("joined_call") and not self.voip_can_join(inv))
             ):
                 await self._teardown_active_voip_call(discard_tg=True, reason="hangup")
 
@@ -2680,7 +2716,7 @@ class VoipMixin:
     async def on_wx_remote_camera_changed_voip(self, entry: dict) -> None:
         sess = self._voip_sessions.get(entry["call_id"])
         if sess is not None and not sess.closed:
-            await sess.sync_remote_camera_capture(entry.get("remote_camera") is not False)
+            await sess.on_remote_camera_or_participants_changed()
 
     # ------------------------------------------------------------------ Reverse incoming Telegram -> VoIP call
     def _find_reverse_tg_target(self) -> tuple[str, dict] | None:
@@ -2695,6 +2731,15 @@ class VoipMixin:
                 and self.voip_can_answer(entry)
             ):
                 return "incoming_offer", entry
+        for inv in reversed(list(self._conf_invites.values())):
+            if (
+                inv.get("live")
+                and not inv.get("joined_call")
+                and inv.get("claimed_by") is None
+                and not inv.get("joining")
+                and self.voip_can_join(inv)
+            ):
+                return "incoming_invite", inv
         for req in reversed(list(self._dial_requests.values())):
             if (
                 req.get("live")
@@ -2705,7 +2750,7 @@ class VoipMixin:
                 conf = req.get("kind") == "conference"
                 if conf and not req.get("selected"):
                     continue
-                if self.voip_can_dial(conf):
+                if self.voip_can_dial(conf, video=False) or self.voip_can_dial(conf, video=True):
                     return "outgoing_dial", req
         return None
 
@@ -2725,11 +2770,18 @@ class VoipMixin:
         pcall_video = bool(getattr(pcall, "video", False))
         if tmode == "incoming_offer":
             is_video = pcall_video and target_obj.get("call_type") == "video" and self.voip_can_video_1v1()
+            video_capable = is_video
             target_obj["claimed_by"] = "voip"
             target_obj["answering"] = True
+        elif tmode == "incoming_invite":
+            video_capable = self.voip_can_video_conf()
+            is_video = pcall_video and video_capable
+            target_obj["claimed_by"] = "voip"
+            target_obj["joining"] = True
         else:
             conf = target_obj.get("kind") == "conference"
-            is_video = pcall_video and not conf and self.voip_can_dial(False, video=True)
+            is_video = pcall_video and self.voip_can_dial(conf, video=True)
+            video_capable = is_video or (conf and self.voip_can_video_conf())
             target_obj["claimed_by"] = "voip"
             target_obj["dialing"] = True
             target_obj["call_type"] = "video" if is_video else "voice"
@@ -2743,6 +2795,7 @@ class VoipMixin:
             "tg_call_id": pcall.id,
             "tg_access_hash": pcall.access_hash,
             "video": is_video,
+            "video_capable": video_capable,
             "accepted": False,
             "p2p_connected": False,
             "started_at": time.monotonic(),
@@ -2752,6 +2805,10 @@ class VoipMixin:
             ctx["entry"] = target_obj
             ctx["wx_call_id"] = target_obj["call_id"]
             ctx["owns_entry_claim"] = True
+        elif tmode == "incoming_invite":
+            ctx["invite"] = target_obj
+            ctx["invitation_id"] = target_obj["invitation_id"]
+            ctx["owns_inv_claim"] = True
         else:
             ctx["dial_req"] = target_obj
             ctx["dial_id"] = target_obj["dial_id"]
@@ -2763,7 +2820,9 @@ class VoipMixin:
             ntg_mod, ntg = self._ensure_ntg()
             await self.voip_user(functions.phone.ReceivedCallRequest(peer=peer))
             await ntg.create_p2p_call(uid)
-            vw, vh, vfps = await self._configure_ntg_call_streams(ntg_mod, ntg, uid, is_video=is_video)
+            vw, vh, vfps = await self._configure_ntg_call_streams(
+                ntg_mod, ntg, uid, is_video=is_video, allow_video_upgrade=video_capable
+            )
             ctx["tg_video_dims"] = (vw, vh, vfps)
             dh_cfg = await self._get_voip_dh_config(ntg_mod)
             g_b = await ntg.init_exchange(uid, dh_cfg, bytes(pcall.g_a_hash))
@@ -2775,6 +2834,9 @@ class VoipMixin:
             log.warning("Could not accept reverse Telegram VoIP call: %s", e)
             if tmode == "incoming_offer":
                 target_obj["answering"] = False
+                target_obj["claimed_by"] = None
+            elif tmode == "incoming_invite":
+                target_obj["joining"] = False
                 target_obj["claimed_by"] = None
             else:
                 target_obj["dialing"] = False

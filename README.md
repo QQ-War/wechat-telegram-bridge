@@ -305,7 +305,7 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 - **麦克风与摄像头**：首次接听/拨打需授权权限；若个别客户端内置 WebView 不支持采集，页面会提示「在浏览器中打开」；摄像头未授权时自动降级为仅语音。
 - **防回声与断线恢复**：建议佩戴耳机并保持页面在前台；若误关页面，**20 秒内**点消息卡片上的「🎧 通话界面」即可无缝恢复，超时则自动挂断。
 - **协议与时长**：支持 Calls Protocol v3 / v4 自动协商（视频需 `agent-wechat >= 3.0.0`，v4 需 `>= 3.8.0` 支持切镜头与拥塞清队）；单聊与群发起呼叫时自动播放 Soft Ripple 去电回铃音（接通、首位成员入会或取消挂断即时静音）；单聊来电可接听 58 秒、群邀请 45 秒、主叫 60 秒无应答自动取消（`>= 4.0.0`）；受上游限制单次通话最长 20 分钟。
-- **原生 P2P VoIP 息屏接听（`/voip`）**：在配置 `TG_API_ID` / `TG_API_HASH` 后，可在机器人私聊发 `/voip` 登录第二个 Telegram 用户账号作为「话务桥接小号」（内置 `ntgcalls` WebRTC 引擎），解锁 **iOS CallKit / Android 锁屏全屏响铃、蓝牙耳机/车载按键直接接听、贴耳息屏以及 1v1 视频原生画中画悬浮窗**（覆盖 1v1 语音、微信群语音实时混音与 1v1 视频；主号隐私设置 `Calls` 建议将小号加入 `Always Allow`）。
+- **原生 P2P VoIP 息屏接听（`/voip`）**：在配置 `TG_API_ID` / `TG_API_HASH` 后，可在机器人私聊发 `/voip` 登录第二个 Telegram 用户账号作为「话务桥接小号」（内置 `ntgcalls` WebRTC 引擎），解锁 **iOS CallKit / Android 锁屏全屏响铃、蓝牙耳机/车载按键直接接听、贴耳息屏以及 1v1 与群视频原生画中画悬浮窗**（覆盖 1v1 语音、微信群语音实时混音、1v1 视频及最多 4 路自适应宫格同屏的原生群视频；主号隐私设置 `Calls` 建议将小号加入 `Always Allow`）。
 - **群管理权限说明**：按仓库 `compose.yaml` 部署时自动使用 daemon owner 令牌，自带完整 `admin` 权限，无需额外配置。
 </details>
 
@@ -444,8 +444,8 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `WEB_APP_LISTEN` | `127.0.0.1:8780` | Mini App 网页服务本机监听地址（兼容 `CALL_WEB_LISTEN`） |
 | `CALL_HEVC_RECEIVE` | `false` | 微信视频通话中开放 H.265/HEVC 直通接收（支持 WebCodecs HEVC 解码的非 iOS/Safari 浏览器可免转码直通最高 1080p，降低 VPS CPU 占用） |
 | `VOIP_CALLS` | `true` | 是否在已登录 `/voip` 话务小号时启用原生 Telegram P2P VoIP 呼叫 |
-| `VOIP_VIDEO_CODEC` | `h264` | 1v1 原生视频编码（`h264` 无 `libx264` 时自动回退 `jpeg`；或 `jpeg` / `off`） |
-| `VOIP_VIDEO_QUALITY` | `720p` | 1v1 原生 H.264 视频分辨率档位（`480p` @15fps / `720p` @20fps 默认 / `1080p` @24fps 高清，需 CPU 充裕且 `agent-wechat >= 4.12.1`） |
+| `VOIP_VIDEO_CODEC` | `h264` | 原生 1v1 / 群视频编码（`h264` 无 `libx264` 时自动回退 `jpeg`；或 `jpeg` / `off`） |
+| `VOIP_VIDEO_QUALITY` | `720p` | 1v1 原生 H.264 视频分辨率档位（`480p` @15fps / `720p` @20fps 默认 / `1080p` @24fps 高清，需 CPU 充裕且 `agent-wechat >= 4.12.1`；群视频遵循微信会议上限自动协商 `640×480` @15fps 并支持 1～4 人自适应宫格同屏） |
 | `VOIP_DYNAMIC_NAME` | `true` | 呼叫前动态将话务小号显示名称设为当前微信来电人/群名（内置防 FloodWait 限流） |
 | `VOIP_RESTORE_NAME` | `true` | 通话结束后自动将话务小号显示名称恢复为原昵称（若距上次改名不足 20 秒冷却期则空闲后延迟恢复） |
 | `ARTICLE_PROXY` | 空 | 仅用于小红书抓取及抖音/B 站短链解析的独立代理（与 `TG_PROXY` 独立） |

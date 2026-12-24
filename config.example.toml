@@ -69,9 +69,9 @@ call_notifications = true
 #   开启后，支持 WebCodecs HEVC 硬件解码的浏览器（非 iOS/Safari）可直接接收微信 HEVC 视频流免服务端转码
 call_hevc_receive = false
 # 原生 Telegram P2P VoIP 话务桥接（需配置 api_id / api_hash，并在机器人私聊发送 /voip 登录第二个 Telegram 话务小号）：
-#   voip_calls          是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音与 1v1 原生视频）
-#   voip_video_codec    1v1 原生视频编码："h264"（默认，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
-#   voip_video_quality  H.264 视频分辨率档位（环境变量 VOIP_VIDEO_QUALITY）："480p"（15fps）、"720p"（默认，20fps，适合 1~2 核 VPS）或 "1080p"（24fps，适合 2~4 核及以上服务器）
+#   voip_calls          是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音、1v1 视频与原生群视频宫格）
+#   voip_video_codec    原生 1v1 / 群视频编码："h264"（默认，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
+#   voip_video_quality  1v1 H.264 视频分辨率档位（环境变量 VOIP_VIDEO_QUALITY）："480p"（15fps）、"720p"（默认，20fps，适合 1~2 核 VPS）或 "1080p"（24fps，适合 2~4 核及以上服务器；群视频遵循微信会议上限自动协商 640x480@15fps）
 #   voip_dynamic_name   呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（环境变量 VOIP_DYNAMIC_NAME，内置防 FloodWait 限流）
 #   voip_restore_name   通话结束后是否自动将话务小号昵称改回原昵称（环境变量 VOIP_RESTORE_NAME，不足 20 秒冷却期时自动延迟恢复）
 voip_calls = true
