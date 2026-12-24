@@ -1321,11 +1321,25 @@ class FFmpegVideoDecoder:
         arrival_at = time.monotonic()
         inter_coded = kind in (WXCM_KIND_H264, WXCM_KIND_H265)
         is_kf = bool(flags & 0x01)
-        if kind != self._accepted_kind:
+        prev_kind = self._accepted_kind
+        if kind != prev_kind:
             self._accepted_kind = kind
             if inter_coded:
                 self._seen_kf = False
                 self._need_kf = False
+            if prev_kind is not None:
+                kept: list[tuple[int, int, bytes, int, float] | None] = []
+                while not self._queue.empty():
+                    try:
+                        queued = self._queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    if queued is None or queued[0] == kind:
+                        kept.append(queued)
+                for queued in kept:
+                    self._queue.put_nowait(queued)
+                if self._proc is not None and self._cur_kind != kind:
+                    await self._stop_proc()
 
         if inter_coded:
             cfg_nalus, has_vcl = _extract_annexb_config_and_vcl(kind, payload)
@@ -1427,6 +1441,8 @@ class FFmpegVideoDecoder:
                 if item is None:
                     break
                 kind, flags, payload, wx_ts_us, arr_at = item
+                if self._accepted_kind is not None and kind != self._accepted_kind:
+                    continue
                 if kind == WXCM_KIND_JPEG:
                     if self._proc is not None:
                         await self._stop_proc()
@@ -1477,6 +1493,9 @@ class FFmpegVideoDecoder:
                 proc = await self._ensure_proc(kind, dec_w, dec_h, pad_canvas=pad_canvas)
                 if proc is None or proc.stdin is None:
                     continue
+                if self._accepted_kind is not None and kind != self._accepted_kind:
+                    await self._stop_proc()
+                    continue
                 if kind in (WXCM_KIND_H264, WXCM_KIND_H265) and self._primed_frames >= 1:
                     earliest = self._last_stdin_write_at + _DECODER_BURST_AU_GAP_SECONDS
                     if self._primed_frames == 1:
@@ -1484,7 +1503,13 @@ class FFmpegVideoDecoder:
                     wait_s = earliest - time.monotonic()
                     if wait_s > 0:
                         await asyncio.sleep(wait_s)
-                        if self._closed or self._proc is not proc or proc.stdin is None or proc.returncode is not None:
+                        if (
+                            self._closed
+                            or (self._accepted_kind is not None and kind != self._accepted_kind)
+                            or self._proc is not proc
+                            or proc.stdin is None
+                            or proc.returncode is not None
+                        ):
                             continue
                 if self._primed_frames == 0 and pkt_cfg is None and (cached_cfg := self._cached_config.get(kind)):
                     payload = cached_cfg + payload
@@ -1529,6 +1554,10 @@ class FFmpegVideoDecoder:
         try:
             while not self._closed:
                 raw = await proc.stdout.readexactly(frame_bytes)
+                if self._closed or self._proc is not proc or (
+                    self._accepted_kind is not None and self._cur_kind != self._accepted_kind
+                ):
+                    break
                 frame_rot, wx_ts_us, arr_at = self._rot_queue.popleft() if self._rot_queue else self._cur_meta
                 self.last_frame_timing = (wx_ts_us, arr_at)
                 await self.on_frame(raw, width, height, frame_rot)

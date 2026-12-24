@@ -3763,37 +3763,40 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             on_packet=lambda k, fl, p: self._append_async(h264_pkts, (k, fl, p)),
             ffmpeg_path=ffmpeg,
         )
-        dec_frames: list[int] = []
+        dec_frames: list[tuple[int, int]] = []
         dec = FFmpegVideoDecoder(
             out_width=160,
-            out_height=120,
-            on_frame=lambda raw, w, h, r: self._append_async(dec_frames, len(raw)),
+            out_height=160,
+            on_frame=lambda raw, w, h, r: self._append_async(dec_frames, (w, h)),
             ffmpeg_path=ffmpeg,
         )
         try:
             src = _make_i420_quadrant_frame(160, 120)
-            for _ in range(3):
+            for _ in range(4):
                 await enc.push_i420(src, 160, 120, 0)
                 await asyncio.sleep(0.05)
             for _ in range(40):
-                if h264_pkts:
+                if len(h264_pkts) >= 3:
                     break
                 await asyncio.sleep(0.03)
-            self.assertTrue(h264_pkts)
-            await dec.push_packet(h264_pkts[0][0], h264_pkts[0][1], h264_pkts[0][2])
+            self.assertGreaterEqual(len(h264_pkts), 3)
+            for hk, hfl, hp in h264_pkts:
+                await dec.push_packet(hk, hfl, hp)
             for _ in range(40):
                 if dec._proc is not None:
                     break
                 await asyncio.sleep(0.02)
             self.assertIsNotNone(dec._proc)
 
-            # Switching to JPEG stops the FFmpeg child process immediately
-            await dec.push_packet(WXCM_KIND_JPEG, 0, _make_jpeg_bytes(160, 120))
+            # Switching to JPEG stops the FFmpeg child process immediately and discards stale queued H.264 packets
+            prev_count = len(dec_frames)
+            await dec.push_packet(WXCM_KIND_JPEG, 0, _make_jpeg_bytes(120, 160))
             for _ in range(40):
-                if dec._proc is None and len(dec_frames) >= 1:
+                if dec._proc is None and len(dec_frames) > prev_count:
                     break
                 await asyncio.sleep(0.02)
             self.assertIsNone(dec._proc)
+            self.assertEqual(dec_frames[-1], (120, 160))
         finally:
             await enc.close()
             await dec.close()
