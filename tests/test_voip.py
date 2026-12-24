@@ -2076,7 +2076,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             )
             await self._wait_until(lambda: (bw._active_voip_call or {}).get("tg_call_id") is not None)
             card1 = bw.bot.sent[-1]
-            self.assertEqual(len(_button_urls(card1)), 1)
+            self.assertEqual(len(_button_urls(card1)), 0)
             entry1 = bw._active_calls["co-1"]
             await bw.web_app.answer(entry1, None)
             self.assertEqual(entry1.get("claimed_by"), "webapp")
@@ -2146,6 +2146,161 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(bw._active_voip_call["wx_call_id"], "co-2")
             self.assertIn("Bob", bw.bot.sent[-1].text)
+        finally:
+            await bw.close()
+            bw.store.db.close()
+
+    async def test_voip_ready_hides_webapp_buttons_on_dial_and_incoming_and_restores_when_paused(self):
+        voip_c, ntg_mod, ntg, bw = await self._make_bridge(web_app_url="http://127.0.0.1/wxcall")
+        try:
+            self.assertTrue(bw.voip_ready)
+            self.assertIsNotNone(bw.web_app)
+            bw.store.link("wxid_alice", -701, "Alice")
+            bw.store.link("room1@chatroom", -702, "Project Team")
+
+            # 1) 1v1 /call -> only native voice/video buttons + cancel, no web URL buttons
+            await bw.on_tg_message(tg_event(-701, 10, "/call"))
+            dial_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(dial_card), [])
+            self.assertEqual(
+                [label for label, _ in _callback_buttons(dial_card)],
+                ["📞 原生语音呼叫", "📹 原生视频呼叫", "✖️ 取消"],
+            )
+            self.assertIn("话务小号", dial_card.text)
+            self.assertNotIn("通话页面", dial_card.text)
+
+            # 2) Group /call after selecting a member -> only native group voice button, no web URL buttons
+            await bw.on_tg_message(tg_event(-702, 11, "/call"))
+            gcard = bw.bot.sent[-1]
+            pick_t0 = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+            await bw.on_bot_callback(_CallbackEvent(999, pick_t0, chat_id=-702, msg_id=gcard.id))
+            self.assertEqual(_button_urls(gcard), [])
+            glabels = [label for label, _ in _callback_buttons(gcard)]
+            self.assertIn("📞 原生群语音呼叫（1 人）", glabels)
+
+            # 3) Incoming 1v1 voice & video offers -> no buttons at all (native call handles answer/decline)
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "nv-in-voice",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            voice_in_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(voice_in_card), [])
+            self.assertEqual(_callback_buttons(voice_in_card), [])
+            await bw.handle_call_event(
+                {
+                    "type": "call.state",
+                    "call": {
+                        "callId": "nv-in-voice",
+                        "revision": 2,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "direction": "incoming",
+                        "state": "ended",
+                    },
+                }
+            )
+            await self._wait_until(lambda: bw._active_voip_call is None)
+
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "nv-in-video",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "video",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            video_in_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(video_in_card), [])
+            self.assertEqual(_callback_buttons(video_in_card), [])
+            await bw.handle_call_event(
+                {
+                    "type": "call.state",
+                    "call": {
+                        "callId": "nv-in-video",
+                        "revision": 2,
+                        "kind": "direct",
+                        "callType": "video",
+                        "direction": "incoming",
+                        "state": "ended",
+                    },
+                }
+            )
+            await self._wait_until(lambda: bw._active_voip_call is None)
+
+            # 4) Group call invitation -> no web URL join button when VoIP is ready
+            await bw.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-nv-1",
+                            "revision": 1,
+                            "callType": "voice",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+            inv_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(inv_card), [])
+            await bw.handle_call_event({"type": "conference.invitations", "invitations": []})
+            await self._wait_until(lambda: bw._active_voip_call is None)
+
+            # 5) Pausing VoIP (voip_ready=False) restores web buttons for dial, incoming, and group invite
+            bw.store.set("voip_enabled", "0")
+            self.assertFalse(bw.voip_ready)
+
+            await bw.on_tg_message(tg_event(-701, 12, "/call"))
+            dial_web = bw.bot.sent[-1]
+            self.assertEqual(len(_button_urls(dial_web)), 2)
+            self.assertEqual([label for label, _ in _callback_buttons(dial_web)], ["✖️ 取消"])
+            self.assertIn("通话页面", dial_web.text)
+
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "web-in-voice",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            web_in_card = bw.bot.sent[-1]
+            self.assertEqual(len(_button_urls(web_in_card)), 1)
+            self.assertEqual([label for label, _ in _callback_buttons(web_in_card)], ["📵 拒接"])
+
+            await bw.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-web-1",
+                            "revision": 1,
+                            "callType": "voice",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+            inv_web_card = bw.bot.sent[-1]
+            self.assertEqual(len(_button_urls(inv_web_card)), 1)
         finally:
             await bw.close()
             bw.store.db.close()
