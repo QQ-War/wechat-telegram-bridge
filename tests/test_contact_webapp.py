@@ -51,6 +51,10 @@ class ContactMiniAppDaemon(LabelDaemon):
         self.discovery_fn = None
         self.wecom_fold_async: bool = False
         self.fold_op_override: dict | None = None
+        self.remark_images: dict[str, tuple[bytes, str, str]] = {}
+        self.remark_image_error: tuple[int, str] | None = None
+        self.description_unsupported: bool = False
+        self.remark_image_seq: int = 0
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v1/")
@@ -90,6 +94,52 @@ class ContactMiniAppDaemon(LabelDaemon):
             if cid in self.contacts:
                 self.contacts[cid]["remarkPending"] = False
             return httpx.Response(202, json={"id": "ctop", "state": "queued"})
+        if len(rest) == 3 and rest[0] == "contacts" and rest[2] == "remark-image":
+            cid = rest[1]
+            if self.remark_image_error is not None:
+                st, code = self.remark_image_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            if m == "GET":
+                hit = self.remark_images.get(cid)
+                if hit is None:
+                    return httpx.Response(404, json={"error": {"code": "contact_remark_image_not_set"}})
+                raw, ctype, rev = hit
+                return httpx.Response(200, content=raw, headers={"content-type": ctype, "etag": f'"{rev}"'})
+            if m == "PUT":
+                assert request.headers.get("idempotency-key") is None, "remark-image PUT must not send Idempotency-Key"
+                raw = bytes(request.content or b"")
+                ctype = request.headers.get("content-type") or "image/jpeg"
+                self.remark_image_seq += 1
+                rev = f"ri-rev-{self.remark_image_seq}"
+                self.remark_images[cid] = (raw, ctype, rev)
+                self.calls.append((m, "/".join(rest), {"size": len(raw), "contentType": ctype}, None))
+                c = self.contacts.setdefault(cid, {"id": cid, "displayName": cid})
+                c["remarkImageRevision"] = rev
+                return httpx.Response(200, json=c)
+            if m == "DELETE":
+                assert request.headers.get("idempotency-key") is None, "remark-image DELETE must not send Idempotency-Key"
+                self.remark_images.pop(cid, None)
+                self.calls.append((m, "/".join(rest), None, None))
+                c = self.contacts.setdefault(cid, {"id": cid, "displayName": cid})
+                c["remarkImageRevision"] = None
+                return httpx.Response(200, json=c)
+        if len(rest) == 2 and rest[0] == "contacts" and m == "PATCH":
+            body_d = json.loads(request.content) if request.content else {}
+            if isinstance(body_d, dict) and "description" in body_d:
+                assert request.headers.get("idempotency-key") is None, "description PATCH must not send Idempotency-Key"
+                if self.description_unsupported:
+                    return httpx.Response(400, json={"error": {"code": "invalid_request"}})
+                if self.stale_once:
+                    self.stale_once = False
+                    c = self.contacts.get(rest[1])
+                    if c is not None:
+                        c["privacyVersion"] = str(c.get("privacyVersion") or "v") + "_fresh"
+                    return httpx.Response(412, json={"error": {"code": "stale_contact_privacy"}})
+                self.calls.append((m, "/".join(rest), body_d, None))
+                c = self.contacts.get(rest[1])
+                if c is not None:
+                    c["description"] = body_d["description"]
+                return httpx.Response(202, json={"id": "ctop", "state": "queued"})
         if self.stale_once and len(rest) == 2 and rest[0] == "contacts" and m == "PATCH":
             self.stale_once = False
             c = self.contacts.get(rest[1])
@@ -122,8 +172,6 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -133,6 +181,7 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.daemon = ContactMiniAppDaemon()
         self.daemon.avatar_refreshed.extend([BOB, OPENIM])
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -796,6 +845,121 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
         for needle in ("发消息", "音视频通话", "open_chat", "start_call", "视频通话", "语音通话"):
             self.assertIn(needle, html_src)
 
+    async def test_contact_start_call_uses_native_voip_and_closes_when_ready(self):
+        from telethon import types
+        from bridge.web import load_text
+        from tests.fakes import _FakeCallsSocket
+        from tests.test_voip import FakeVoipClient, make_fake_ntgcalls_module
+
+        owner_init = _make_init_data(self.bot_token, 999)
+        self.daemon.add_thread(BOB, "老王")
+        self.b._calls_sock = _FakeCallsSocket()
+        self.b._calls_caps = {"directAudio": True, "directVideo": True}
+
+        voip_client = FakeVoipClient(authorized=True, me_id=778, need_2fa=False)
+        voip_client.entities[999] = types.InputPeerUser(user_id=999, access_hash=555000999)
+        ntg_mod, _ = make_fake_ntgcalls_module()
+        self.b.voip_user = voip_client
+        self.b._voip_client_injected = True
+        self.b._ntg_module_override = ntg_mod
+        await self.b.start_voip_if_authorized()
+        self.assertTrue(self.b.voip_ready)
+
+        # 1) Profile exposes nativeVoipCall=True and canVideoCall based on voip_can_dial
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"initData": owner_init, "action": "get"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            bob = await r.json()
+        self.assertTrue(bob["contact"]["canCall"])
+        self.assertTrue(bob["contact"]["canVideoCall"])
+        self.assertTrue(bob["contact"]["nativeVoipCall"])
+
+        # 2) start_call voice triggers native VoIP ring and requests Mini App auto-close (no web pageUrl)
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": bob["ticket"], "action": "start_call", "callType": "voice", "name": "老王"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            vc = await r.json()
+        self.assertTrue(vc["ok"])
+        self.assertEqual(vc["callType"], "voice")
+        self.assertTrue(vc["nativeVoip"])
+        self.assertTrue(vc["closeApp"])
+        self.assertNotIn("pageUrl", vc)
+        self.assertNotIn("callUrl", vc)
+
+        for _ in range(40):
+            if any(type(req).__name__ == "RequestCallRequest" for req in voip_client.requests):
+                break
+            await asyncio.sleep(0.01)
+        reqs = [req for req in voip_client.requests if type(req).__name__ == "RequestCallRequest"]
+        self.assertEqual(len(reqs), 1)
+        self.assertFalse(reqs[-1].video)
+
+        # 3) Concurrent start_call while a native call is ringing returns 400 busy error
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": vc["ticket"], "action": "start_call", "callType": "voice", "name": "老王"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("正在进行的原生通话", (await r.json())["error"])
+
+        # Tear down active VoIP ring, then test native video call
+        await self.b._teardown_active_voip_call(discard_tg=True, reason="hangup")
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": vc["ticket"], "action": "start_call", "callType": "video", "name": "老王"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            vid = await r.json()
+        self.assertTrue(vid["nativeVoip"])
+        self.assertTrue(vid["closeApp"])
+        self.assertEqual(vid["callType"], "video")
+        for _ in range(40):
+            if len([req for req in voip_client.requests if type(req).__name__ == "RequestCallRequest"]) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        reqs2 = [req for req in voip_client.requests if type(req).__name__ == "RequestCallRequest"]
+        self.assertEqual(len(reqs2), 2)
+        self.assertTrue(reqs2[-1].video)
+        await self.b._teardown_active_voip_call(discard_tg=True, reason="hangup")
+
+        # 4) When voip_video_codec='off', canVideoCall is False and video start_call is rejected
+        self.b.cfg.bridge.voip_video_codec = "off"
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": vid["ticket"], "action": "get"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            bob_off = await r.json()
+        self.assertFalse(bob_off["contact"]["canVideoCall"])
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": bob_off["ticket"], "action": "start_call", "callType": "video"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("视频通话", (await r.json())["error"])
+        self.b.cfg.bridge.voip_video_codec = "h264"
+
+        # 5) Pausing VoIP restores web pageUrl fallback
+        self.b.store.set("voip_enabled", "0")
+        self.assertFalse(self.b.voip_ready)
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": bob_off["ticket"], "action": "start_call", "callType": "voice"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            web_res = await r.json()
+        self.assertFalse(web_res.get("nativeVoip", False))
+        self.assertIn("/wxcall/call/", web_res["pageUrl"])
+
+        # 6) Contact Mini App frontend handles nativeVoip + web_app_close
+        html_src = load_text("contact.html")
+        self.assertIn("res.nativeVoip", html_src)
+        self.assertIn("web_app_close", html_src)
+
     async def test_add_group_member_friend_flags_discover_send_and_accept(self):
         from bridge.web import load_text
 
@@ -1308,3 +1472,116 @@ class ContactMiniAppTests(unittest.IsolatedAsyncioTestCase):
             f"{self.base}/contact/u_{BOB}/data", data=big, headers={"Content-Type": "application/json"},
         ) as r_big:
             self.assertEqual(r_big.status, 413)
+
+    async def test_contact_description_and_remark_image_crud(self):
+        from bridge.web import load_text
+
+        owner_init = _make_init_data(self.bot_token, 999)
+        async with self.http.post(f"{self.base}/contact/u_{BOB}/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            init_data = await r.json()
+        ticket = init_data["ticket"]
+        self.assertTrue(init_data["contact"]["canEditDescription"])
+        self.assertTrue(init_data["contact"]["canEditRemarkImage"])
+        self.assertEqual(init_data["contact"]["description"], "")
+        self.assertEqual(init_data["contact"]["remarkImageUrl"], "")
+
+        # 1) Set multiline description with stale_contact_privacy auto-retry
+        self.daemon.stale_once = True
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": ticket, "action": "set_description", "description": "第一行\n第二行备注"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            d_res = await r.json()
+        self.assertTrue(d_res["ok"])
+        self.assertEqual(d_res["contact"]["description"], "第一行\n第二行备注")
+        self.assertEqual(self.daemon.contacts[BOB]["description"], "第一行\n第二行备注")
+
+        # Oversized description (> 4096 UTF-8 bytes) rejected
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": ticket, "action": "set_description", "description": "中" * 1400},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("4096", (await r.json())["error"])
+
+        # Clear description
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": ticket, "action": "set_description", "description": ""},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            clr_res = await r.json()
+        self.assertEqual(clr_res["contact"]["description"], "")
+        self.assertIsNone(self.daemon.contacts[BOB]["description"])
+
+        # Old daemon (< 4.15.0) returns friendly upgrade hint on description
+        self.daemon.description_unsupported = True
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": ticket, "action": "set_description", "description": "hello"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("4.15.0", (await r.json())["error"])
+        self.daemon.description_unsupported = False
+
+        # 2) Upload remark image (valid PNG) + GET proxy + delete
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/remark-image",
+            data=b"not-an-image",
+            headers={"X-Contact-Ticket": ticket, "Content-Type": "application/octet-stream"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+            self.assertIn("仅支持", (await r.json())["error"])
+
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/remark-image",
+            data=AVATAR,
+            headers={"X-Contact-Ticket": ticket, "Content-Type": "image/png"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            up_res = await r.json()
+        self.assertTrue(up_res["ok"])
+        self.assertEqual(up_res["contact"]["remarkImageRevision"], "ri-rev-1")
+        ri_url = up_res["contact"]["remarkImageUrl"]
+        self.assertIn("/remark-image?ticket=", ri_url)
+        self.assertIn("v=ri-rev-1", ri_url)
+
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{ri_url}") as r:
+            self.assertEqual(r.status, 200)
+            self.assertEqual(await r.read(), AVATAR)
+            etag = r.headers.get("ETag", "")
+            self.assertTrue(etag.startswith('"') and etag.endswith('"'))
+        async with self.http.get(
+            f"http://127.0.0.1:{self.b.web_app.bound_port}{ri_url}",
+            headers={"If-None-Match": etag},
+        ) as r:
+            self.assertEqual(r.status, 304)
+
+        # Delete remark image
+        async with self.http.post(
+            f"{self.base}/contact/u_{BOB}/data",
+            json={"ticket": ticket, "action": "delete_remark_image"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            del_res = await r.json()
+        self.assertEqual(del_res["contact"]["remarkImageRevision"], "")
+        self.assertEqual(del_res["contact"]["remarkImageUrl"], "")
+
+        async with self.http.get(f"http://127.0.0.1:{self.b.web_app.bound_port}{ri_url}") as r:
+            self.assertEqual(r.status, 404)
+
+        # OpenIM contact cannot edit description or remark image
+        wc_eid = self.b.web_app.contact_link(OPENIM).split("?startapp=c_", 1)[1]
+        async with self.http.post(f"{self.base}/contact/{wc_eid}/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            wc_data = await r.json()
+        self.assertFalse(wc_data["contact"]["canEditDescription"])
+        self.assertFalse(wc_data["contact"]["canEditRemarkImage"])
+
+        # contact.html includes description & remark image UI hooks
+        html_src = load_text("contact.html")
+        for needle in ("set_description", "delete_remark_image", "openDescriptionModal", "openRemarkImageModal", "/remark-image"):
+            self.assertIn(needle, html_src)
+        self.assertNotIn("backdrop-filter", html_src)

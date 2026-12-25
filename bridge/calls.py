@@ -409,12 +409,14 @@ class CallsMixin:
         text = _card(title, lines) + self._render_group_progress(entry)
         rows: list[list] = []
         web = self.web_app
+        has_voip = self.voip_ready
         if not entry["terminal"]:
             # One button per row: full-width buttons are much easier to hit on a phone.
             if entry["stage"] in ("pending", "offered"):
-                if web is not None and web.can_answer(entry) and entry.get("claimed_by") != "voip":
-                    rows.append([Button.url("📹 接听" if video else "📞 接听", web.link(web.token_for_call(entry)))])
-                rows.append([Button.inline("📵 拒接", f"callrej:{entry['token']}".encode())])
+                if not (has_voip and self.voip_can_answer(entry)):
+                    if web is not None and web.can_answer(entry) and entry.get("claimed_by") != "voip":
+                        rows.append([Button.url("📹 接听" if video else "📞 接听", web.link(web.token_for_call(entry)))])
+                    rows.append([Button.inline("📵 拒接", f"callrej:{entry['token']}".encode())])
             elif entry.get("answered_by_voip") and self.has_voip_session(entry["call_id"]):
                 if self.voip_can_invite(entry):
                     rows.append([Button.inline("➕ 邀请更多人", f"callinv:{entry['token']}".encode())])
@@ -458,10 +460,15 @@ class CallsMixin:
         if kind == "camera" and "enabled" in ctrl:
             val = bool(ctrl["enabled"])
             entry["remote_camera"] = val
+            if participant_id:
+                entry.setdefault("participant_cameras", {})[participant_id] = val
             if participant_id and entry.get("participants"):
                 for p in entry["participants"]:
                     if isinstance(p, dict) and participant_id in (p.get("participantId"), p.get("contactId")):
                         p["cameraEnabled"] = val
+                        for key in (p.get("participantId"), p.get("contactId")):
+                            if key:
+                                entry.setdefault("participant_cameras", {})[str(key)] = val
         elif kind == "microphone" and "muted" in ctrl:
             muted = bool(ctrl["muted"])
             entry["remote_muted"] = muted
@@ -549,8 +556,14 @@ class CallsMixin:
                 break
         if not replaced:
             parts.append(part)
+        if "cameraEnabled" in part:
+            val = bool(part["cameraEnabled"])
+            for key in (pid, cid):
+                if key:
+                    entry.setdefault("participant_cameras", {})[str(key)] = val
         entry["participants"] = parts
         await self._warm_participant_names(entry)
+        await self.on_wx_remote_camera_changed_voip(entry)
         await self._sync_call_msg(entry)
 
     async def _on_invitation_result(self, event: dict) -> None:
@@ -608,8 +621,7 @@ class CallsMixin:
 
         old_bot_msg_id = entry.get("msg_id")
         topic = self._topic_for(chat_id, entry["thread_id"])
-        silent = bool(getattr(getattr(self, "cfg", None), "bridge", None) and self.cfg.bridge.outgoing_silent)
-        send_kw: dict = {"link_preview": False, "silent": silent}
+        send_kw: dict = {"link_preview": False, "silent": True}
         if topic is not None:
             send_kw["reply_to"] = topic
 
@@ -1156,19 +1168,23 @@ class CallsMixin:
 
     def _render_invite(self, inv: dict) -> tuple[str, list | None]:
         web = self.web_app
+        has_voip = self.voip_ready
+        voip_handles = has_voip and self.voip_can_join(inv)
         ctype = inv.get("call_type")
         if ctype == "video":
             title = "📹 <b>微信群视频通话邀请</b>"
         elif ctype == "voice":
             title = "📞 <b>微信群语音通话邀请</b>"
-        elif web is not None and web.can_video(True):
+        elif (voip_handles and self.voip_can_video_conf()) or (
+            web is not None and not voip_handles and web.can_video(True)
+        ):
             title = "📞 <b>微信群通话邀请</b>"
         else:
             title = "📞 <b>微信群语音通话邀请</b>"
         text = _card(title,
                      [f"发起人：<b>{_esc(inv['caller_name'])}</b>",
                       f"状态：{inv['status_text']}"])
-        if web is not None and inv.get("live") and web.can_join():
+        if web is not None and not voip_handles and inv.get("live") and web.can_join():
             return text, [[Button.url("📞 加入", web.link(web.token_for_invite(inv)))]]
         return text, None
 
@@ -1436,7 +1452,9 @@ class CallsMixin:
             return "🔐 微信尚未登录，登录后再打电话。"
         if self._calls_sock is None or self._calls_sock.closed:
             return "通话信令未连接（agent-wechat 通话功能不可用或正在重连），请稍后重试。"
-        can_dial = (has_web and self.web_app.can_dial(conf)) or (has_voip and self.voip_can_dial(conf))
+        can_dial = (
+            has_voip and (self.voip_can_dial(conf, video=False) or self.voip_can_dial(conf, video=True))
+        ) or (not has_voip and has_web and self.web_app.can_dial(conf))
         if not can_dial:
             what = "群语音通话" if conf else "语音通话"
             return f"当前 agent-wechat 不支持发起微信{what}，请检查 daemon 版本或通话能力。"
@@ -1452,11 +1470,12 @@ class CallsMixin:
         if not req["live"] or (web is None and not has_voip):
             return text, None
         rows: list[list] = []
-        if has_voip and self.voip_can_dial(False, video=False):
-            rows.append([Button.inline("📞 原生语音呼叫", f"voipd:{req['dial_id']}:voice".encode())])
-            if self.voip_can_dial(False, video=True):
-                rows.append([Button.inline("📹 原生视频呼叫", f"voipd:{req['dial_id']}:video".encode())])
-        if web is not None:
+        if has_voip:
+            if self.voip_can_dial(False, video=False):
+                rows.append([Button.inline("📞 原生语音呼叫", f"voipd:{req['dial_id']}:voice".encode())])
+                if self.voip_can_dial(False, video=True):
+                    rows.append([Button.inline("📹 原生视频呼叫", f"voipd:{req['dial_id']}:video".encode())])
+        elif web is not None:
             if web.can_dial(False, video=True):
                 rows.append([Button.url("📞 语音呼叫", web.link(web.token_for_dial(req, video=False)))])
                 rows.append([Button.url("📹 视频呼叫", web.link(web.token_for_dial(req, video=True)))])
@@ -1471,11 +1490,11 @@ class CallsMixin:
         selected = req["selected"]
         names = req["names"]
         inviting = bool(req.get("invite_call"))
+        video = req.get("call_type") == "video"
         if inviting:
-            video = req.get("call_type") == "video"
             title = "➕ <b>邀请加入群视频通话</b>" if video else "➕ <b>邀请加入群语音通话</b>"
         else:
-            title = "📞 <b>微信群语音通话</b>"
+            title = "📹 <b>微信群视频通话</b>" if video else "📞 <b>微信群语音通话</b>"
         lines = [f"群：<b>{_esc(req['name'])}</b>"]
         if selected:
             shown = "、".join(_esc(names.get(cid) or cid) for cid in selected[:DIAL_PICK_SHOWN])
@@ -1512,10 +1531,14 @@ class CallsMixin:
             # The call page / native VoIP session already has the microphone: inviting is a plain command.
             rows.append([Button.inline(f"➕ 发送邀请（{len(selected)} 人）", f"dialp:{did}:go".encode())])
         elif selected:
-            if has_voip and self.voip_can_dial(True, video=False):
-                rows.append([Button.inline(f"📞 原生群语音呼叫（{len(selected)} 人）",
-                                           f"voipd:{did}:voice".encode())])
-            if web is not None:
+            if has_voip:
+                if self.voip_can_dial(True, video=False):
+                    rows.append([Button.inline(f"📞 原生群语音呼叫（{len(selected)} 人）",
+                                               f"voipd:{did}:voice".encode())])
+                if self.voip_can_dial(True, video=True):
+                    rows.append([Button.inline(f"📹 原生群视频呼叫（{len(selected)} 人）",
+                                               f"voipd:{did}:video".encode())])
+            elif web is not None:
                 if web.can_dial(True, video=True):
                     rows.append([Button.url(f"📞 语音呼叫（{len(selected)} 人）",
                                             web.link(web.token_for_dial(req, video=False)))])
@@ -1565,7 +1588,7 @@ class CallsMixin:
             "bot_cmd_msg_id": reply_to,
             "status_text": (
                 "点击下方按钮，话务小号将立即回拨你的 Telegram，接听即拨出"
-                if self.web_app is None
+                if (self.voip_ready or self.web_app is None)
                 else "点击下方按钮，在通话页面授权设备后拨出"
             ),
             "live": True,

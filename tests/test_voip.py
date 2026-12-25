@@ -26,6 +26,7 @@ from bridge.voip_media import (
     PcmFrameSlicer,
     RingbackToneGenerator,
     UplinkBacklogTrimmer,
+    composite_i420_grid,
     ffmpeg_supports_libx264,
     pcm_peak,
     rotation_to_wxcm_flag,
@@ -52,27 +53,31 @@ class VoipConfigTests(unittest.TestCase):
         self.assertTrue(cfg.voip_dynamic_name)
         self.assertTrue(cfg.voip_restore_name)
 
-    def test_toml_and_env_overrides_and_codec_normalization(self):
+    def test_toml_and_codec_normalization_and_env_ignored(self):
+        base_env = {
+            "WECHAT_TOKEN": "wx-secret",
+            "TG_BOT_TOKEN": "123:abc",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             toml_path = Path(tmp) / "config.toml"
             toml_path.write_text(
-                '[wechat]\ntoken = "wx-secret"\n'
-                '[telegram]\nbot_token = "123:abc"\n'
                 '[bridge]\nvoip_calls = false\nvoip_video_codec = "MJPEG"\n'
                 'voip_video_quality = "FHD"\nvoip_dynamic_name = false\n'
                 'voip_restore_name = false\n',
                 encoding="utf-8",
             )
-            loaded = load_config(toml_path, environ={})
+            loaded = load_config(toml_path, environ=base_env)
             self.assertFalse(loaded.bridge.voip_calls)
             self.assertEqual(loaded.bridge.voip_video_codec, "jpeg")
             self.assertEqual(loaded.bridge.voip_video_quality, "1080p")
             self.assertFalse(loaded.bridge.voip_dynamic_name)
             self.assertFalse(loaded.bridge.voip_restore_name)
 
-            overridden = load_config(
+            # Removed VOIP_* env vars do not override config.toml
+            unchanged = load_config(
                 toml_path,
                 environ={
+                    **base_env,
                     "VOIP_CALLS": "true",
                     "VOIP_VIDEO_CODEC": "OFF",
                     "VOIP_VIDEO_QUALITY": "480",
@@ -80,11 +85,11 @@ class VoipConfigTests(unittest.TestCase):
                     "VOIP_RESTORE_NAME": "true",
                 },
             )
-            self.assertTrue(overridden.bridge.voip_calls)
-            self.assertEqual(overridden.bridge.voip_video_codec, "off")
-            self.assertEqual(overridden.bridge.voip_video_quality, "480p")
-            self.assertTrue(overridden.bridge.voip_dynamic_name)
-            self.assertTrue(overridden.bridge.voip_restore_name)
+            self.assertFalse(unchanged.bridge.voip_calls)
+            self.assertEqual(unchanged.bridge.voip_video_codec, "jpeg")
+            self.assertEqual(unchanged.bridge.voip_video_quality, "1080p")
+            self.assertFalse(unchanged.bridge.voip_dynamic_name)
+            self.assertFalse(unchanged.bridge.voip_restore_name)
 
         self.assertEqual(BridgeConfig(voip_video_quality="1080").voip_video_quality, "1080p")
         self.assertEqual(BridgeConfig(voip_video_quality="HD").voip_video_quality, "720p")
@@ -122,6 +127,81 @@ def _make_i420_quadrant_frame(width: int, height: int, *, top_left_y: int = 220,
 
 
 class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
+    def test_composite_i420_grid_layouts_rotation_and_dark_background(self):
+        def _solid_i420(w: int, h: int, y_val: int) -> bytes:
+            uv_n = (w // 2) * (h // 2)
+            return bytes([y_val]) * (w * h) + (b"\x80" * (uv_n * 2))
+
+        def _sample_yuv(buf: bytes, w: int, h: int, x: int, y: int) -> tuple[int, int, int]:
+            y_sz = w * h
+            uv_w = w // 2
+            uv_sz = uv_w * (h // 2)
+            yv = buf[y * w + x]
+            uv_idx = (y // 2) * uv_w + (x // 2)
+            return yv, buf[y_sz + uv_idx], buf[y_sz + uv_sz + uv_idx]
+
+        # 1) Single tile -> exact zero-copy native aspect-ratio passthrough (preserves rotation_deg)
+        t_single = _make_i420_quadrant_frame(320, 180, top_left_y=210, other_y=50)
+        out1, w1, h1, r1 = composite_i420_grid([(t_single, 320, 180, 90)], max_width=720, max_height=1280)
+        self.assertIs(out1, t_single)
+        self.assertEqual((w1, h1, r1), (320, 180, 90))
+
+        # 2) Two tiles -> 1x2 vertical split (upright rot=0), rotating 90 CW portrait tile & neutral dark charcoal margins
+        top_tile = _solid_i420(320, 240, 220)
+        bot_rot90 = _make_i420_quadrant_frame(320, 180, top_left_y=200, other_y=44)
+        out2, w2, h2, r2 = composite_i420_grid(
+            [(top_tile, 320, 240, 0), (bot_rot90, 320, 180, 90)],
+            max_width=640,
+            max_height=960,
+        )
+        self.assertEqual((w2, h2, r2), (640, 960, 0))
+        self.assertEqual(len(out2), w2 * h2 * 3 // 2)
+        top_y, top_u, top_v = _sample_yuv(out2, w2, h2, w2 // 2, h2 // 4)
+        self.assertAlmostEqual(top_y, 220, delta=2)
+        self.assertEqual((top_u, top_v), (128, 128))
+        margin_y, margin_u, margin_v = _sample_yuv(out2, w2, h2, 16, h2 * 3 // 4)
+        self.assertEqual((margin_y, margin_u, margin_v), (18, 128, 128))
+        upright_tr_y, _, _ = _sample_yuv(out2, w2, h2, w2 // 2 + 40, h2 // 2 + 80)
+        upright_tl_y, _, _ = _sample_yuv(out2, w2, h2, w2 // 2 - 40, h2 // 2 + 80)
+        self.assertGreater(upright_tr_y, 180)
+        self.assertLess(upright_tl_y, 65)
+
+        # 3) Three tiles -> 2x2 grid with 3rd tile centered horizontally on bottom row
+        out3, w3, h3, r3 = composite_i420_grid(
+            [
+                (_solid_i420(160, 120, 90), 160, 120, 0),
+                (_solid_i420(160, 120, 150), 160, 120, 0),
+                (_solid_i420(160, 120, 210), 160, 120, 0),
+            ],
+            max_width=480,
+            max_height=640,
+        )
+        self.assertEqual(r3, 0)
+        self.assertEqual(len(out3), w3 * h3 * 3 // 2)
+        self.assertAlmostEqual(_sample_yuv(out3, w3, h3, w3 // 4, h3 // 4)[0], 90, delta=2)
+        self.assertAlmostEqual(_sample_yuv(out3, w3, h3, w3 * 3 // 4, h3 // 4)[0], 150, delta=2)
+        self.assertAlmostEqual(_sample_yuv(out3, w3, h3, w3 // 2, h3 * 3 // 4)[0], 210, delta=2)
+        self.assertEqual(_sample_yuv(out3, w3, h3, 8, h3 * 3 // 4), (18, 128, 128))
+
+        # 4) Four tiles -> full 2x2 quadrants including 180 and 270 degree rotation normalization
+        t_rot180 = _make_i420_quadrant_frame(160, 120, top_left_y=232, other_y=60)
+        t_rot270 = _make_i420_quadrant_frame(160, 120, top_left_y=224, other_y=56)
+        out4, w4, h4, r4 = composite_i420_grid(
+            [
+                (_solid_i420(160, 120, 80), 160, 120, 0),
+                (_solid_i420(160, 120, 136), 160, 120, 0),
+                (t_rot180, 160, 120, 180),
+                (t_rot270, 160, 120, 270),
+            ],
+            max_width=640,
+            max_height=720,
+        )
+        self.assertEqual(r4, 0)
+        self.assertAlmostEqual(_sample_yuv(out4, w4, h4, w4 // 4, h4 // 4)[0], 80, delta=2)
+        self.assertAlmostEqual(_sample_yuv(out4, w4, h4, w4 * 3 // 4, h4 // 4)[0], 136, delta=2)
+        self.assertGreater(_sample_yuv(out4, w4, h4, w4 * 3 // 8, h4 * 3 // 4 + 40)[0], 200)
+        self.assertGreater(_sample_yuv(out4, w4, h4, w4 // 2 + 60, h4 * 3 // 4 + 40)[0], 195)
+
     def test_pcm_frame_slicer_handles_split_and_merged_chunks(self):
         slicer = PcmFrameSlicer(frame_bytes=640)
         self.assertEqual(slicer.push(b"\x01\x00" * 160), [])  # 320B < 640B
@@ -152,6 +232,30 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
         # After 0.35s wall-clock drain, backlog clears and chunks flow again
         self.assertFalse(trimmer.should_drop(320, 100, now=10.35))
 
+    def test_uplink_backlog_trimmer_jitter_grace_prevents_false_consonant_drops(self):
+        """A 1.0x real-time stream experiencing 160ms jitter pauses + catch-up bursts must drop 0 quiet consonants."""
+        trimmer = UplinkBacklogTrimmer(sample_rate=16000, soft_ms=120.0, hard_ms=300.0, quiet_peak=400)
+        stall_starts = (2.00, 3.80, 5.60, 7.40, 9.20)
+        for idx in range(500):  # 500 * 20ms = 10.0s @ exact 1.0x real-time
+            ideal_t = 1.0 + idx * 0.020
+            arrive_t = ideal_t
+            for st in stall_starts:
+                if st <= ideal_t < st + 0.160:
+                    arrive_t = st + 0.160
+                    break
+            peak = 220 if (idx % 4 == 3) else 5000  # every 4th 20ms chunk is a quiet consonant (<400)
+            trimmer.should_drop(320, peak, now=arrive_t)
+        self.assertEqual(
+            trimmer.trimmed_samples,
+            0,
+            f"1.0x real-time uplink falsely dropped {trimmer.trimmed_samples} consonant samples after jitter pauses",
+        )
+
+        # Genuine clock-overrun surplus burst (+520ms at once) must still trim above watermarks
+        for idx in range(26):
+            trimmer.should_drop(320, 220 if (idx % 2 == 0) else 5000, now=12.0)
+        self.assertGreater(trimmer.trimmed_samples, 0)
+
     def test_conference_audio_mixer_sums_tracks_and_soft_clips(self):
         mixer = ConferenceAudioMixer(sample_rate=16000, frame_samples=320, start_buffer_ms=40.0)
         # Silence when no track has reached 40ms start buffer
@@ -177,6 +281,86 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
         single_samples = array.array("h")
         single_samples.frombytes(mixed_single)
         self.assertEqual(single_samples[10], 12000)
+
+    def test_conference_audio_mixer_single_track_linear_fast_resume_and_elastic_catchup(self):
+        """Single loud track stays linear (no tanh distortion), packet-loss gaps crossfade, and surplus drains smoothly."""
+        import math
+
+        mixer = ConferenceAudioMixer(sample_rate=16000, frame_samples=160, start_buffer_ms=80.0)
+        loud_single = array.array("h", [24000] * (160 * 10)).tobytes()  # 100ms >= 80ms
+        mixer.push_track(1, loud_single, now=1.0)
+        _ = mixer.mix_frame(now=1.0)  # activation frame (may apply short fade-in)
+        f1 = array.array("h")
+        f1.frombytes(mixer.mix_frame(now=1.01))
+        self.assertEqual(list(f1), [24000] * 160, "Single active speaker >16384 must not suffer tanh distortion")
+
+        # Two loud speakers together (24000 + 15000 = 39000 > 32767) still soft-clip smoothly without wraparound
+        mixer.push_track(1, loud_single, now=1.02)
+        mixer.push_track(2, array.array("h", [15000] * (160 * 10)).tobytes(), now=1.02)
+        f_two = array.array("h")
+        f_two.frombytes(mixer.mix_frame(now=1.02))
+        self.assertGreater(max(f_two), 24000)
+        self.assertLessEqual(max(f_two), 32767)
+        mixer.remove_track(2)
+        f_back = array.array("h")
+        f_back.frombytes(mixer.mix_frame(now=1.03))
+        self.assertEqual(list(f_back), [24000] * 160)
+
+        # Mid-phrase brief underrun (10ms dry) fast-resumes immediately on next 40ms packet (<80ms start_buffer_ms),
+        # even when the last sample before running dry lands exactly on a zero crossing (e.g. 500 Hz sine at sample 1280).
+        mixer.clear()
+        ac_zero_end = array.array(
+            "h",
+            [round(10000.0 * math.sin(2.0 * math.pi * 500.0 * (i + 1) / 16000.0)) for i in range(160 * 8)],
+        )
+        self.assertEqual(ac_zero_end[-1], 0)
+        mixer.push_track(1, ac_zero_end.tobytes(), now=2.0)
+        for step in range(9):  # 8 active frames + 1 underrun frame
+            mixer.mix_frame(now=2.0 + step * 0.01)
+        mixer.push_track(1, ac_zero_end[:640].tobytes(), now=2.10)
+        resumed = mixer.mix_frame(now=2.10)
+        self.assertGreaterEqual(pcm_peak(resumed), 9500, "Mid-phrase underrun at zero crossing should fast-resume")
+
+        # WXCM sequence gap (packet loss) crossfades smoothly instead of popping +12000 -> -12000 in 1 sample
+        mixer.clear()
+        mixer.push_track(1, array.array("h", [12000] * (160 * 8)).tobytes(), now=3.0, sequence=10)
+        mixer.push_track(1, array.array("h", [-12000] * (160 * 4)).tobytes(), now=3.04, sequence=12)
+        joined = array.array("h")
+        for step in range(11):
+            joined.frombytes(mixer.mix_frame(now=3.04 + step * 0.01))
+        max_step = max(abs(joined[i] - joined[i - 1]) for i in range(1, len(joined)))
+        self.assertLess(max_step, 5000, f"Sequence-gap packet loss caused {max_step} click discontinuity")
+
+        # Surplus jitter backlog (340ms < 400ms max_backlog_ms) drains smoothly via elastic ~1.015x interpolation
+        mixer.clear()
+        pos = 0
+
+        def _tone_chunk(n_samples: int) -> bytes:
+            nonlocal pos
+            raw = array.array(
+                "h",
+                [round(10000 * math.sin(2.0 * math.pi * 200.0 * (pos + i) / 16000.0)) for i in range(n_samples)],
+            ).tobytes()
+            pos += n_samples
+            return raw
+
+        mixer.push_track(1, _tone_chunk(5440), now=4.0)  # 340ms = 34 frames
+        drained = array.array("h")
+        for step in range(160):  # 1.6s of 1.0x steady inflow (160 in per frame)
+            t_now = 4.0 + step * 0.01
+            drained.frombytes(mixer.mix_frame(now=t_now))
+            mixer.push_track(1, _tone_chunk(160), now=t_now)
+        rem_frames = 0
+        while True:
+            tail = mixer.mix_frame(now=5.7 + rem_frames * 0.01)
+            if pcm_peak(tail) < 200:
+                break
+            drained.frombytes(tail)
+            rem_frames += 1
+            self.assertLess(rem_frames, 50)
+        self.assertLessEqual(rem_frames, 32, f"Surplus jitter backlog did not drain ({rem_frames} frames left)")
+        max_elastic_step = max(abs(drained[i] - drained[i - 1]) for i in range(20, len(drained) - 20))
+        self.assertLess(max_elastic_step, 1200, f"Elastic catch-up introduced {max_elastic_step} discontinuity")
 
     def test_ringback_tone_cadence_and_smooth_envelope(self):
         gen = RingbackToneGenerator(sample_rate=16000, frame_samples=320, on_seconds=1.0, off_seconds=3.0)
@@ -314,6 +498,58 @@ class VoipMediaTests(unittest.IsolatedAsyncioTestCase):
                 await dec_h264.push_packet(non_kf[0], non_kf[1], non_kf[2])
                 self.assertEqual(len(kf_requests), 1)
                 self.assertEqual(len(decoded_h264), 0)
+
+                # Even a strict 3-packet burst (IDR + 2 tiny 16B static P-frames, matching Linux pipe2 coalescing when
+                # len(h264_packets)==3) must exit FFmpeg startup probing and decode >=1 frame, and subsequent steady-state
+                # 4-zero-byte P-frames (#3+) must continue decoding cleanly without 4 KiB padding.
+                for _ in range(3):
+                    await enc_h264.push_i420(src_frame, 160, 120, rotation_deg=90)
+                    await asyncio.sleep(0.07)
+                for _ in range(40):
+                    if len(h264_packets) >= 6:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertGreaterEqual(len(h264_packets), 6)
+
+                for burst_round in range(12):
+                    three_pkt_dec_out: list[tuple[int, int, int]] = []
+
+                    async def on_dec_3pkt(
+                        i420: bytes, w: int, h: int, rot: int, _out: list[tuple[int, int, int]] = three_pkt_dec_out
+                    ) -> None:
+                        _out.append((w, h, rot))
+
+                    dec_3pkt = FFmpegVideoDecoder(
+                        out_width=160,
+                        out_height=120,
+                        on_frame=on_dec_3pkt,
+                        ffmpeg_path=ffmpeg,
+                    )
+                    try:
+                        for k, fl, au in h264_packets[:3]:
+                            await dec_3pkt.push_packet(k, fl, au)
+                        for _ in range(15):
+                            if three_pkt_dec_out:
+                                break
+                            await asyncio.sleep(0.03)
+                        self.assertGreaterEqual(
+                            len(three_pkt_dec_out),
+                            1,
+                            f"round {burst_round}: 3-packet 160x120 H.264 burst hung inside FFmpeg startup probing",
+                        )
+                        for k, fl, au in h264_packets[3:6]:
+                            await dec_3pkt.push_packet(k, fl, au)
+                        for _ in range(15):
+                            if len(three_pkt_dec_out) >= 4:
+                                break
+                            await asyncio.sleep(0.03)
+                        self.assertGreaterEqual(
+                            len(three_pkt_dec_out),
+                            4,
+                            f"round {burst_round}: coalesced steady-state H.264 burst stalled at {len(three_pkt_dec_out)} frames",
+                        )
+                    finally:
+                        await dec_3pkt.close()
 
                 # Feeding IDR + follow-up frames decodes I420 frames and propagates rotation=90
                 for k, fl, au in h264_packets:
@@ -928,7 +1164,7 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
@@ -950,6 +1186,7 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
             voip_client=self.voip_client,
             ntg_module=self.ntg_mod,
         )
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -1196,8 +1433,6 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url=web_app_url,
                 web_app_listen="127.0.0.1:0",
                 voip_video_codec=voip_video_codec,
@@ -1231,6 +1466,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             voip_client=voip_c,
             ntg_module=ntg_mod,
         )
+        b._create_interval_seconds = 0.0
         await b.wx.http.aclose()
         b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -1780,23 +2016,28 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.b._active_voip_call)
 
     async def test_group_voice_invitation_multitrack_mixing_and_group_video_skips_voip(self):
-        # 1) Group VIDEO invitation skips native VoIP ring (stays Mini App only)
-        await self.b.handle_call_event(
-            {
-                "type": "conference.invitations",
-                "invitations": [
-                    {
-                        "invitationId": "inv-vid",
-                        "revision": 1,
-                        "callType": "video",
-                        "groupId": "room1@chatroom",
-                        "callerId": "wxid_alice",
-                    }
-                ],
-            }
-        )
-        await asyncio.sleep(0.03)
-        self.assertEqual([r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"], [])
+        # 1) Group VIDEO invitation skips native VoIP ring ONLY when voip_video_codec == "off"
+        self.b.cfg.bridge.voip_video_codec = "off"
+        try:
+            await self.b.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-vid",
+                            "revision": 1,
+                            "callType": "video",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+            await asyncio.sleep(0.03)
+            self.assertEqual([r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"], [])
+            await self.b.handle_call_event({"type": "conference.invitations", "invitations": []})
+        finally:
+            self.b.cfg.bridge.voip_video_codec = "h264"
 
         # 2) Group VOICE invitation rings natively; lock-screen decline stops ring without calling call.reject
         await self.b.handle_call_event(
@@ -1927,7 +2168,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             )
             await self._wait_until(lambda: (bw._active_voip_call or {}).get("tg_call_id") is not None)
             card1 = bw.bot.sent[-1]
-            self.assertEqual(len(_button_urls(card1)), 1)
+            self.assertEqual(len(_button_urls(card1)), 0)
             entry1 = bw._active_calls["co-1"]
             await bw.web_app.answer(entry1, None)
             self.assertEqual(entry1.get("claimed_by"), "webapp")
@@ -1997,6 +2238,162 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(bw._active_voip_call["wx_call_id"], "co-2")
             self.assertIn("Bob", bw.bot.sent[-1].text)
+        finally:
+            await bw.close()
+            bw.store.db.close()
+
+    async def test_voip_ready_hides_webapp_buttons_on_dial_and_incoming_and_restores_when_paused(self):
+        voip_c, ntg_mod, ntg, bw = await self._make_bridge(web_app_url="http://127.0.0.1/wxcall")
+        try:
+            self.assertTrue(bw.voip_ready)
+            self.assertIsNotNone(bw.web_app)
+            bw.store.link("wxid_alice", -701, "Alice")
+            bw.store.link("room1@chatroom", -702, "Project Team")
+
+            # 1) 1v1 /call -> only native voice/video buttons + cancel, no web URL buttons
+            await bw.on_tg_message(tg_event(-701, 10, "/call"))
+            dial_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(dial_card), [])
+            self.assertEqual(
+                [label for label, _ in _callback_buttons(dial_card)],
+                ["📞 原生语音呼叫", "📹 原生视频呼叫", "✖️ 取消"],
+            )
+            self.assertIn("话务小号", dial_card.text)
+            self.assertNotIn("通话页面", dial_card.text)
+
+            # 2) Group /call after selecting a member -> native group voice + native group video buttons, no web URL buttons
+            await bw.on_tg_message(tg_event(-702, 11, "/call"))
+            gcard = bw.bot.sent[-1]
+            pick_t0 = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+            await bw.on_bot_callback(_CallbackEvent(999, pick_t0, chat_id=-702, msg_id=gcard.id))
+            self.assertEqual(_button_urls(gcard), [])
+            glabels = [label for label, _ in _callback_buttons(gcard)]
+            self.assertIn("📞 原生群语音呼叫（1 人）", glabels)
+            self.assertIn("📹 原生群视频呼叫（1 人）", glabels)
+
+            # 3) Incoming 1v1 voice & video offers -> no buttons at all (native call handles answer/decline)
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "nv-in-voice",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            voice_in_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(voice_in_card), [])
+            self.assertEqual(_callback_buttons(voice_in_card), [])
+            await bw.handle_call_event(
+                {
+                    "type": "call.state",
+                    "call": {
+                        "callId": "nv-in-voice",
+                        "revision": 2,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "direction": "incoming",
+                        "state": "ended",
+                    },
+                }
+            )
+            await self._wait_until(lambda: bw._active_voip_call is None)
+
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "nv-in-video",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "video",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            video_in_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(video_in_card), [])
+            self.assertEqual(_callback_buttons(video_in_card), [])
+            await bw.handle_call_event(
+                {
+                    "type": "call.state",
+                    "call": {
+                        "callId": "nv-in-video",
+                        "revision": 2,
+                        "kind": "direct",
+                        "callType": "video",
+                        "direction": "incoming",
+                        "state": "ended",
+                    },
+                }
+            )
+            await self._wait_until(lambda: bw._active_voip_call is None)
+
+            # 4) Group call invitation -> no web URL join button when VoIP is ready
+            await bw.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-nv-1",
+                            "revision": 1,
+                            "callType": "voice",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+            inv_card = bw.bot.sent[-1]
+            self.assertEqual(_button_urls(inv_card), [])
+            await bw.handle_call_event({"type": "conference.invitations", "invitations": []})
+            await self._wait_until(lambda: bw._active_voip_call is None)
+
+            # 5) Pausing VoIP (voip_ready=False) restores web buttons for dial, incoming, and group invite
+            bw.store.set("voip_enabled", "0")
+            self.assertFalse(bw.voip_ready)
+
+            await bw.on_tg_message(tg_event(-701, 12, "/call"))
+            dial_web = bw.bot.sent[-1]
+            self.assertEqual(len(_button_urls(dial_web)), 2)
+            self.assertEqual([label for label, _ in _callback_buttons(dial_web)], ["✖️ 取消"])
+            self.assertIn("通话页面", dial_web.text)
+
+            await bw.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "web-in-voice",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "voice",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            web_in_card = bw.bot.sent[-1]
+            self.assertEqual(len(_button_urls(web_in_card)), 1)
+            self.assertEqual([label for label, _ in _callback_buttons(web_in_card)], ["📵 拒接"])
+
+            await bw.handle_call_event(
+                {
+                    "type": "conference.invitations",
+                    "invitations": [
+                        {
+                            "invitationId": "inv-web-1",
+                            "revision": 1,
+                            "callType": "voice",
+                            "groupId": "room1@chatroom",
+                            "callerId": "wxid_alice",
+                        }
+                    ],
+                }
+            )
+            inv_web_card = bw.bot.sent[-1]
+            self.assertEqual(len(_button_urls(inv_web_card)), 1)
         finally:
             await bw.close()
             bw.store.db.close()
@@ -2130,7 +2527,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_bot_callback(_CallbackEvent(999, pick_t0, chat_id=-702, msg_id=gcard.id))
         gbtns = _callback_buttons(gcard)
         self.assertTrue(any(d.startswith(b"voipd:") and d.endswith(b":voice") for _, d in gbtns))
-        self.assertFalse(any(d.startswith(b"voipd:") and d.endswith(b":video") for _, d in gbtns))
+        self.assertTrue(any(d.startswith(b"voipd:") and d.endswith(b":video") for _, d in gbtns))
         g_voip_cb = next(d for _, d in gbtns if d.startswith(b"voipd:") and d.endswith(b":voice"))
         await self.b.on_bot_callback(_CallbackEvent(999, g_voip_cb, chat_id=-702, msg_id=gcard.id))
         await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
@@ -2260,6 +2657,542 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
         await self._wait_until(lambda: any(c.get("type") == "call.dial" for c in self.sock.commands))
         self.assertGreaterEqual(len(self.ntg.connected_p2p), 1)
 
+    async def test_native_group_video_invite_multitrack_grid_watch_cap_and_camera_off(self):
+        from PIL import Image
+        import io
+        from bridge.voip_media import parse_annexb_sps_size
+
+        # Even if user configured 1080p@24fps and host advertises 1920x1080@24, conference call.ready MUST cap at 640x480@15
+        self.b.cfg.bridge.voip_video_quality = "1080p"
+        self.b._calls_video_caps = {"maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}
+
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480, "maxFps": 15},
+                        },
+                    ],
+                    "receiveTracks": [
+                        {"media": "video", "id": 501, "direction": "receive", "participantId": "p1", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 502, "direction": "receive", "participantId": "p2", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 503, "direction": "receive", "participantId": "p3", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 504, "direction": "receive", "participantId": "p4", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                        {"media": "video", "id": 505, "direction": "receive", "participantId": "p5", "active": True, "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480}},
+                    ],
+                },
+            ),
+        )
+
+        async def on_cmd(cmd: dict):
+            if cmd["type"] == "call.join":
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": "conf-vid-1",
+                                "revision": 2,
+                                "kind": "conference",
+                                "callType": "video",
+                                "groupId": "room1@chatroom",
+                                "direction": "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                                "participants": [
+                                    {"participantId": "p1", "contactId": "wxid_alice", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p2", "contactId": "wxid_bob", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p3", "contactId": "wxid_c", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p4", "contactId": "wxid_d", "membership": "joined", "cameraEnabled": True},
+                                    {"participantId": "p5", "contactId": "wxid_e", "membership": "joined", "cameraEnabled": True},
+                                ],
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "callId": "conf-vid-1", "ownerToken": "ot-cv1"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+        await self.b.handle_call_event(
+            {
+                "type": "conference.invitations",
+                "invitations": [
+                    {
+                        "invitationId": "inv-gvid-1",
+                        "revision": 1,
+                        "callType": "video",
+                        "groupId": "room1@chatroom",
+                        "callerId": "wxid_alice",
+                    }
+                ],
+            }
+        )
+        await self._wait_until(
+            lambda: any(type(r).__name__ == "RequestCallRequest" for r in self.voip_client.requests)
+        )
+        req_call = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        self.assertTrue(req_call.video)
+        prof = [r for r in self.voip_client.requests if type(r).__name__ == "UpdateProfileRequest"][-1]
+        self.assertIn("📹", prof.first_name)
+        self.assertIn("Project Team", prof.first_name)
+
+        # Follow-up conference.invitations refresh with callType="video" MUST NOT tear down the ringing VoIP call
+        await self.b.handle_call_event(
+            {
+                "type": "conference.invitations",
+                "invitations": [
+                    {
+                        "invitationId": "inv-gvid-1",
+                        "revision": 2,
+                        "callType": "video",
+                        "groupId": "room1@chatroom",
+                        "callerId": "wxid_alice",
+                    }
+                ],
+            }
+        )
+        self.assertIsNotNone(self.b._active_voip_call)
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_call.protocol,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: len([s for s in self.media.sent if s.get("type") == "track.start"]) >= 2
+        )
+        ready_cmd = next(c for c in self.sock.commands if c["type"] == "call.ready" and c.get("ready"))
+        self.assertEqual(
+            (ready_cmd["video"]["maxWidth"], ready_cmd["video"]["maxHeight"], ready_cmd["video"]["maxFps"]),
+            (640, 480, 15),
+        )
+        join_cmd = next(c for c in self.sock.commands if c["type"] == "call.join")
+        self.assertIs(join_cmd.get("cameraEnabled"), True)
+
+        # 5th video track (505) exceeds 4-tile cap -> automatically unwatched via call.watch(trackId=505, enabled=False)
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.watch" and c.get("trackId") == 505 and c.get("enabled") is False
+                for c in self.sock.commands
+            )
+        )
+
+        # 1) Only Alice (track 501) sends a 160x120 video frame -> 1-up native 160x120 passthrough
+        self.ntg.external_frames.clear()
+        await self.media.queue.put(
+            {
+                "type": "video.frame",
+                "trackId": 501,
+                "kind": WXCM_KIND_JPEG,
+                "flags": 0,
+                "payload": _make_jpeg_bytes(160, 120, color=(225, 225, 225)),
+            }
+        )
+        await self._wait_until(
+            lambda: any(f[1] == self.ntg_mod.StreamDevice.CAMERA for f in self.ntg.external_frames)
+        )
+        cam1 = [f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.CAMERA][-1]
+        self.assertEqual((cam1[3].width, cam1[3].height), (160, 120))
+
+        # 2) Bob (track 502) also sends a 160x120 frame -> transitions to 2-up vertical split composite!
+        self.ntg.external_frames.clear()
+        await self.media.queue.put(
+            {
+                "type": "video.frame",
+                "trackId": 502,
+                "kind": WXCM_KIND_JPEG,
+                "flags": 0,
+                "payload": _make_jpeg_bytes(160, 120, color=(85, 85, 85)),
+            }
+        )
+        await self._wait_until(
+            lambda: any(
+                f[1] == self.ntg_mod.StreamDevice.CAMERA and f[3].height > 120
+                for f in self.ntg.external_frames
+            )
+        )
+        cam2 = [f for f in self.ntg.external_frames if f[1] == self.ntg_mod.StreamDevice.CAMERA][-1]
+        gw, gh = cam2[3].width, cam2[3].height
+        self.assertGreater(gh, gw)
+        self.assertGreater(cam2[2][(gh // 4) * gw + (gw // 2)], 180)
+        self.assertLess(cam2[2][(gh * 3 // 4) * gw + (gw // 2)], 130)
+
+        # 3) Bob (p2) turns off camera via call.control -> MUST NOT blind Alice's video (entry["remote_camera"] bug),
+        # immediately snaps back to Alice's 1-up 160x120 AND promotes track 505 to watched!
+        self.ntg.external_frames.clear()
+        await self.b.handle_call_event(
+            {
+                "type": "call.control",
+                "callId": "conf-vid-1",
+                "participantId": "p2",
+                "control": {"kind": "camera", "enabled": False},
+            }
+        )
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.watch" and c.get("trackId") == 505 and c.get("enabled") is True
+                for c in self.sock.commands
+            )
+        )
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+        await self._wait_until(
+            lambda: any(
+                f[1] == self.ntg_mod.StreamDevice.CAMERA and (f[3].width, f[3].height) == (160, 120)
+                for f in self.ntg.external_frames
+            )
+        )
+
+        # 4) Uplink 960x720 camera frame from Telegram in a conference call is clamped to <= 640x480
+        self.media.sent_bytes.clear()
+        big_cam = _make_i420_quadrant_frame(960, 720)
+        for idx in range(2):
+            self.ntg.emit_remote_frames(
+                999,
+                self.ntg_mod.StreamDevice.CAMERA,
+                [
+                    self.ntg_mod.Frame(
+                        ssrc=77,
+                        data=big_cam,
+                        frame_data=self.ntg_mod.FrameData(
+                            3000 + idx * 80,
+                            self.ntg_mod.VideoRotation.VIDEO_ROTATION_0,
+                            960,
+                            720,
+                        ),
+                    )
+                ],
+            )
+            await asyncio.sleep(0.08)
+        await self._wait_until(lambda: len(self.media.sent_bytes) >= 1, timeout=3.0)
+        tx_pkt = decode_wxcm_frame(self.media.sent_bytes[0])
+        assert tx_pkt is not None
+        if tx_pkt["kind"] == WXCM_KIND_JPEG:
+            with Image.open(io.BytesIO(tx_pkt["payload"])) as im:
+                self.assertLessEqual(max(im.size), 640)
+                self.assertLessEqual(min(im.size), 480)
+        else:
+            sps_sz = parse_annexb_sps_size(WXCM_KIND_H264, tx_pkt["payload"])
+            assert sps_sz is not None
+            self.assertLessEqual(max(sps_sz), 640)
+            self.assertLessEqual(min(sps_sz), 480)
+
+        # 5) Remaining remote peers disable cameras -> CAPTURE.camera turns off cleanly (no frozen frame)
+        for pid in ("p1", "p3", "p4", "p5"):
+            await self.b.handle_call_event(
+                {
+                    "type": "call.control",
+                    "callId": "conf-vid-1",
+                    "participantId": pid,
+                    "control": {"kind": "camera", "enabled": False},
+                }
+            )
+        await self._wait_until(
+            lambda: self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera is None
+        )
+
+    async def test_native_group_video_dial_midcall_voice_upgrade_and_reverse_call(self):
+        self.b.store.link("room1@chatroom", -730, "Project Team")
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480, "maxFps": 15},
+                        },
+                    ],
+                    "receiveTracks": [],
+                },
+            ),
+        )
+
+        call_seq = 0
+
+        async def on_cmd(cmd: dict):
+            nonlocal call_seq
+            if cmd["type"] in ("call.dial", "call.join"):
+                call_seq += 1
+                cid = f"gvid-seq-{call_seq}"
+                asyncio.create_task(
+                    self.b.handle_call_event(
+                        {
+                            "type": "call.state",
+                            "call": {
+                                "callId": cid,
+                                "revision": 2,
+                                "kind": "conference",
+                                "callType": cmd.get("callType") or ("video" if cmd.get("cameraEnabled") else "voice"),
+                                "groupId": "room1@chatroom",
+                                "direction": "outgoing" if cmd["type"] == "call.dial" else "incoming",
+                                "state": "connected",
+                                "ownedByThisClient": True,
+                            },
+                        }
+                    )
+                )
+                return {"type": "command.result", "status": "accepted", "callId": cid, "ownerToken": f"ot-{cid}"}
+            return {"type": "command.result", "status": "accepted"}
+
+        self.sock.on_command = on_cmd
+
+        # 1) Outgoing group /call -> press [📹 原生群视频呼叫（1 人）] -> video callback ring -> call.dial(video, cameraEnabled=True)
+        await self.b.on_tg_message(tg_event(-730, 81, "/call"))
+        gcard = self.b.bot.sent[-1]
+        pick_t0 = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+        await self.b.on_bot_callback(_CallbackEvent(999, pick_t0, chat_id=-730, msg_id=gcard.id))
+        vid_cb = next(d for _, d in _callback_buttons(gcard) if d.startswith(b"voipd:") and d.endswith(b":video"))
+        await self.b.on_bot_callback(_CallbackEvent(999, vid_cb, chat_id=-730, msg_id=gcard.id))
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        req_c1 = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        self.assertTrue(req_c1.video)
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c1.protocol,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: any(c.get("type") == "call.dial" and c.get("callType") == "video" for c in self.sock.commands)
+        )
+        dial_cmd1 = next(c for c in self.sock.commands if c.get("type") == "call.dial")
+        self.assertIs(dial_cmd1.get("cameraEnabled"), True)
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-1"]["terminal"] = True
+
+        # 2) Group VOICE call -> starts with CAPTURE.camera = None, then seamlessly upgrades mid-call when remote video
+        # arrives OR owner turns on camera in Telegram!
+        self.sock.commands.clear()
+        self.media = _FakeMediaSocket()
+        await self.b.on_tg_message(tg_event(-730, 82, "/call"))
+        gcard2 = self.b.bot.sent[-1]
+        pick2 = next(d for _, d in _callback_buttons(gcard2) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+        await self.b.on_bot_callback(_CallbackEvent(999, pick2, chat_id=-730, msg_id=gcard2.id))
+        voice_cb2 = next(d for _, d in _callback_buttons(gcard2) if d.startswith(b"voipd:") and d.endswith(b":voice"))
+        await self.b.on_bot_callback(_CallbackEvent(999, voice_cb2, chat_id=-730, msg_id=gcard2.id))
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        req_c2 = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+        self.assertFalse(req_c2.video)
+        self.assertIsNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.PLAYBACK))].camera)
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallAccepted(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    access_hash=888000111,
+                    date=1700000000,
+                    admin_id=777,
+                    participant_id=999,
+                    g_b=b"\xcc" * 256,
+                    protocol=req_c2.protocol,
+                )
+            )
+        )
+        await self._wait_until(lambda: self.b.has_voip_session("gvid-seq-2"))
+        ready2 = next(c for c in self.sock.commands if c.get("type") == "call.ready" and c.get("ready"))
+        self.assertIn("video", ready2)
+
+        self.ntg.external_frames.clear()
+        await self.media.queue.put(
+            {
+                "type": "track.added",
+                "callId": "gvid-seq-2",
+                "track": {"media": "video", "id": 601, "direction": "receive", "participantId": "p1", "active": True, "format": {"codec": "jpeg"}},
+            }
+        )
+        await self.media.queue.put(
+            {"type": "video.frame", "trackId": 601, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": _make_jpeg_bytes(160, 120)}
+        )
+        await self._wait_until(
+            lambda: any(f[1] == self.ntg_mod.StreamDevice.CAMERA for f in self.ntg.external_frames)
+        )
+        self.assertIsNotNone(self.ntg.stream_sources[(999, int(self.ntg_mod.StreamMode.CAPTURE))].camera)
+
+        self.ntg.emit_remote_source(999, self.ntg_mod.StreamDevice.CAMERA, self.ntg_mod.StreamStatus.ACTIVE)
+        await self._wait_until(
+            lambda: any(c.get("type") == "call.camera" and c.get("enabled") is True for c in self.sock.commands)
+        )
+        await self._wait_until(
+            lambda: any(s.get("type") == "track.start" and s.get("trackId") == 65537 for s in self.media.sent)
+        )
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-2"]["terminal"] = True
+
+        # 3) Reverse incoming Telegram VIDEO call from owner bridges a selected group /call picker as group video!
+        self.sock.commands.clear()
+        self.media = _FakeMediaSocket()
+        await self.b.on_tg_message(tg_event(-730, 83, "/call"))
+        gcard3 = self.b.bot.sent[-1]
+        pick3 = next(d for _, d in _callback_buttons(gcard3) if d.startswith(b"dialp:") and d.endswith(b":t0"))
+        await self.b.on_bot_callback(_CallbackEvent(999, pick3, chat_id=-730, msg_id=gcard3.id))
+
+        proto = types.PhoneCallProtocol(
+            min_layer=92, max_layer=92, udp_p2p=True, udp_reflector=True, library_versions=["8.0.0"]
+        )
+        conn = types.PhoneConnectionWebrtc(
+            id=1, ip="149.154.167.91", ipv6="", port=32000, username="u", password="p", turn=True, stun=True
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallRequested(
+                    id=5901,
+                    access_hash=901,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_hash=b"\x55" * 32,
+                    protocol=proto,
+                    video=True,
+                )
+            )
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCall(
+                    id=5901,
+                    access_hash=901,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_or_b=b"\xee" * 256,
+                    key_fingerprint=987654321,
+                    protocol=proto,
+                    connections=[conn],
+                    start_date=1700000001,
+                    p2p_allowed=True,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.dial"
+                and c.get("callType") == "video"
+                and (c.get("target") or {}).get("kind") == "conference"
+                for c in self.sock.commands
+            )
+        )
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-3"]["terminal"] = True
+
+        # 4) Reverse incoming Telegram VIDEO call from owner also joins a live unjoined conference video invitation!
+        self.sock.commands.clear()
+        self.media = _FakeMediaSocket()
+        await self.b.handle_call_event(
+            {
+                "type": "conference.invitations",
+                "invitations": [
+                    {
+                        "invitationId": "inv-rev-vid",
+                        "revision": 1,
+                        "callType": "video",
+                        "groupId": "room1@chatroom",
+                        "callerId": "wxid_alice",
+                    }
+                ],
+            }
+        )
+        await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+        # Simulate ring missed/timed out while invitation stays live in WeChat
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallDiscarded(
+                    id=self.b._active_voip_call["tg_call_id"],
+                    reason=types.PhoneCallDiscardReasonMissed(),
+                )
+            )
+        )
+        await self._wait_until(lambda: self.b._active_voip_call is None)
+
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCallRequested(
+                    id=5902,
+                    access_hash=902,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_hash=b"\x66" * 32,
+                    protocol=proto,
+                    video=True,
+                )
+            )
+        )
+        await self.voip_client.fire_raw(
+            types.UpdatePhoneCall(
+                phone_call=types.PhoneCall(
+                    id=5902,
+                    access_hash=902,
+                    date=1700000000,
+                    admin_id=999,
+                    participant_id=777,
+                    g_a_or_b=b"\xee" * 256,
+                    key_fingerprint=987654321,
+                    protocol=proto,
+                    connections=[conn],
+                    start_date=1700000001,
+                    p2p_allowed=True,
+                )
+            )
+        )
+        await self._wait_until(
+            lambda: any(
+                c.get("type") == "call.join"
+                and c.get("invitationId") == "inv-rev-vid"
+                and c.get("cameraEnabled") is True
+                for c in self.sock.commands
+            )
+        )
+        await self.b._teardown_active_voip_call(discard_tg=True)
+        self.b._active_calls["gvid-seq-4"]["terminal"] = True
+
 
 class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -2267,7 +3200,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
@@ -2288,6 +3221,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             voip_client=self.voip_client,
             ntg_module=self.ntg_mod,
         )
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -2396,6 +3330,183 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         finally:
             if not task.done():
                 task.cancel()
+
+    async def test_h264_encoder_low_latency_flush_inflight_idr_dedup_same_aspect_resize_and_decoder_padding(self):
+        from unittest import mock
+        import time
+
+        # 1) Encoder _reader_loop must flush <32 KiB non-IDR P-frames in <15ms (not a hard 30ms timeout per frame)
+        idr_au = (
+            b"\x00\x00\x00\x01\x09\xf0"
+            b"\x00\x00\x00\x01\x67\x42\xc0\x1e\xd9\x01\x40\x5f\xf2\xe0\x22\x00\x00\x03\x00\x02\x00\x00\x03\x00\x64\x1e\x2c\x5c\x90"
+            b"\x00\x00\x00\x01\x68\xcb\x83\xcb\x20"
+            b"\x00\x00\x00\x01\x65\x88" + (b"\x44" * 8000)
+        )
+        p_au = b"\x00\x00\x00\x01\x09\xf0\x00\x00\x00\x01\x41\x9a" + (b"\x33" * 4000)
+        emitted_times: list[float] = []
+        emitted_pkts: list[tuple[int, int, bytes]] = []
+
+        async def _on_enc_pkt(k: int, fl: int, p: bytes) -> None:
+            emitted_times.append(time.perf_counter())
+            emitted_pkts.append((k, fl, p))
+
+        enc = FFmpegVideoEncoder(codec="h264", max_width=1280, max_height=720, max_fps=20, on_packet=_on_enc_pkt)
+        enc.codec = "h264"
+        reader = asyncio.StreamReader()
+        fake_proc = SimpleNamespace(stdout=reader, stdin=None, stderr=None, returncode=None)
+        enc._proc = fake_proc  # type: ignore[assignment]
+        rtask = asyncio.create_task(enc._reader_loop(fake_proc, "h264"))  # type: ignore[arg-type]
+        try:
+            reader.feed_data(idr_au)
+            await self._wait_until(lambda: len(emitted_pkts) == 1, timeout=1.0)
+            p_latencies_ms: list[float] = []
+            for _ in range(3):
+                t_feed = time.perf_counter()
+                prev_len = len(emitted_pkts)
+                reader.feed_data(p_au)
+                await self._wait_until(lambda n=prev_len: len(emitted_pkts) > n, timeout=1.0)
+                p_latencies_ms.append((emitted_times[-1] - t_feed) * 1000.0)
+            self.assertLess(
+                max(p_latencies_ms),
+                18.0,
+                f"Encoder _reader_loop added excessive per-frame timeout delay: {p_latencies_ms}ms",
+            )
+        finally:
+            reader.feed_eof()
+            await asyncio.wait_for(rtask, timeout=1.0)
+
+        # 2) Encoder deduplicates force_keyframe() while initial IDR is already pending & scales same-aspect WebRTC
+        # resolution drops (640x360 -> 320x180) without killing/restarting ffmpeg subprocess
+        spawned_procs: list[SimpleNamespace] = []
+        stdin_writes: list[bytes] = []
+
+        class _RecStdin:
+            def write(self, b: bytes) -> None:
+                stdin_writes.append(bytes(b))
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                return None
+
+        async def _fake_spawn(*cmd, **kw):
+            p = SimpleNamespace(
+                stdin=_RecStdin(),
+                stdout=asyncio.StreamReader(),
+                stderr=asyncio.StreamReader(),
+                returncode=None,
+                kill=lambda: None,
+                wait=lambda: asyncio.sleep(0),
+            )
+            p.stderr.feed_eof()
+            spawned_procs.append(p)
+            return p
+
+        enc2 = FFmpegVideoEncoder(
+            codec="h264",
+            max_width=1280,
+            max_height=720,
+            max_fps=24,
+            on_packet=lambda k, fl, p: asyncio.sleep(0),
+            ffmpeg_path="fake-ffmpeg",
+        )
+        enc2.codec = "h264"
+        with mock.patch("bridge.voip_media.asyncio.create_subprocess_exec", side_effect=_fake_spawn):
+            try:
+                await enc2.push_i420(_make_i420_quadrant_frame(640, 360), 640, 360, rotation_deg=90)
+                await self._wait_until(lambda: len(stdin_writes) == 1, timeout=1.0)
+                self.assertEqual(len(spawned_procs), 1)
+                self.assertEqual(len(stdin_writes[0]), 640 * 360 * 3 // 2)
+
+                # Duplicate force_keyframe() while first IDR is still pending must NOT respawn ffmpeg
+                enc2.force_keyframe()
+                await asyncio.sleep(0.22)
+                await enc2.push_i420(_make_i420_quadrant_frame(640, 360), 640, 360, rotation_deg=90)
+                await self._wait_until(lambda: len(stdin_writes) == 2, timeout=1.0)
+                self.assertEqual(len(spawned_procs), 1, "Duplicate force_keyframe while IDR pending killed ffmpeg")
+
+                # Same-aspect WebRTC step-down (320x180, 16:9, rot=90) scales into running 640x360 pipe (0 respawns)
+                await asyncio.sleep(0.05)
+                await enc2.push_i420(_make_i420_quadrant_frame(320, 180), 320, 180, rotation_deg=90)
+                await self._wait_until(lambda: len(stdin_writes) == 3, timeout=1.0)
+                self.assertEqual(len(spawned_procs), 1, "Same-aspect WebRTC resolution step killed ffmpeg")
+                self.assertEqual(len(stdin_writes[2]), 640 * 360 * 3 // 2)
+            finally:
+                for p in spawned_procs:
+                    p.stdout.feed_eof()
+                await enc2.close()
+
+        # 3) Decoder primes frame #0 to 32 KiB and frames #1..2 to 4 KiB (so FFmpeg startup probing exits cleanly on
+        # Linux pipe2), then writes compact (<512B) steady-state P-frames (#3+) without 4 KiB zero-pad, and drops
+        # post-discontinuity P-frames while immediately requesting a fresh keyframe
+        dec_stdin_writes: list[bytes] = []
+        dec_procs: list[SimpleNamespace] = []
+
+        async def _fake_dec_spawn(*cmd, **kw):
+            class _DecIn:
+                def write(self, b: bytes) -> None:
+                    dec_stdin_writes.append(bytes(b))
+
+                async def drain(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    return None
+
+            p = SimpleNamespace(
+                stdin=_DecIn(),
+                stdout=asyncio.StreamReader(),
+                stderr=asyncio.StreamReader(),
+                returncode=None,
+                kill=lambda: None,
+                wait=lambda: asyncio.sleep(0),
+            )
+            p.stderr.feed_eof()
+            dec_procs.append(p)
+            return p
+
+        kf_needed: list[int] = []
+        dec = FFmpegVideoDecoder(
+            out_width=320,
+            out_height=180,
+            on_frame=lambda raw, w, h, r: asyncio.sleep(0),
+            on_keyframe_needed=lambda: self._append_async(kf_needed, 1),
+            keyframe_cooldown=0.0,
+            ffmpeg_path="fake-ffmpeg",
+        )
+        small_idr = (
+            b"\x00\x00\x00\x01\x67\x42\xc0\x1e\xd9\x01\x40\x5f\xf2\xe0\x22\x00\x00\x03\x00\x02\x00\x00\x03\x00\x64\x1e\x2c\x5c\x90"
+            b"\x00\x00\x00\x01\x68\xcb\x83\xcb\x20"
+            b"\x00\x00\x00\x01\x65\x88" + (b"\x11" * 120)
+        )
+        small_p = b"\x00\x00\x00\x01\x41\x9a" + (b"\x22" * 140)
+        with mock.patch("bridge.voip_media.asyncio.create_subprocess_exec", side_effect=_fake_dec_spawn):
+            try:
+                await dec.push_packet(WXCM_KIND_H264, 0x01, small_idr)
+                await self._wait_until(lambda: len(dec_stdin_writes) == 1, timeout=1.0)
+                self.assertGreaterEqual(len(dec_stdin_writes[0]), 32768)
+
+                await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
+                await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
+                await dec.push_packet(WXCM_KIND_H264, 0x00, small_p)
+                normal_p = b"\x00\x00\x00\x01\x41\x9a" + (b"\x33" * 1500)
+                await dec.push_packet(WXCM_KIND_H264, 0x00, normal_p)
+                await self._wait_until(lambda: len(dec_stdin_writes) == 5, timeout=1.0)
+                self.assertEqual(len(dec_stdin_writes[1]), 4096)
+                self.assertEqual(len(dec_stdin_writes[2]), 4096)
+                self.assertEqual(len(dec_stdin_writes[3]), 1024)
+                self.assertEqual(len(dec_stdin_writes[4]), len(normal_p) + 6 + 4)
+
+                # Post-drop discontinuity P-frame via VoipCallSession._on_wx_video_frame must request keyframe & skip decode
+                await dec.push_packet(WXCM_KIND_H264, 0x00, small_p, discontinuity=True)
+                await asyncio.sleep(0.02)
+                self.assertEqual(len(dec_stdin_writes), 5, "Broken P-frame after discontinuity must not reach decoder")
+                self.assertEqual(len(kf_needed), 1)
+            finally:
+                for p in dec_procs:
+                    p.stdout.feed_eof()
+                await dec.close()
 
     async def test_reverse_call_aborted_before_confirm_resets_offer_and_dial_flags(self):
         proto = types.PhoneCallProtocol(
@@ -2657,37 +3768,40 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             on_packet=lambda k, fl, p: self._append_async(h264_pkts, (k, fl, p)),
             ffmpeg_path=ffmpeg,
         )
-        dec_frames: list[int] = []
+        dec_frames: list[tuple[int, int]] = []
         dec = FFmpegVideoDecoder(
             out_width=160,
-            out_height=120,
-            on_frame=lambda raw, w, h, r: self._append_async(dec_frames, len(raw)),
+            out_height=160,
+            on_frame=lambda raw, w, h, r: self._append_async(dec_frames, (w, h)),
             ffmpeg_path=ffmpeg,
         )
         try:
             src = _make_i420_quadrant_frame(160, 120)
-            for _ in range(3):
+            for _ in range(4):
                 await enc.push_i420(src, 160, 120, 0)
                 await asyncio.sleep(0.05)
             for _ in range(40):
-                if h264_pkts:
+                if len(h264_pkts) >= 3:
                     break
                 await asyncio.sleep(0.03)
-            self.assertTrue(h264_pkts)
-            await dec.push_packet(h264_pkts[0][0], h264_pkts[0][1], h264_pkts[0][2])
+            self.assertGreaterEqual(len(h264_pkts), 3)
+            for hk, hfl, hp in h264_pkts:
+                await dec.push_packet(hk, hfl, hp)
             for _ in range(40):
                 if dec._proc is not None:
                     break
                 await asyncio.sleep(0.02)
             self.assertIsNotNone(dec._proc)
 
-            # Switching to JPEG stops the FFmpeg child process immediately
-            await dec.push_packet(WXCM_KIND_JPEG, 0, _make_jpeg_bytes(160, 120))
+            # Switching to JPEG stops the FFmpeg child process immediately and discards stale queued H.264 packets
+            prev_count = len(dec_frames)
+            await dec.push_packet(WXCM_KIND_JPEG, 0, _make_jpeg_bytes(120, 160))
             for _ in range(40):
-                if dec._proc is None and len(dec_frames) >= 1:
+                if dec._proc is None and len(dec_frames) > prev_count:
                     break
                 await asyncio.sleep(0.02)
             self.assertIsNone(dec._proc)
+            self.assertEqual(dec_frames[-1], (120, 160))
         finally:
             await enc.close()
             await dec.close()
@@ -2848,8 +3962,6 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="http://127.0.0.1/wxcall",
                 web_app_listen="127.0.0.1:0",
             ),
@@ -2954,7 +4066,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         cfg2 = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "relogin.toml",
         )
         ntg_mod, _ = make_fake_ntgcalls_module()
@@ -3690,6 +4802,453 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 bridge_ntg = None
                 await asyncio.to_thread(ntg_ref.clear)
 
+    async def test_real_ntgcalls_speech_clarity_under_main_loop_freeze_and_dtx_jitter(self):
+        """Real ntgcalls WebRTC P2P + real CallsSocket WS under +90ms jitter, 440ms DTX gap, and two 180ms main-loop freezes."""
+        import json
+        import math
+        import os
+        import threading
+        import time
+        from aiohttp import WSMsgType, web
+        from bridge.wechat import WeChatClient, encode_wxcm_frame
+
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("ntgcalls binary not installed")
+
+        p_bytes = bytes.fromhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+
+        def _synth_fm_phrase(base_hz: float, mod_hz: float, rate_hz: float, dur_s: float = 0.80) -> bytes:
+            sr = 16000
+            total = round(sr * dur_s)
+            ramp = round(sr * 0.020)
+            phase = 0.0
+            out = array.array("h", [0] * total)
+            for i in range(total):
+                t = i / sr
+                inst_f = base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * t)
+                phase += 2.0 * math.pi * inst_f / sr
+                env = 1.0
+                if i < ramp:
+                    env = 0.5 * (1.0 - math.cos(math.pi * i / ramp))
+                elif total - 1 - i < ramp:
+                    env = 0.5 * (1.0 - math.cos(math.pi * (total - 1 - i) / ramp))
+                out[i] = round(11000.0 * env * math.sin(phase))
+            return out.tobytes()
+
+        def _zc_freq_hz(win: array.array, sr: int = 48000) -> float:
+            crossings: list[float] = []
+            prev = float(win[0])
+            for idx in range(1, len(win)):
+                cur = float(win[idx])
+                if prev <= 0.0 < cur:
+                    frac = -prev / max(1e-6, cur - prev)
+                    crossings.append((idx - 1) + frac)
+                prev = cur
+            if len(crossings) < 2:
+                return 0.0
+            span = crossings[-1] - crossings[0]
+            return ((len(crossings) - 1) * sr / span) if span > 0 else 0.0
+
+        def _fm_trajectory_error(
+            seg_wins: list[array.array], base_hz: float, mod_hz: float, rate_hz: float
+        ) -> tuple[float, int]:
+            # Trim 3 edge windows (60ms) on each side to exclude raised-cosine onset/offset ramps.
+            # Allow up to 2 single-window (20ms) libwebrtc NetEq pitch-preserving PreemptiveExpand/Accelerate
+            # buffer adaptations across an 800ms phrase under +90ms Wi-Fi jitter while still flagging any
+            # garbled/noisy window (>45 Hz instantaneous pitch error) or multi-frame crush/dropout.
+            core = seg_wins[3:-3] if len(seg_wins) > 8 else seg_wins
+            meas = [_zc_freq_hz(w, 48000) for w in core]
+            if not meas:
+                return 0.0, 0
+            max_adj = 2
+            best_rms = 1e9
+            best_bad = len(meas)
+            for shift_idx in range(-75, 76):  # search [-150ms, +150ms] constant phase offset in 2ms steps
+                tau = 0.060 + shift_idx * 0.002
+                # DP state: (net_step_offset in [-max_adj..max_adj], used_adjustments in [0..max_adj]) -> (sum_sq, bad)
+                dp: dict[tuple[int, int], tuple[float, int]] = {}
+                e0 = abs(meas[0] - (base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * tau)))
+                dp[(0, 0)] = (e0 * e0, 1 if e0 > 45.0 else 0)
+                for k in range(1, len(meas)):
+                    nxt: dict[tuple[int, int], tuple[float, int]] = {}
+                    m = meas[k]
+                    for (off, used), (sq_prev, bad_prev) in dp.items():
+                        for d_off, cost in ((0, 0), (-1, 1), (1, 1)):
+                            u2 = used + cost
+                            o2 = off + d_off
+                            if u2 > max_adj or abs(o2) > max_adj:
+                                continue
+                            t_ref = tau + (k + o2) * 0.020
+                            err = abs(m - (base_hz + mod_hz * math.sin(2.0 * math.pi * rate_hz * t_ref)))
+                            cand = (sq_prev + err * err, bad_prev + (1 if err > 45.0 else 0))
+                            cur = nxt.get((o2, u2))
+                            if cur is None or cand[0] < cur[0]:
+                                nxt[(o2, u2)] = cand
+                    dp = nxt
+                sq_best, bad_cnt = min(dp.values(), key=lambda item: item[0])
+                rms = math.sqrt(sq_best / len(meas))
+                if rms < best_rms:
+                    best_rms = rms
+                    best_bad = bad_cnt
+            return best_rms, best_bad
+
+        phrase1_pcm = _synth_fm_phrase(480.0, 180.0, 2.5, 0.80)
+        phrase2_pcm = _synth_fm_phrase(760.0, 180.0, 3.0, 0.80)
+
+        # External thread running mock agent-wechat WS media server + remote Telegram peer audio sender
+        wx_uplink_wxcm: list[bytes] = []
+        server_ready = threading.Event()
+        track_started_ev = threading.Event()
+        stream_done_ev = threading.Event()
+        stop_wx_ev = threading.Event()
+        wx_port_box: list[int] = []
+        active_ws_box: list[web.WebSocketResponse] = []
+        wx_loop_box: list[asyncio.AbstractEventLoop] = []
+
+        def _wx_daemon_thread() -> None:
+            wloop = asyncio.new_event_loop()
+            asyncio.set_event_loop(wloop)
+            wx_loop_box.append(wloop)
+
+            async def _media_ws_handler(request: web.Request) -> web.WebSocketResponse:
+                ws = web.WebSocketResponse(max_msg_size=4 * 1024 * 1024)
+                await ws.prepare(request)
+                active_ws_box.append(ws)
+                async for msg in ws:
+                    if msg.type == WSMsgType.TEXT:
+                        data = json.loads(msg.data)
+                        if data.get("type") == "media.attach":
+                            await ws.send_str(
+                                json.dumps(
+                                    {
+                                        "type": "media.ready",
+                                        "protocolVersion": 4,
+                                        "sendTracks": [
+                                            {
+                                                "media": "audio",
+                                                "id": 1,
+                                                "generation": 1,
+                                                "direction": "send",
+                                                "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                                            }
+                                        ],
+                                        "receiveTracks": [
+                                            {
+                                                "media": "audio",
+                                                "id": 2,
+                                                "generation": 1,
+                                                "direction": "receive",
+                                                "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                                            }
+                                        ],
+                                    }
+                                )
+                            )
+                        elif data.get("type") == "track.start":
+                            track_started_ev.set()
+                    elif msg.type == WSMsgType.BINARY:
+                        wx_uplink_wxcm.append(bytes(msg.data))
+                return ws
+
+            async def _serve() -> None:
+                app = web.Application()
+                app.router.add_get("/api/v1/accounts/{acc}/calls/{cid}/media", _media_ws_handler)
+                runner = web.AppRunner(app)
+                await runner.setup()
+                site = web.TCPSite(runner, "127.0.0.1", 0)
+                await site.start()
+                sockets = site._server.sockets  # type: ignore[union-attr]
+                wx_port_box.append(int(sockets[0].getsockname()[1]))
+                server_ready.set()
+                while not stop_wx_ev.is_set():
+                    await asyncio.sleep(0.02)
+                for ws in list(active_ws_box):
+                    if not ws.closed:
+                        await ws.close()
+                await runner.cleanup()
+
+            try:
+                wloop.run_until_complete(_serve())
+            finally:
+                wloop.close()
+
+        wx_thread = threading.Thread(target=_wx_daemon_thread, name="test-agent-wechat-ws", daemon=True)
+        wx_thread.start()
+        self.assertTrue(server_ready.wait(timeout=5.0))
+        wx_loop = wx_loop_box[0]
+
+        loop = asyncio.get_running_loop()
+        orig_base = self.b.wx.base
+        orig_acc = self.b.wx.account
+        orig_call_media = self.b.wx.call_media
+        self.b.wx.base = f"http://127.0.0.1:{wx_port_box[0]}/api/v1/"
+        self.b.wx.account = "acc_1"
+        self.b.wx.call_media = WeChatClient.call_media.__get__(self.b.wx, WeChatClient)
+
+        self.b._ntg_module_override = real_ntg
+        self.b._ntg = None
+        _, bridge_ntg = self.b._ensure_ntg()
+        peer_ntg = real_ntg.NTgCalls()
+        peer_rx_pcm = bytearray()
+        connected = asyncio.Event()
+        conn_tags: set[str] = set()
+
+        bridge_ntg.on_signaling_data(
+            lambda uid, data, p=peer_ntg: loop.call_soon_threadsafe(p.send_signaling_data, 2, bytes(data))
+        )
+        peer_ntg.on_signaling_data(
+            lambda uid, data, b_ntg=bridge_ntg: loop.call_soon_threadsafe(b_ntg.send_signaling_data, 999, bytes(data))
+        )
+
+        def _note_conn(tag: str, st: object) -> None:
+            if "CONNECTED" in str(getattr(st, "state", st)).upper():
+                conn_tags.add(tag)
+                if len(conn_tags) >= 2:
+                    loop.call_soon_threadsafe(connected.set)
+
+        bridge_ntg.on_connection_change(lambda uid, st: _note_conn("bridge", st))
+        peer_ntg.on_connection_change(lambda uid, st: _note_conn("peer", st))
+        peer_ntg.on_frames(lambda uid, mode, dev, frames: [peer_rx_pcm.extend(bytes(f.data)) for f in frames])
+
+        entry = self.b._new_call_entry(
+            "real-speech-1",
+            kind="direct",
+            call_type="voice",
+            caller_id="wxid_alice",
+            caller_name="Alice",
+            thread_id="wxid_alice",
+            stage="connected",
+            revision=1,
+        )
+        entry.update(claimed_by="voip", answered_by_tg=True, answered_by_voip=True)
+        ctx = {
+            "mode": "incoming_offer",
+            "user_id": 999,
+            "wx_call_id": "real-speech-1",
+            "entry": entry,
+            "video": False,
+            "accepted": True,
+            "tasks": set(),
+        }
+        self.b._active_voip_call = ctx
+
+        try:
+            await bridge_ntg.create_p2p_call(999)
+            await self.b._configure_ntg_call_streams(real_ntg, bridge_ntg, 999, is_video=False)
+
+            await peer_ntg.create_p2p_call(2)
+            peer_desc = real_ntg.AudioDescription(real_ntg.MediaSource.EXTERNAL, 48000, 1, "external", True)
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.CAPTURE, real_ntg.MediaDescription(peer_desc, None, None, None)
+            )
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.PLAYBACK, real_ntg.MediaDescription(peer_desc, None, None, None)
+            )
+
+            g_a_hash = await bridge_ntg.init_exchange(999, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), None)
+            g_b = await peer_ntg.init_exchange(2, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), g_a_hash)
+            auth = await bridge_ntg.exchange_keys(999, g_b, 0)
+            await peer_ntg.exchange_keys(2, auth.g_a_or_b, auth.key_fingerprint)
+
+            vers = bridge_ntg.get_protocol().library_versions
+            await bridge_ntg.connect_p2p(999, [], vers, True, None)
+            await peer_ntg.connect_p2p(2, [], vers, True, None)
+            await asyncio.wait_for(connected.wait(), timeout=5.0)
+
+            self.b._start_voip_media_session(ctx, entry, "ot-speech", True)
+            await asyncio.to_thread(track_started_ev.wait, 3.0)
+            self.assertTrue(track_started_ev.is_set(), "VoipCallSession did not send track.start over CallsSocket")
+            # Allow 5 initial 60ms Opus keepalive RTP packets so libwebrtc NetEq settles initial playout cadence
+            await asyncio.sleep(0.30)
+            peer_rx_pcm.clear()
+
+            async def _external_media_workload(p_ntg=peer_ntg) -> None:
+                ws = active_ws_box[0]
+                t0 = wloop_now = asyncio.get_running_loop().time()
+                _ = wloop_now
+                # Build FIFO TCP arrival schedule for Phrase 1 (0..800ms), 440ms DTX gap, Phrase 2 (1240..2040ms)
+                jitter_p1 = {5: 0.075, 6: 0.045, 12: 0.085, 13: 0.050, 17: 0.035}
+                jitter_p2 = {2: 0.040, 6: 0.090, 7: 0.055, 14: 0.070}
+                schedule: list[tuple[float, int, int, bytes]] = []
+                last_send = 0.0
+                seq = 0
+                for idx in range(20):
+                    ideal = idx * 0.040
+                    send_at = max(last_send, ideal + jitter_p1.get(idx, 0.0))
+                    last_send = send_at
+                    seq += 1
+                    chunk = phrase1_pcm[idx * 1280:(idx + 1) * 1280]
+                    schedule.append((send_at, seq, idx * 40_000, chunk))
+                base_p2 = 0.800 + 0.440  # 440ms DTX silence gap with zero WeChat packets
+                for idx in range(20):
+                    ideal = base_p2 + idx * 0.040
+                    send_at = max(last_send, ideal + jitter_p2.get(idx, 0.0))
+                    last_send = send_at
+                    seq += 1
+                    chunk = phrase2_pcm[idx * 1280:(idx + 1) * 1280]
+                    schedule.append((send_at, seq, 1_240_000 + idx * 40_000, chunk))
+
+                async def _send_wx_downlink() -> None:
+                    rloop = asyncio.get_running_loop()
+                    for send_off, s_no, ts_us, pcm_chunk in schedule:
+                        rem = (t0 + send_off) - rloop.time()
+                        if rem > 0:
+                            await asyncio.sleep(rem)
+                        frame = encode_wxcm_frame(
+                            2, 1, pcm_chunk, kind=WXCM_KIND_PCM_S16LE, sequence=s_no, timestamp_micros=ts_us
+                        )
+                        await ws.send_bytes(frame)
+
+                async def _send_tg_uplink() -> None:
+                    rloop = asyncio.get_running_loop()
+                    tg_pos = 0
+                    for step in range(108):  # 2.16s of 48kHz speech: 60ms vowels (11000) + 60ms consonants (240)
+                        amp = 240.0 if (step % 6 >= 3) else 11000.0
+                        ts_ms = int(rloop.time() * 1000)
+                        for _ in range(2):
+                            tg_10ms = array.array(
+                                "h",
+                                [
+                                    round(amp * math.sin(2.0 * math.pi * 660.0 * (tg_pos + i) / 48000.0))
+                                    for i in range(480)
+                                ],
+                            ).tobytes()
+                            tg_pos += 480
+                            await p_ntg.send_external_frame(
+                                2,
+                                real_ntg.StreamDevice.MICROPHONE,
+                                tg_10ms,
+                                real_ntg.FrameData(ts_ms, real_ntg.VideoRotation.VIDEO_ROTATION_0, 0, 0),
+                            )
+                        rem = (t0 + (step + 1) * 0.020) - rloop.time()
+                        if rem > 0:
+                            await asyncio.sleep(rem)
+
+                await asyncio.gather(_send_wx_downlink(), _send_tg_uplink())
+                stream_done_ev.set()
+
+            asyncio.run_coroutine_threadsafe(_external_media_workload(), wx_loop)
+
+            # Block the Bridge's main asyncio event loop TWICE for 180ms (simulating SQLite WAL commit / heavy batch)
+            await asyncio.sleep(0.32)
+            prev_slow = loop.slow_callback_duration
+            loop.slow_callback_duration = 0.5
+            try:
+                time.sleep(0.180)
+                await asyncio.sleep(0.95)
+                time.sleep(0.180)
+                await asyncio.sleep(0)
+            finally:
+                loop.slow_callback_duration = prev_slow
+
+            await asyncio.to_thread(stream_done_ev.wait, 6.0)
+            self.assertTrue(stream_done_ev.is_set())
+            await asyncio.sleep(0.45)
+
+            # 1) Downlink clarity: segment received 48kHz audio into 20ms (960-sample) windows
+            rx_samples = array.array("h")
+            rx_samples.frombytes(bytes(peer_rx_pcm[: len(peer_rx_pcm) & ~1]))
+            win_n = 960
+            wins = [rx_samples[i : i + win_n] for i in range(0, len(rx_samples) - win_n + 1, win_n)]
+            active_flags = [
+                math.sqrt(sum(float(s) * float(s) for s in w) / win_n) > 1800.0
+                for w in wins
+            ]
+            # Bridge single-window micro-dips (<=20ms) inside an active phrase
+            smoothed = list(active_flags)
+            for idx in range(1, len(smoothed) - 1):
+                if not smoothed[idx] and smoothed[idx - 1] and smoothed[idx + 1]:
+                    smoothed[idx] = True
+
+            segments: list[list[array.array]] = []
+            cur_seg: list[array.array] = []
+            for flag, w in zip(smoothed, wins, strict=True):
+                if flag:
+                    cur_seg.append(w)
+                elif cur_seg:
+                    if len(cur_seg) >= 5:
+                        segments.append(cur_seg)
+                    cur_seg = []
+            if len(cur_seg) >= 5:
+                segments.append(cur_seg)
+
+            self.assertEqual(
+                len(segments),
+                2,
+                f"Expected 2 intact speech phrases, got {len(segments)} segments "
+                f"(lengths={[len(s) * 20 for s in segments]}ms)",
+            )
+            p1_ms = len(segments[0]) * 20
+            p2_ms = len(segments[1]) * 20
+            self.assertTrue(
+                720 <= p1_ms <= 900,
+                f"Phrase 1 duration {p1_ms}ms distorted by dropouts or NetEq PLC static tail (expected 720..900ms)",
+            )
+            self.assertTrue(
+                720 <= p2_ms <= 900,
+                f"Phrase 2 duration {p2_ms}ms distorted by dropouts or NetEq PLC static tail (expected 720..900ms)",
+            )
+
+            rms1, bad1 = _fm_trajectory_error(segments[0], 480.0, 180.0, 2.5)
+            rms2, bad2 = _fm_trajectory_error(segments[1], 760.0, 180.0, 3.0)
+            self.assertEqual(bad1, 0, f"Phrase 1 had {bad1} time-crushed/garbled 20ms frames (RMS err={rms1:.1f}Hz)")
+            self.assertLess(rms1, 25.0, f"Phrase 1 FM speech trajectory distorted: RMS err={rms1:.1f}Hz")
+            self.assertEqual(bad2, 0, f"Phrase 2 had {bad2} time-crushed/garbled 20ms frames (RMS err={rms2:.1f}Hz)")
+            self.assertLess(rms2, 25.0, f"Phrase 2 FM speech trajectory distorted: RMS err={rms2:.1f}Hz")
+
+            # 2) Uplink clarity: continuous 20ms WXCM frames including quiet consonants survived both 180ms freezes
+            up_payloads: list[bytes] = []
+            for raw_wxcm in wx_uplink_wxcm:
+                parsed = decode_wxcm_frame(raw_wxcm)
+                if parsed and parsed["kind"] == WXCM_KIND_PCM_S16LE:
+                    self.assertEqual(len(parsed["payload"]), 640)
+                    up_payloads.append(parsed["payload"])
+            self.assertGreaterEqual(
+                len(up_payloads),
+                95,
+                f"Uplink lost frames during main-loop freeze: only {len(up_payloads)}/108 20ms chunks arrived",
+            )
+            quiet_consonants = [p for p in up_payloads if 60 <= pcm_peak(p) < 400]
+            self.assertGreaterEqual(
+                len(quiet_consonants),
+                20,
+                f"Quiet uplink consonants falsely trimmed after main-loop freezes: only {len(quiet_consonants)} survived",
+            )
+        finally:
+            entry["terminal"] = True
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            self.b.wx.base = orig_base
+            self.b.wx.account = orig_acc
+            self.b.wx.call_media = orig_call_media
+            stop_wx_ev.set()
+            try:
+                await peer_ntg.stop(2)
+            except Exception:
+                pass
+            peer_ref = [peer_ntg]
+            peer_ntg = None
+            await asyncio.to_thread(peer_ref.clear)
+            if self.b._ntg is bridge_ntg:
+                ntg_ref = [bridge_ntg]
+                self.b._ntg = None
+                bridge_ntg = None
+                await asyncio.to_thread(ntg_ref.clear)
+            await asyncio.to_thread(wx_thread.join, 3.0)
+
     async def test_portrait_video_aspect_preservation_both_directions(self):
         """Regression test for VoIP 1v1 portrait video distortion (WeChat 3.16x wide stretch & TG 4-sided black bars)."""
         from bridge.wechat import WXCM_KIND_H265
@@ -4065,6 +5624,656 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.b.store.get("voip_profile_dirty"), "")
         finally:
             voip_mod._PROFILE_MIN_INTERVAL_SECONDS = old_interval
+
+    async def test_bidirectional_av_timestamp_and_lipsync_alignment(self):
+        """Uplink WXCM A/V timestamps stay aligned across ring/encode/mute; downlink paces video to audio lip-sync."""
+        import math
+        import os
+        import time
+        from bridge.voip_media import VoipCallSession
+
+        # --- Part A (Uplink TG -> Bridge -> WeChat): shared monotonic A/V clock across 18s outgoing ring,
+        # 40ms FFmpeg video encoding latency, and 6s microphone mute/unmute gap.
+        entry_up = {
+            "call_id": "av-up-1",
+            "kind": "direct",
+            "call_type": "video",
+            "direction": "outgoing",
+            "stage": "connected",
+            "terminal": False,
+            "remote_camera": True,
+        }
+        up_media = _FakeMediaSocket()
+        sess_up = VoipCallSession(
+            self.b,
+            entry_up,
+            "tok-av",
+            True,
+            user_id=999,
+            ntg_mod=self.ntg_mod,
+            ntg=self.ntg,
+            is_video=True,
+            video_codec="jpeg",
+        )
+        # Simulate session created 18.0s earlier when outgoing call started ringing
+        sess_up._vtx_started_at -= 18.0
+        sess_up.media = up_media
+        sess_up.send_track = 1
+        sess_up.send_gen = 1
+        sess_up.video_send_track = 65537
+        sess_up.video_send_gen = 1
+        sess_up.video_send_active = True
+        sess_up._tx_audio_task = asyncio.create_task(sess_up._tx_audio_loop())
+        try:
+            await sess_up._start_send()
+            await sess_up._start_video_send()
+
+            pcm_10ms = array.array("h", [3000] * 160).tobytes()
+            sess_up.enqueue_ntg_frames(
+                self.ntg_mod.StreamDevice.MICROPHONE,
+                [(pcm_10ms, 0, 0, 0), (pcm_10ms, 0, 0, 0)],
+            )
+            await self._wait_until(lambda: len(up_media.sent_bytes) >= 1)
+            await asyncio.sleep(0.030)
+            await sess_up._on_encoded_tx_video(WXCM_KIND_JPEG, 0, b"\xff\xd8\xff\xd9")
+
+            wx_a1 = decode_wxcm_frame(up_media.sent_bytes[0])
+            wx_v1 = decode_wxcm_frame(up_media.sent_bytes[1])
+            assert wx_a1 is not None and wx_v1 is not None
+            self.assertLessEqual(
+                abs(wx_v1["timestampMicros"] - wx_a1["timestampMicros"]),
+                80_000,
+                f"Uplink A/V WXCM timestamps diverged after 18s ring: audio={wx_a1['timestampMicros']}us "
+                f"vs video={wx_v1['timestampMicros']}us",
+            )
+
+            # Simulate 0.35s microphone mute while camera keeps streaming, then unmute
+            sess_up.muted = True
+            await asyncio.sleep(0.35)
+            sess_up.muted = False
+            up_media.sent_bytes.clear()
+            sess_up.enqueue_ntg_frames(
+                self.ntg_mod.StreamDevice.MICROPHONE,
+                [(pcm_10ms, 0, 0, 0), (pcm_10ms, 0, 0, 0)],
+            )
+            await self._wait_until(lambda: len(up_media.sent_bytes) >= 1)
+            await sess_up._on_encoded_tx_video(WXCM_KIND_JPEG, 0, b"\xff\xd8\xff\xd9")
+            wx_a2 = decode_wxcm_frame(up_media.sent_bytes[0])
+            wx_v2 = decode_wxcm_frame(up_media.sent_bytes[1])
+            assert wx_a2 is not None and wx_v2 is not None
+            self.assertLessEqual(
+                abs(wx_v2["timestampMicros"] - wx_a2["timestampMicros"]),
+                60_000,
+                f"Uplink audio WXCM timestamp lagged behind video after mute gap: "
+                f"audio={wx_a2['timestampMicros']}us vs video={wx_v2['timestampMicros']}us",
+            )
+
+            # Pre-encode capture timestamp recorded by FFmpegVideoEncoder is used instead of post-encode wall time
+            origin = sess_up._ensure_av_tx_origin()
+            sess_up._video_encoder = SimpleNamespace(last_packet_capture_at=origin + 1.000, force_keyframe=lambda: None)  # type: ignore[assignment]
+            up_media.sent_bytes.clear()
+            await sess_up._on_encoded_tx_video(WXCM_KIND_JPEG, 0, b"\xff\xd8\xff\xd9")
+            wx_v_cap = decode_wxcm_frame(up_media.sent_bytes[0])
+            assert wx_v_cap is not None
+            self.assertEqual(wx_v_cap["timestampMicros"], 1_000_000)
+            sess_up._video_encoder = None
+        finally:
+            await sess_up.close()
+
+        # --- Part B (Downlink WeChat -> Bridge -> real ntgcalls WebRTC P2P -> Telegram):
+        # Simultaneous WeChat speech onset + bright video frame at timestampMicros=200_000 must arrive at
+        # Telegram's WebRTC receiver within <85ms lip-sync skew (not video leading audio by ~180-220ms),
+        # while an already-late video frame (timestampMicros behind audio) is delivered with 0 extra delay.
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("ntgcalls binary not installed")
+
+        p_bytes = bytes.fromhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+        dark_jpg = _make_jpeg_bytes(160, 120, color=(20, 20, 20))
+        bright_jpg = _make_jpeg_bytes(160, 120, color=(240, 240, 240))
+
+        loop = asyncio.get_running_loop()
+        self.b._ntg_module_override = real_ntg
+        self.b._ntg = None
+        _, bridge_ntg = self.b._ensure_ntg()
+        peer_ntg = real_ntg.NTgCalls()
+        connected = asyncio.Event()
+        conn_tags: set[str] = set()
+        audio_onset_at: list[float] = []
+        bright_video_at: list[float] = []
+
+        bridge_ntg.on_signaling_data(
+            lambda uid, data, p=peer_ntg: loop.call_soon_threadsafe(p.send_signaling_data, 2, bytes(data))
+        )
+        peer_ntg.on_signaling_data(
+            lambda uid, data, b_ntg=bridge_ntg: loop.call_soon_threadsafe(b_ntg.send_signaling_data, 999, bytes(data))
+        )
+
+        def _note_conn(tag: str, st: object) -> None:
+            if "CONNECTED" in str(getattr(st, "state", st)).upper():
+                conn_tags.add(tag)
+                if len(conn_tags) >= 2:
+                    loop.call_soon_threadsafe(connected.set)
+
+        def _on_peer_frames(uid: int, mode: int, dev: int, frames: object) -> None:
+            now_pc = time.perf_counter()
+            for f in frames:  # type: ignore[attr-defined]
+                raw = bytes(f.data)
+                if int(dev) == int(real_ntg.StreamDevice.MICROPHONE):
+                    if not audio_onset_at and pcm_peak(raw) > 2000:
+                        audio_onset_at.append(now_pc)
+                elif int(dev) == int(real_ntg.StreamDevice.CAMERA):
+                    y_mean = sum(raw[: 160 * 120 : 64]) / ((160 * 120) // 64)
+                    if not bright_video_at and y_mean > 150.0:
+                        bright_video_at.append(now_pc)
+
+        bridge_ntg.on_connection_change(lambda uid, st: _note_conn("bridge", st))
+        peer_ntg.on_connection_change(lambda uid, st: _note_conn("peer", st))
+        peer_ntg.on_frames(_on_peer_frames)
+
+        entry_dn = self.b._new_call_entry(
+            "real-avsync-1",
+            kind="direct",
+            call_type="video",
+            caller_id="wxid_alice",
+            caller_name="Alice",
+            thread_id="wxid_alice",
+            stage="connected",
+            revision=1,
+        )
+        entry_dn.update(claimed_by="voip", answered_by_tg=True, answered_by_voip=True)
+        ctx = {
+            "mode": "incoming_offer",
+            "user_id": 999,
+            "wx_call_id": "real-avsync-1",
+            "entry": entry_dn,
+            "video": True,
+            "accepted": True,
+            "tasks": set(),
+        }
+        self.b._active_voip_call = ctx
+
+        try:
+            await bridge_ntg.create_p2p_call(999)
+            await self.b._configure_ntg_call_streams(real_ntg, bridge_ntg, 999, is_video=True)
+            await peer_ntg.create_p2p_call(2)
+            p_mic = real_ntg.AudioDescription(real_ntg.MediaSource.EXTERNAL, 48000, 1, "external", True)
+            p_cam_cap = real_ntg.VideoDescription(real_ntg.MediaSource.EXTERNAL, 320, 240, 15, "external", True)
+            p_cam_play = real_ntg.VideoDescription(real_ntg.MediaSource.EXTERNAL, 0, 0, 0, "external", True)
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.CAPTURE, real_ntg.MediaDescription(p_mic, None, p_cam_cap, None)
+            )
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.PLAYBACK, real_ntg.MediaDescription(p_mic, None, p_cam_play, None)
+            )
+
+            ga_h = await bridge_ntg.init_exchange(999, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), None)
+            gb = await peer_ntg.init_exchange(2, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), ga_h)
+            auth = await bridge_ntg.exchange_keys(999, gb, 0)
+            await peer_ntg.exchange_keys(2, auth.g_a_or_b, auth.key_fingerprint)
+            vers = bridge_ntg.get_protocol().library_versions
+            await bridge_ntg.connect_p2p(999, [], vers, True, None)
+            await peer_ntg.connect_p2p(2, [], vers, True, None)
+            await asyncio.wait_for(connected.wait(), timeout=5.0)
+
+            self.b.cfg.bridge.voip_video_codec = "jpeg"
+            self.b._start_voip_media_session(ctx, entry_dn, "ot-avsync", True)
+            await self._wait_until(lambda: any(s.get("type") == "track.start" for s in self.media.sent))
+            await asyncio.sleep(0.10)
+
+            # Prime 200ms of silent audio + dark video (t_wx = 0..160_000us) so jitter buffer is active & warm
+            silent_40ms = b"\x00\x00" * 640
+            for step in range(5):
+                ts_u = step * 40_000
+                await self.media.queue.put(
+                    {"type": "audio.chunk", "trackId": 2, "sequence": step + 1, "timestampMicros": ts_u, "pcm": silent_40ms}
+                )
+                await self.media.queue.put(
+                    {"type": "video.frame", "trackId": 65538, "kind": WXCM_KIND_JPEG, "flags": 0, "timestampMicros": ts_u, "payload": dark_jpg}
+                )
+                await asyncio.sleep(0.040)
+
+            # At t_wx = 200_000us, speaker opens mouth (bright frame) & voices 440Hz tone simultaneously
+            tone_pos = 0
+            for step in range(5, 11):
+                ts_u = step * 40_000
+                tone_40ms = array.array(
+                    "h",
+                    [round(12000 * math.sin(2.0 * math.pi * 440.0 * (tone_pos + i) / 16000.0)) for i in range(640)],
+                ).tobytes()
+                tone_pos += 640
+                await self.media.queue.put(
+                    {"type": "audio.chunk", "trackId": 2, "sequence": step + 1, "timestampMicros": ts_u, "pcm": tone_40ms}
+                )
+                await self.media.queue.put(
+                    {"type": "video.frame", "trackId": 65538, "kind": WXCM_KIND_JPEG, "flags": 0, "timestampMicros": ts_u, "payload": bright_jpg}
+                )
+                await asyncio.sleep(0.040)
+
+            await self._wait_until(lambda: bool(audio_onset_at and bright_video_at), timeout=2.0)
+            av_skew_ms = (audio_onset_at[0] - bright_video_at[0]) * 1000.0
+            self.assertLessEqual(
+                abs(av_skew_ms),
+                85.0,
+                f"Downlink video and audio arrived out of lip-sync at Telegram receiver: skew={av_skew_ms:+.1f}ms",
+            )
+
+            # Already-late video frame (timestampMicros 120ms behind current audio playout) adds 0 extra delay
+            sess_dn = ctx["media_session"]
+            assert sess_dn._video_decoder is not None
+            sess_dn._video_decoder.last_frame_timing = (50_000, time.monotonic())
+            self.assertEqual(sess_dn._compute_rx_video_sync_delay_s(time.monotonic()), 0.0)
+        finally:
+            entry_dn["terminal"] = True
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            try:
+                await peer_ntg.stop(2)
+            except Exception:
+                pass
+            peer_ref = [peer_ntg]
+            peer_ntg = None
+            await asyncio.to_thread(peer_ref.clear)
+            if self.b._ntg is bridge_ntg:
+                ntg_ref = [bridge_ntg]
+                self.b._ntg = None
+                bridge_ntg = None
+                await asyncio.to_thread(ntg_ref.clear)
+
+    async def test_real_ntgcalls_group_video_mosaic_1up_2up_4up_and_back(self):
+        """Real ntgcalls 3.0.7 WebRTC P2P conference video: 1-up -> 2-up split -> 4-up 2x2 grid -> 1-up."""
+        import os
+
+        try:
+            import ntgcalls as real_ntg  # type: ignore[import-not-found]
+        except ImportError:
+            self.skipTest("ntgcalls binary not installed")
+
+        p_bytes = bytes.fromhex(
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+
+        self.b._calls_caps["conferenceVideo"] = True
+        self.b.cfg.bridge.voip_video_codec = "jpeg"
+        self.b.wx.call_media = lambda cid, clid, tok, timeout=10.0: asyncio.sleep(
+            0,
+            result=(
+                self.media,
+                {
+                    "type": "media.ready",
+                    "protocolVersion": 4,
+                    "sendTracks": [
+                        {
+                            "media": "audio",
+                            "id": 1,
+                            "generation": 1,
+                            "direction": "send",
+                            "format": {"sampleRate": 16000, "channels": 1, "frameMs": 20},
+                        },
+                        {
+                            "media": "video",
+                            "id": 65537,
+                            "generation": 1,
+                            "direction": "send",
+                            "active": True,
+                            "format": {"codec": "jpeg", "maxWidth": 640, "maxHeight": 480, "maxFps": 15},
+                        },
+                    ],
+                    "receiveTracks": [
+                        {"media": "video", "id": 701, "direction": "receive", "participantId": "p1", "active": True, "format": {"codec": "jpeg"}},
+                        {"media": "video", "id": 702, "direction": "receive", "participantId": "p2", "active": True, "format": {"codec": "jpeg"}},
+                        {"media": "video", "id": 703, "direction": "receive", "participantId": "p3", "active": True, "format": {"codec": "jpeg"}},
+                        {"media": "video", "id": 704, "direction": "receive", "participantId": "p4", "active": True, "format": {"codec": "jpeg"}},
+                    ],
+                },
+            ),
+        )
+
+        loop = asyncio.get_running_loop()
+        self.b._ntg_module_override = real_ntg
+        self.b._ntg = None
+        _, bridge_ntg = self.b._ensure_ntg()
+        peer_ntg = real_ntg.NTgCalls()
+        connected = asyncio.Event()
+        conn_tags: set[str] = set()
+        rx_cam_frames: list[tuple[bytes, int, int]] = []
+
+        bridge_ntg.on_signaling_data(
+            lambda uid, data, p=peer_ntg: loop.call_soon_threadsafe(p.send_signaling_data, 2, bytes(data))
+        )
+        peer_ntg.on_signaling_data(
+            lambda uid, data, b_ntg=bridge_ntg: loop.call_soon_threadsafe(b_ntg.send_signaling_data, 999, bytes(data))
+        )
+
+        def _note_conn(tag: str, st: object) -> None:
+            if "CONNECTED" in str(getattr(st, "state", st)).upper():
+                conn_tags.add(tag)
+                if len(conn_tags) >= 2:
+                    loop.call_soon_threadsafe(connected.set)
+
+        def _on_peer_frames(uid: int, mode: int, dev: int, frames: object) -> None:
+            if int(dev) != int(real_ntg.StreamDevice.CAMERA):
+                return
+            for f in frames:  # type: ignore[attr-defined]
+                fd = f.frame_data
+                rx_cam_frames.append((bytes(f.data), int(fd.width), int(fd.height)))
+
+        bridge_ntg.on_connection_change(lambda uid, st: _note_conn("bridge", st))
+        peer_ntg.on_connection_change(lambda uid, st: _note_conn("peer", st))
+        peer_ntg.on_frames(_on_peer_frames)
+
+        entry_c = self.b._new_call_entry(
+            "real-conf-grid-1",
+            kind="conference",
+            call_type="video",
+            caller_id="wxid_alice",
+            caller_name="Alice",
+            thread_id="room1@chatroom",
+            stage="connected",
+            revision=1,
+        )
+        entry_c.update(
+            claimed_by="voip",
+            answered_by_tg=True,
+            answered_by_voip=True,
+            participants=[
+                {"participantId": "p1", "contactId": "wxid_alice", "membership": "joined", "cameraEnabled": True},
+                {"participantId": "p2", "contactId": "wxid_bob", "membership": "joined", "cameraEnabled": True},
+                {"participantId": "p3", "contactId": "wxid_c", "membership": "joined", "cameraEnabled": True},
+                {"participantId": "p4", "contactId": "wxid_d", "membership": "joined", "cameraEnabled": True},
+            ],
+        )
+        ctx = {
+            "mode": "incoming_invite",
+            "user_id": 999,
+            "wx_call_id": "real-conf-grid-1",
+            "entry": entry_c,
+            "video": True,
+            "video_capable": True,
+            "accepted": True,
+            "tasks": set(),
+        }
+        self.b._active_voip_call = ctx
+
+        jpg_p1 = _make_jpeg_bytes(160, 120, color=(235, 235, 235))
+        jpg_p2 = _make_jpeg_bytes(160, 120, color=(45, 45, 45))
+        jpg_p3 = _make_jpeg_bytes(160, 120, color=(115, 115, 115))
+        jpg_p4 = _make_jpeg_bytes(160, 120, color=(175, 175, 175))
+
+        try:
+            await bridge_ntg.create_p2p_call(999)
+            await self.b._configure_ntg_call_streams(real_ntg, bridge_ntg, 999, is_video=True)
+            await peer_ntg.create_p2p_call(2)
+            p_mic = real_ntg.AudioDescription(real_ntg.MediaSource.EXTERNAL, 48000, 1, "external", True)
+            p_cam_play = real_ntg.VideoDescription(real_ntg.MediaSource.EXTERNAL, 0, 0, 0, "external", True)
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.CAPTURE, real_ntg.MediaDescription(p_mic, None, None, None)
+            )
+            await peer_ntg.set_stream_sources(
+                2, real_ntg.StreamMode.PLAYBACK, real_ntg.MediaDescription(p_mic, None, p_cam_play, None)
+            )
+
+            ga_h = await bridge_ntg.init_exchange(999, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), None)
+            gb = await peer_ntg.init_exchange(2, real_ntg.DhConfig(2, p_bytes, os.urandom(256)), ga_h)
+            auth = await bridge_ntg.exchange_keys(999, gb, 0)
+            await peer_ntg.exchange_keys(2, auth.g_a_or_b, auth.key_fingerprint)
+            vers = bridge_ntg.get_protocol().library_versions
+            await bridge_ntg.connect_p2p(999, [], vers, True, None)
+            await peer_ntg.connect_p2p(2, [], vers, True, None)
+            await asyncio.wait_for(connected.wait(), timeout=5.0)
+
+            self.b._start_voip_media_session(ctx, entry_c, "ot-rcg", True)
+            await self._wait_until(lambda: any(s.get("type") == "track.start" for s in self.media.sent))
+
+            # Phase 1: 1-up native 160x120 over real WebRTC
+            rx_cam_frames.clear()
+            for _ in range(3):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await asyncio.sleep(0.05)
+            await self._wait_until(lambda: any((w, h) == (160, 120) for _, w, h in rx_cam_frames), timeout=3.0)
+
+            # Phase 2: 2-up vertical split (480x640 under jpeg dims) over real WebRTC
+            rx_cam_frames.clear()
+            for _ in range(3):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await self.media.queue.put({"type": "video.frame", "trackId": 702, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p2})
+                await asyncio.sleep(0.07)
+            await self._wait_until(lambda: any(h > w and w >= 400 for _, w, h in rx_cam_frames), timeout=3.0)
+            raw2, rw2, rh2 = next((r, w, h) for r, w, h in reversed(rx_cam_frames) if h > w and w >= 400)
+            self.assertGreater(raw2[(rh2 // 4) * rw2 + (rw2 // 2)], 175)
+            self.assertLess(raw2[(rh2 * 3 // 4) * rw2 + (rw2 // 2)], 95)
+
+            # Phase 3: 4-up 2x2 mosaic over real WebRTC
+            rx_cam_frames.clear()
+            for _ in range(3):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await self.media.queue.put({"type": "video.frame", "trackId": 702, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p2})
+                await self.media.queue.put({"type": "video.frame", "trackId": 703, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p3})
+                await self.media.queue.put({"type": "video.frame", "trackId": 704, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p4})
+                await asyncio.sleep(0.08)
+            await self._wait_until(lambda: len(rx_cam_frames) >= 2, timeout=3.0)
+            raw4, rw4, rh4 = rx_cam_frames[-1]
+            q_tl = raw4[(rh4 // 4) * rw4 + (rw4 // 4)]
+            q_tr = raw4[(rh4 // 4) * rw4 + (rw4 * 3 // 4)]
+            q_bl = raw4[(rh4 * 3 // 4) * rw4 + (rw4 // 4)]
+            q_br = raw4[(rh4 * 3 // 4) * rw4 + (rw4 * 3 // 4)]
+            self.assertGreater(q_tl, 175)
+            self.assertLess(q_tr, 95)
+            self.assertTrue(80 <= q_bl <= 150, f"unexpected q_bl={q_bl}")
+            self.assertTrue(135 <= q_br <= 215, f"unexpected q_br={q_br}")
+
+            # Phase 4: p2..p4 disable cameras -> snaps back to 160x120 1-up over real WebRTC!
+            rx_cam_frames.clear()
+            for pid in ("p2", "p3", "p4"):
+                await self.b.handle_call_event(
+                    {"type": "call.control", "callId": "real-conf-grid-1", "participantId": pid, "control": {"kind": "camera", "enabled": False}}
+                )
+            for _ in range(2):
+                await self.media.queue.put({"type": "video.frame", "trackId": 701, "kind": WXCM_KIND_JPEG, "flags": 0, "payload": jpg_p1})
+                await asyncio.sleep(0.05)
+            await self._wait_until(lambda: any((w, h) == (160, 120) for _, w, h in rx_cam_frames), timeout=3.0)
+        finally:
+            entry_c["terminal"] = True
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            try:
+                await peer_ntg.stop(2)
+            except Exception:
+                pass
+            peer_ref = [peer_ntg]
+            peer_ntg = None
+            await asyncio.to_thread(peer_ref.clear)
+            if self.b._ntg is bridge_ntg:
+                ntg_ref = [bridge_ntg]
+                self.b._ntg = None
+                bridge_ntg = None
+                await asyncio.to_thread(ntg_ref.clear)
+
+    async def test_voip_hevc_isolation_high_profile_psnr_and_hd_mosaic_resolution(self):
+        """Native VoIP ignores CALL_HEVC_RECEIVE, encodes High-Profile Capped-CRF H.264 with higher PSNR & lower idle bitrate, and preserves HD mosaic resolution."""
+        import math
+        from PIL import Image, ImageDraw
+
+        # 1) CALL_HEVC_RECEIVE=true (Mini App WebCodecs setting) must NOT inject "h265" into Native VoIP call.ready
+        self.b.cfg.bridge.call_hevc_receive = True
+        self.b.cfg.bridge.voip_video_codec = "h264"
+        self.b.cfg.bridge.voip_video_quality = "720p"
+        self.b._calls_caps["directVideo"] = True
+        self.b._calls_video_caps = {"maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}
+
+        if ffmpeg_supports_libx264():
+            ready_cmds: list[dict] = []
+
+            async def on_cmd(cmd: dict):
+                if cmd.get("type") == "call.ready" and cmd.get("ready") is True:
+                    ready_cmds.append(cmd)
+                if cmd.get("type") == "call.answer":
+                    return {"type": "command.result", "status": "accepted", "ownerToken": "tok-hevc-iso"}
+                return {"type": "command.result", "status": "accepted"}
+
+            self.sock.on_command = on_cmd
+            self.b.store.link("wxid_alice", -791, "Alice")
+            await self.b.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "voip-hevc-iso-1",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "video",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+            req_call = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+            await self.voip_client.fire_raw(
+                types.UpdatePhoneCall(
+                    phone_call=types.PhoneCallAccepted(
+                        id=self.b._active_voip_call["tg_call_id"],
+                        access_hash=888000999,
+                        date=1700000000,
+                        admin_id=777,
+                        participant_id=999,
+                        g_b=b"\xab" * 256,
+                        protocol=req_call.protocol,
+                    )
+                )
+            )
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            self.assertGreaterEqual(len(ready_cmds), 1)
+            self.assertEqual(ready_cmds[-1]["video"]["receiveCodecs"], ["h264", "jpeg"])
+
+        # 2) HD conference 2x2 mosaic preserves 720p (720x808) and 1080p (960x1080) tile detail instead of clamping to 640x720
+        tile_buf = (b"\xd0" * (480 * 640)) + (b"\x80" * (480 * 640 // 2))
+        four_tiles = [(tile_buf, 480, 640, 0) for _ in range(4)]
+        _, w720, h720, r720 = composite_i420_grid(four_tiles, max_width=720, max_height=1280)
+        self.assertEqual((w720, h720, r720), (720, 808, 0))
+        _, w1080, h1080, r1080 = composite_i420_grid(four_tiles, max_width=1080, max_height=1920)
+        self.assertEqual((w1080, h1080, r1080), (960, 1080, 0))
+
+        # 3) Real FFmpegVideoEncoder -> FFmpegVideoDecoder: High-Profile (profile_idc=100) H.264 achieves >= 35 dB PSNR
+        # on high-motion 720p detail while keeping low-motion talking-head bitrate < 650 kbps
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg or not ffmpeg_supports_libx264(ffmpeg):
+            return
+
+        w, h, fps, n_frames = 720, 1280, 20, 18
+        bg = Image.effect_mandelbrot((w, h), (-2.0, -1.5, 1.0, 1.5), 24)
+        uv_planes = (b"\x7c" * (w * h // 4)) + (b"\x86" * (w * h // 4))
+
+        def _build_frames(high_motion: bool) -> list[bytes]:
+            seq: list[bytes] = []
+            for idx in range(n_frames):
+                im = bg.rotate(idx * 7) if high_motion else bg.copy()
+                dr = ImageDraw.Draw(im)
+                cx = (w // 4) + (idx * (24 if high_motion else 5)) % (w // 3)
+                cy = (h // 4) + (idx * (18 if high_motion else 3)) % (h // 4)
+                dr.rectangle([cx, cy, cx + w // 3, cy + h // 4], fill=215, outline=30, width=3)
+                for k in range(0, h // 4, 10):
+                    dr.line([cx + 8, cy + k, cx + w // 3 - 8, cy + k], fill=55, width=2)
+                seq.append(im.tobytes() + uv_planes)
+            return seq
+
+        async def _run_encode_decode(src_seq: list[bytes]) -> tuple[list[bytes], list[bytes]]:
+            aus: list[bytes] = []
+            dec_out: list[bytes] = []
+            enc = FFmpegVideoEncoder(
+                codec="h264",
+                max_width=h,
+                max_height=w,
+                max_fps=fps,
+                on_packet=lambda _k, _fl, au: self._append_async(aus, au),
+                ffmpeg_path=ffmpeg,
+            )
+            dec = FFmpegVideoDecoder(
+                out_width=w,
+                out_height=h,
+                on_frame=lambda raw, _w, _h, _r: self._append_async(dec_out, raw),
+                max_pending=32,
+                ffmpeg_path=ffmpeg,
+            )
+            try:
+                for raw in src_seq:
+                    await enc.push_i420(raw, w, h, rotation_deg=0)
+                    await asyncio.sleep(1.0 / fps + 0.004)
+                await self._wait_until(lambda: len(aus) >= n_frames - 2, timeout=5.0)
+            finally:
+                await enc.close()
+            try:
+                for idx, au in enumerate(aus):
+                    await dec.push_packet(WXCM_KIND_H264, 0x01 if idx == 0 else 0x00, au)
+                await self._wait_until(lambda: len(dec_out) >= len(aus) - 1, timeout=5.0)
+            finally:
+                await dec.close()
+            return aus, dec_out
+
+        motion_src = _build_frames(high_motion=True)
+        motion_aus, motion_dec = await _run_encode_decode(motion_src)
+        # Inspect SPS NALU profile_idc in first IDR access unit -> High Profile (100 == 0x64)
+        sps_idx = motion_aus[0].find(b"\x00\x00\x00\x01\x67")
+        if sps_idx >= 0:
+            profile_idc = motion_aus[0][sps_idx + 5]
+        else:
+            sps3 = motion_aus[0].find(b"\x00\x00\x01\x67")
+            self.assertGreaterEqual(sps3, 0)
+            profile_idc = motion_aus[0][sps3 + 4]
+        self.assertEqual(profile_idc, 100)
+
+        compared = min(len(motion_src), len(motion_dec))
+        self.assertGreaterEqual(compared, 12)
+        mse = sum(
+            sum((a - b) ** 2 for a, b in zip(motion_src[i][: w * h : 16], motion_dec[i][: w * h : 16], strict=True))
+            / (w * h // 16)
+            for i in range(compared)
+        ) / compared
+        psnr_db = 10.0 * math.log10((255.0 * 255.0) / max(1e-9, mse))
+        self.assertGreaterEqual(psnr_db, 35.0, f"High-motion 720p PSNR too blurry: {psnr_db:.2f} dB")
+
+        talk_src = _build_frames(high_motion=False)
+        talk_aus, _ = await _run_encode_decode(talk_src)
+        talk_kbps = (sum(len(au) for au in talk_aus) * 8.0) / (len(talk_aus) / fps) / 1000.0
+        self.assertLess(talk_kbps, 650.0, f"Low-motion talking-head stream wasted relay bandwidth: {talk_kbps:.1f} kbps")
+
+        # 4) Planar I420 dynamic scaling preserves sharp diagonal/horizontal edges (>=17.6 dB vs 16.50 dB under BILINEAR)
+        from bridge.voip_media import _scale_i420_planar
+
+        edge_im = Image.new("L", (w, h), 40)
+        edge_dr = ImageDraw.Draw(edge_im)
+        for x in range(0, w, 16):
+            edge_dr.line([x, 0, (x + 240) % w, h], fill=225, width=3)
+        for y in range(0, h, 18):
+            edge_dr.line([0, y, w, (y + 180) % h], fill=210, width=3)
+        half_i420 = _scale_i420_planar(edge_im.tobytes() + uv_planes, w, h, w // 2, h // 2)
+        up_y = Image.frombuffer("L", (w // 2, h // 2), half_i420[: (w // 2) * (h // 2)], "raw", "L", 0, 1).resize(
+            (w, h), Image.Resampling.LANCZOS
+        )
+        scale_mse = sum((a - b) ** 2 for a, b in zip(edge_im.tobytes()[::4], up_y.tobytes()[::4], strict=True)) / (
+            w * h // 4
+        )
+        scale_psnr = 10.0 * math.log10((255.0 * 255.0) / max(1e-9, scale_mse))
+        self.assertGreaterEqual(scale_psnr, 17.6, f"I420 planar downscale too blurry: {scale_psnr:.2f} dB")
 
 
 if __name__ == "__main__":

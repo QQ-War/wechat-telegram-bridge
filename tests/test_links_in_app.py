@@ -70,10 +70,11 @@ class MiniAppWebTests(unittest.IsolatedAsyncioTestCase):
         import aiohttp
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="t"), TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False, web_app_name="app",
+                     BridgeConfig(web_app_name="app",
                                   web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
                      Path(self.tmp.name) / "config.toml")
         self.b = Bridge(cfg, user_client=None, bot_client=None)
+        self.b._create_interval_seconds = 0.0
         self.b.bot_me = SimpleNamespace(username="mybot")
         self.web = self.b.web_app
         await self.web.start()
@@ -126,8 +127,7 @@ class MiniAppWebTests(unittest.IsolatedAsyncioTestCase):
         for url in ("https://t.me/c/1/2", "https://telegram.org/blog", "ftp://x.com/", "https://a.com/x y",
                     "https://a.com/" + "x" * 5000, None):
             self.assertIsNone(self.web.article_link(url), url)
-        self.b.cfg.bridge.bilibili_reader = False
-        self.assertEqual(self.web.reader_kind("https://b23.tv/vid1"), "link")
+        self.assertEqual(self.web.reader_kind("https://b23.tv/vid1"), "fetch")
         self.assertTrue(re.fullmatch(r"https://t\.me/mybot/app\?startapp=r_\w{16}",
                                      self.web.article_link("https://github.com/x/y") or ""))
 
@@ -213,27 +213,7 @@ class MiniAppWebTests(unittest.IsolatedAsyncioTestCase):
                 fb_direct_page = await r.text()
             self.assertIn("window.location.replace", fb_direct_page)
 
-        # 5) Respects xhs_reader=False, links_in_app=False, and missing app_name
-        self.b.cfg.bridge.xhs_reader = False
-        try:
-            # With links_in_app=True, XHS falls back to the plain t.me Mini App handoff link
-            self.assertTrue(re.fullmatch(tg_reader_re, self.web.reader_page_url(xhs_url, back=True)))
-            self.b.cfg.bridge.links_in_app = False
-            self.assertEqual(self.web.reader_page_url(xhs_url, back=True), "")
-        finally:
-            self.b.cfg.bridge.xhs_reader = True
-            self.b.cfg.bridge.links_in_app = True
-
-        self.b.cfg.bridge.links_in_app = False
-        try:
-            self.assertEqual(self.web.reader_page_url(oa_url, back=True), "")
-            self.assertEqual(self.web.reader_page_url(oa_url, back=False), "")
-            self.assertTrue(re.fullmatch(tg_reader_re, self.web.reader_page_url(bili_url, back=True)))
-            self.assertTrue(self.web.reader_page_url(bili_url, back=False).startswith("/wxcall/read/"))
-            self.assertTrue(self.web.reader_page_url(xhs_url, back=True).startswith("/wxcall/read/"))
-        finally:
-            self.b.cfg.bridge.links_in_app = True
-
+        # 5) Respects missing app_name
         orig_app_name = self.web.app_name
         self.web.app_name = ""
         try:

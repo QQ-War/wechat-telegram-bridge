@@ -158,33 +158,40 @@ class Task1ClassifierAndConfigTests(unittest.TestCase):
             ("conn:auth_required", True),
         )
 
-    def test_config_defaults_env_and_validation(self) -> None:
+    def test_config_defaults_toml_and_validation(self) -> None:
         cfg = BridgeConfig()
         self.assertEqual(cfg.tg_retry_max_age_hours, 72.0)
         self.assertEqual(cfg.tg_retry_max_items, 2000)
 
+        base_env = {
+            "TG_BOT_TOKEN": "123:tok",
+            "WECHAT_TOKEN": "wx-tok",
+        }
         with tempfile.TemporaryDirectory() as td:
-            loaded = load_config(
-                Path(td) / "config.toml",
+            # Removed retry env vars are ignored; defaults apply without config.toml
+            ignored = load_config(
+                Path(td) / "missing.toml",
                 environ={
-                    "TG_BOT_TOKEN": "123:tok",
-                    "WECHAT_TOKEN": "wx-tok",
+                    **base_env,
                     "TG_RETRY_MAX_AGE_HOURS": "48.5",
                     "TG_RETRY_MAX_ITEMS": "500",
                 },
             )
+            self.assertEqual(ignored.bridge.tg_retry_max_age_hours, 72.0)
+            self.assertEqual(ignored.bridge.tg_retry_max_items, 2000)
+
+            toml_path = Path(td) / "config.toml"
+            toml_path.write_text(
+                "[bridge]\ntg_retry_max_age_hours = 48.5\ntg_retry_max_items = 500\n",
+                encoding="utf-8",
+            )
+            loaded = load_config(toml_path, environ=base_env)
             self.assertEqual(loaded.bridge.tg_retry_max_age_hours, 48.5)
             self.assertEqual(loaded.bridge.tg_retry_max_items, 500)
 
             # 0 items cleanly disables outbox
-            disabled = load_config(
-                Path(td) / "config.toml",
-                environ={
-                    "TG_BOT_TOKEN": "123:tok",
-                    "WECHAT_TOKEN": "wx-tok",
-                    "TG_RETRY_MAX_ITEMS": "0",
-                },
-            )
+            toml_path.write_text("[bridge]\ntg_retry_max_items = 0\n", encoding="utf-8")
+            disabled = load_config(toml_path, environ=base_env)
             self.assertEqual(disabled.bridge.tg_retry_max_items, 0)
 
         for bad in (

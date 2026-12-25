@@ -187,6 +187,18 @@ class FakeDaemon:
         self.typing_calls: list[tuple[str, dict]] = []
         self.typing_error: tuple[int, str] | None = None
         self.typing_status_override: dict[str, tuple[bool, str]] = {}
+        # native WeChat voice transcription (agent-wechat >= 4.15.0)
+        self.transcript_calls: list[str] = []
+        self.transcript_results: dict[str, dict] = {}
+        self.transcript_default: dict = {"provider": "wechat", "status": "done", "text": "你好，明天见。"}
+        self.transcript_error: tuple[int, str | None] | None = None
+        # native WeChat message translation (agent-wechat >= 4.15.0 #1441)
+        self.translation_calls: list[tuple[str, str]] = []
+        self.translation_clear_calls: list[str] = []
+        self.translation_results: dict = {}
+        self.translation_default: dict = {"provider": "wechat", "text": "你好，世界。", "to": "zh_CN"}
+        self.translation_error: tuple[int, str | None] | None = None
+        self.translation_clear_error: tuple[int, str | None] | None = None
 
     def add_thread(self, tid, name, kind="direct"):
         self.threads[tid] = {"id": tid, "accountId": ACC, "peerId": tid, "kind": kind, "displayName": name,
@@ -484,6 +496,82 @@ class FakeDaemon:
             body = json.loads(request.content)
             self.recalls.append((rest[1], body, request.headers["idempotency-key"]))
             return httpx.Response(202, json={"id": "rcop", "state": "queued"})
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "transcript" and m == "POST":
+            mid = rest[1]
+            self.transcript_calls.append(mid)
+            if self.transcript_error:
+                st, code = self.transcript_error
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            msg = self.messages.get(mid)
+            if msg is None:
+                return httpx.Response(404, json={"error": {"code": "message_not_found", "retryable": False}})
+            if msg.get("type") != 34:
+                return httpx.Response(400, json={"error": {"code": "voice_message_required", "retryable": False}})
+            res = dict(self.transcript_results.get(mid, self.transcript_default))
+            if str(res.get("status") or "").lower() == "done" and str(res.get("text") or "").strip():
+                msg["transcript"] = res
+            return httpx.Response(200, json=res)
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "translation" and m == "POST":
+            mid = rest[1]
+            body = json.loads(request.content) if request.content else {}
+            to = str(body.get("to") or "")
+            self.translation_calls.append((mid, to))
+            if self.translation_error:
+                st, code = self.translation_error
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            valid_langs = {
+                "zh_CN", "zh_TW", "zh_HK", "en", "id", "ms", "es", "ko", "it",
+                "ja", "pt", "ru", "th", "vi", "ar", "tr", "de", "fr",
+            }
+            if set(body.keys()) != {"to"} or to not in valid_langs:
+                return httpx.Response(400, json={"error": {"code": "invalid_translation_language", "retryable": False}})
+            msg = self.messages.get(mid)
+            if msg is None:
+                return httpx.Response(404, json={"error": {"code": "message_not_found", "retryable": False}})
+            override = self.translation_results.get((mid, to))
+            if override is None:
+                override = self.translation_results.get(mid)
+            if isinstance(override, tuple):
+                st, code = override
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            mtype = msg.get("type")
+            if mtype == 34:
+                tr = msg.get("transcript")
+                if not isinstance(tr, dict) or str(tr.get("status") or "").lower() != "done" or not str(tr.get("text") or "").strip():
+                    return httpx.Response(400, json={"error": {"code": "voice_transcript_required", "retryable": False}})
+                src_text = str(tr.get("text") or "").strip()
+            elif mtype == 1 or (mtype == 49 and msg.get("appMessageType") == 57):
+                src_text = str(msg.get("body") or "").strip()
+                if not src_text:
+                    return httpx.Response(400, json={"error": {"code": "translation_text_required", "retryable": False}})
+            else:
+                return httpx.Response(400, json={"error": {"code": "translation_text_required", "retryable": False}})
+            if len(src_text.encode("utf-8")) > 16384:
+                return httpx.Response(400, json={"error": {"code": "translation_text_too_long", "retryable": False}})
+            res = dict(override if isinstance(override, dict) else self.translation_default)
+            res.setdefault("provider", "wechat")
+            res["to"] = res.get("to") or to
+            msg["translation"] = res
+            return httpx.Response(200, json=res)
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "translation" and m == "DELETE":
+            mid = rest[1]
+            self.translation_clear_calls.append(mid)
+            if self.translation_clear_error:
+                st, code = self.translation_clear_error
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            msg = self.messages.get(mid)
+            if msg is None:
+                return httpx.Response(404, json={"error": {"code": "message_not_found", "retryable": False}})
+            msg.pop("translation", None)
+            return httpx.Response(200, json={"messageId": mid})
         if rest[:2] == ["operations", "rcop"]:
             return httpx.Response(200, json=self.recall_op)
         if rest[0] == "messages" and len(rest) == 5 and rest[2] == "items" and rest[4] == "media" and m == "GET":
@@ -812,7 +900,7 @@ class FakeDaemon:
                 return httpx.Response(st, json={"error": {"code": code}})
             body = json.loads(request.content)
             if body.get("quote") is not None:
-                if body.get("kind") in ("file", "share", "music", "contact_card", "group_note", "pat"):
+                if body.get("kind") in ("file", "share", "music", "contact_card", "location", "group_note", "pat"):
                     return httpx.Response(
                         400, json={"error": {"code": "unsupported_quote_send_kind", "retryable": False}},
                     )
@@ -838,6 +926,28 @@ class FakeDaemon:
                     if mq_err:
                         st, code = mq_err
                         return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            if body.get("kind") == "location":
+                unknown = set(body) - {"kind", "threadId", "latitude", "longitude", "name", "address", "coordinateSystem"}
+                lat, lon = body.get("latitude"), body.get("longitude")
+                name, addr = body.get("name"), body.get("address")
+                cs = body.get("coordinateSystem", "wgs84")
+                bad_lat = not isinstance(lat, (int, float)) or isinstance(lat, bool) or not (-90 <= lat <= 90)
+                bad_lon = not isinstance(lon, (int, float)) or isinstance(lon, bool) or not (-180 <= lon <= 180)
+                bad_name = (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or len(name.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in name)
+                )
+                bad_addr = addr is not None and (
+                    not isinstance(addr, str)
+                    or len(addr.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in addr)
+                )
+                if unknown or bad_lat or bad_lon or bad_name or bad_addr or cs not in ("wgs84", "gcj02"):
+                    return httpx.Response(
+                        400, json={"error": {"code": "invalid_location_request", "retryable": False}},
+                    )
             if body.get("kind") == "sticker":
                 pid = (body.get("source") or {}).get("preparationId")
                 if pid in self.expired_sticker_preps:
@@ -907,6 +1017,28 @@ class FakeDaemon:
                 return httpx.Response(202, json={"id": jid, "kind": "send_batch", "state": "queued"})
             self.sends.append((body, request.headers["idempotency-key"]))
             n = len(self.sends)
+            if body.get("kind") == "location":
+                unknown = set(body) - {"kind", "threadId", "latitude", "longitude", "name", "address", "coordinateSystem"}
+                lat, lon = body.get("latitude"), body.get("longitude")
+                name, addr = body.get("name"), body.get("address")
+                cs = body.get("coordinateSystem", "wgs84")
+                bad_lat = not isinstance(lat, (int, float)) or isinstance(lat, bool) or not (-90 <= lat <= 90)
+                bad_lon = not isinstance(lon, (int, float)) or isinstance(lon, bool) or not (-180 <= lon <= 180)
+                bad_name = (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or len(name.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in name)
+                )
+                bad_addr = addr is not None and (
+                    not isinstance(addr, str)
+                    or len(addr.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in addr)
+                )
+                if unknown or bad_lat or bad_lon or bad_name or bad_addr or cs not in ("wgs84", "gcj02"):
+                    return httpx.Response(
+                        400, json={"error": {"code": "invalid_location_request", "retryable": False}},
+                    )
             if body.get("kind") == "sticker":
                 jid = f"stjob{n}"
                 ov = (
@@ -2056,9 +2188,12 @@ class BridgeTestMixin:
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=True), Path(self.tmp.name) / "config.toml")
+                     BridgeConfig(), Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
+        from bridge.geocoding import ReverseGeocoder
+        self.b._geocoder = ReverseGeocoder(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})

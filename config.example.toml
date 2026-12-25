@@ -1,137 +1,56 @@
-# 可选的高级设置。所有项都有默认值，不需要这个文件也能运行。
+# 可选的精细化配置文件。所有项都有合理默认值，不需要这个文件也能直接运行。
 #   Docker：复制到 config/config.toml，然后 docker compose restart telegram-bridge
 #   本地运行：复制到项目根目录的 config.toml
-# 环境变量（.env）会覆盖这里的同名设置：TG_API_ID、TG_API_HASH、TG_BOT_TOKEN、TG_PROXY、TG_BOT_API_URL、
-# WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
-# BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、CALL_HEVC_RECEIVE、
-# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_VIDEO_QUALITY、VOIP_DYNAMIC_NAME、VOIP_RESTORE_NAME、ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、
-# VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、
-# AUTO_RELOGIN、TG_TRANSFER_WORKERS、TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
+# 部署凭证与基础接入项（TG_*、WECHAT_*、BRIDGE_DATA_DIR、BRIDGE_MODE、WEB_APP_URL/NAME、TENCENT_MAP_KEY、AMAP_KEY）
+# 统一通过环境变量（.env）配置，不写在本文件中。
 
 [wechat]
-# agent-wechat 守护进程（wx serve）的地址。用本项目的 compose.yaml 部署时不用填
-# base_url = "http://127.0.0.1:6174"
-# 守护进程的 API token（或 token_file = token 文件路径）。Docker 部署时自动生成，不用填
-# token = ""
 # 留空 = 自动使用唯一的账号（没有账号时自动创建）；守护进程里有多个账号时填账号 ID 或别名
 # account = ""
 # 在守护进程里登记的消费者名，用于记录读到哪条事件
 # consumer = "telegram-bridge"
 
-[telegram]
-# 一般写在 .env 里。api_id / api_hash 可留空，只填 bot_token 即可通过 HTTP Bot API 运行（groups / topics 均支持）
-# api_id = 0
-# api_hash = ""
-# bot_token = ""
-# 海外 VPS 留空。国内网络需要代理才能连 Telegram，例如 "socks5://127.0.0.1:7890" 或 "http://127.0.0.1:7890"
-# proxy = ""
-# 可选：自建 Local Bot API Server 地址（仅在不填 api_id / api_hash 时使用）
-# api_url = "https://api.telegram.org"
-
 [bridge]
-# 数据目录（数据库、Telegram 登录会话），相对于本文件。Docker 里固定为 /app/data
-# data_dir = "data"
-# 使用方式（环境变量 BRIDGE_MODE）：
-#   "groups" = 每个微信会话一个 Telegram 群，由你的 Telegram 账号自动建群
-#   "topics" = 一个开启了「话题」的群，每个微信会话一个话题，只用机器人（机器人需是群管理员并有「管理话题」权限）
-# mode = "groups"
-# topics 模式的话题群 ID（环境变量 TG_FORUM_CHAT，-100 开头）；0 = 在群里发 /forum 指定
+# topics 模式的话题群 ID（-100 开头）；0 = 在话题群里发 /forum 指定
 # forum_chat = 0
 # Telegram 群名（topics 模式下为话题名）模板，{name} = 微信备注名/昵称/群名
 title_direct = "{name}"
 title_group = "👥 {name}"
-# 是否桥接微信群聊
-bridge_groups = true
-# 是否桥接公众号/服务号消息（环境变量 BRIDGE_OFFICIAL_ACCOUNTS）
-bridge_official_accounts = true
-# 可选：将公众号/服务号单独收进一个开启了「话题」的超级群（环境变量 TG_OA_FORUM_CHAT，-100 开头）
+# 可选：将公众号/服务号单独收进一个开启了「话题」的超级群（-100 开头）
 # 每个公众号/服务号自动生成一个独立话题（机器人需为群管理员且有「管理话题」权限）；
 # 设为 0 表示未固定，也可直接在该话题群里发 /oaforum 绑定（发 /oaforum off 取消）
 # official_accounts_forum_chat = 0
-# 在手机微信上发出的消息，是否也同步到 Telegram 群（显示为“我（手机端）”）
-forward_outgoing = true
-# 上面这类同步消息静音发送，不触发通知
-outgoing_silent = true
-# 建群时把微信头像设为群头像（topics 模式下话题没有头像，此项无效）
-sync_avatar = true
-# 在 Telegram 回复后，把对应微信会话标记为已读
-mark_read_on_reply = true
-# 两次自动建群之间至少间隔多少秒，降低触发 Telegram 频率限制的风险
-create_interval_seconds = 20
-# 单个媒体文件的大小上限（MiB），两个方向都适用（默认 512，对齐 agent-wechat 文件/视频 512 MiB 上限）
-max_media_mb = 512
-# 大文件（>= 2 MB）在 Telegram 侧并发收发使用的 MTProto 连接数（环境变量 TG_TRANSFER_WORKERS）：
+# 大文件（>= 2 MB）在 Telegram 侧并发收发使用的 MTProto 连接数：
 #   0 = 自动（下载 4~8 连接、上传 4~6 连接，512 KiB 分片）；1 = 关闭并发，回退 Telethon 单连接；2~16 = 指定上限
 # tg_transfer_workers = 0
-# 实时转发微信语音/视频来电通知，并提供一键拒接按钮（需 agent-wechat >= 3.0.0）
-call_notifications = true
-# 可选：在微信视频通话中启用 H.265/HEVC 直通接收（环境变量 CALL_HEVC_RECEIVE，默认关闭）
-#   开启后，支持 WebCodecs HEVC 硬件解码的浏览器（非 iOS/Safari）可直接接收微信 HEVC 视频流免服务端转码
+# 可选：在网页版/Mini App 微信视频通话中启用 H.265/HEVC 直通接收（默认关闭；仅作用于网页版 WebCodecs 硬件解码，不影响原生 VoIP）
 call_hevc_receive = false
-# 原生 Telegram P2P VoIP 话务桥接（需配置 api_id / api_hash，并在机器人私聊发送 /voip 登录第二个 Telegram 话务小号）：
-#   voip_calls          是否启用原生 VoIP 呼叫（环境变量 VOIP_CALLS，覆盖 1v1 语音、微信群语音混音与 1v1 原生视频）
-#   voip_video_codec    1v1 原生视频编码："h264"（默认，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
-#   voip_video_quality  H.264 视频分辨率档位（环境变量 VOIP_VIDEO_QUALITY）："480p"（15fps）、"720p"（默认，20fps，适合 1~2 核 VPS）或 "1080p"（24fps，适合 2~4 核及以上服务器）
-#   voip_dynamic_name   呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（环境变量 VOIP_DYNAMIC_NAME，内置防 FloodWait 限流）
-#   voip_restore_name   通话结束后是否自动将话务小号昵称改回原昵称（环境变量 VOIP_RESTORE_NAME，不足 20 秒冷却期时自动延迟恢复）
+# 原生 Telegram P2P VoIP 话务桥接（需在 .env 配置 TG_API_ID / TG_API_HASH，并在机器人私聊发送 /voip 登录第二个 Telegram 话务小号）：
+#   voip_calls          是否启用原生 VoIP 呼叫（覆盖 1v1 语音、微信群语音混音、1v1 视频与原生群视频宫格）
+#   voip_video_codec    原生 1v1 / 群视频编码："h264"（默认，无 libx264 自动回退 jpeg）、"jpeg"（640x480@15fps）或 "off"
+#   voip_video_quality  1v1 H.264 视频分辨率档位："480p"（15fps）、"720p"（默认，20fps，适合 1~2 核 VPS）或 "1080p"（24fps，适合 2~4 核及以上服务器；群视频遵循微信会议上限自动协商 640x480@15fps）
+#   voip_dynamic_name   呼叫前是否动态将话务小号昵称改为当前微信来电人/群名（内置防 FloodWait 限流）
+#   voip_restore_name   通话结束后是否自动将话务小号昵称改回原昵称（不足 20 秒冷却期时自动延迟恢复）
 voip_calls = true
 voip_video_codec = "h264"
 voip_video_quality = "720p"
 voip_dynamic_name = true
 voip_restore_name = true
-# Telegram Mini App 与网页服务：承载微信音视频通话、合并聊天记录预览、朋友圈/收藏夹浏览与链接阅读器
-# （环境变量 WEB_APP_URL / WEB_APP_LISTEN / WEB_APP_NAME，向下兼容旧版 CALL_WEB_URL / CALL_WEB_LISTEN / CALL_WEB_APP）：
-#   web_app_url    服务的公网 HTTPS 地址（反向代理到 web_app_listen），留空 = 关闭网页/Mini App 功能
-#   web_app_listen 服务在本机监听的地址
-#   web_app_name   可选：@BotFather /newapp 创建的 Mini App 短名称，填了以后按钮以 Mini App 方式打开
-# web_app_url = "https://app.example.com"
+# Telegram Mini App 与网页服务的本机监听地址（默认 127.0.0.1:8780；公网 HTTPS 地址与短名称在 .env 配置 WEB_APP_URL / WEB_APP_NAME）
 # web_app_listen = "127.0.0.1:8780"
-# web_app_name = ""
-# 将微信链接分享（小红书、公众号、抖音/抖音极速版口令、网页等）渲染为微信风格卡片图并附带直达按钮
-link_card_images = true
-# 小红书笔记卡片同样走内置阅读页：视频直接内嵌播放、图文按原图展示；收到卡片时即预抓取（分享链接的 xsec_token 会过期）
-# 服务器被小红书拦截（登录墙、链接过期）时，Mini App 会在应用内原地打开原笔记
-xhs_reader = true
-# 抖音视频卡片在同一个 Mini App 中用抖音官方嵌入播放器（open.douyin.com）全屏播放；服务端只解析分享短链拿到视频 ID
-# 图文作品、主页链接或已删除的视频会在应用内原地打开原链接
-douyin_reader = true
-# B 站视频卡片（含 b23.tv 短链）同样用官方嵌入播放器（player.bilibili.com）播放，默认关闭弹幕
-bilibili_reader = true
-# 其余链接卡片（含公众号文章）也通过 Mini App 原地打开原网页，免去「打开此链接？」确认（服务端不抓取网页）
-# 卡片会多一个「🔗 原链接」按钮，用于需要完整浏览器的页面；t.me 等 Telegram 链接保持原样
-links_in_app = true
-# 可选：仅用于抓取小红书笔记 / 解析抖音与 B 站短链的独立代理（环境变量 ARTICLE_PROXY），与 [telegram].proxy 相互独立
+# 可选：仅用于抓取小红书笔记 / 解析抖音与 B 站短链的独立代理，与 TG_PROXY 相互独立
 # 支持 http://、https://、socks5://、socks5h://；留空则直连
 # article_proxy = ""
-# 可选：微信语音转文字（Cloudflare Workers AI，每天免费 10,000 neurons，按需点击按钮转写）
-# 同时填写 cf_account_id 和 cf_api_token（环境变量 CF_ACCOUNT_ID / CF_API_TOKEN，需 Workers AI: Read 权限）后启用；
-# 启用后每条微信语音消息下方自动附加「📝 转文字」按钮，结果直接写入语音下方说明文字（超 1024 字自动改为回复消息）
-# cf_account_id = ""
-# cf_api_token = ""
-# Workers AI 语音识别模型（环境变量 VOICE_STT_MODEL）
-# voice_stt_model = "@cf/openai/whisper-large-v3-turbo"
-# 可选：固定识别语言（如 "zh" / "en"），留空为自动检测以兼容中英混说（环境变量 VOICE_STT_LANGUAGE）
-# voice_stt_language = ""
-# 可选：转写提示词（默认引导输出规范简体中文与标点，设为空串 "" 可关闭；环境变量 VOICE_STT_PROMPT）
-# voice_stt_prompt = "以下是普通话简体中文语音转写，请使用规范简体中文和标点。"
-# 可选：调用 Cloudflare Workers AI 的独立代理（环境变量 VOICE_STT_PROXY），支持 http://、https://、socks5://、socks5h://；留空直连
-# voice_stt_proxy = ""
-# 把收到的微信好友请求推送到与机器人的私聊，可一键通过（需 agent-wechat >= 2.7.0）
-friend_requests = true
-# 把朋友圈实时互动通知（点赞、评论、回复、@提醒）推送到与机器人的私聊（环境变量 MOMENT_NOTIFICATIONS，需 agent-wechat >= 4.4.0）
-moment_notifications = true
-# 在已桥接的 Telegram 群聊/话题中静音提示微信群成员加入、离开、群名变更等群系统通知（环境变量 GROUP_SYSTEM_NOTICES）
-group_system_notices = true
-# 将 Telegram 中的「正在输入 / 正在录制语音」状态同步到微信 1:1 私聊（环境变量 TYPING_INDICATOR，需 MTProto 模式且 agent-wechat >= 4.8.0）
-typing_indicator = true
-# 微信备注 / 群名变化后自动更新 Telegram 群或话题标题（关闭后可在群里发 /rename 手动同步）
-auto_rename = true
-# 将 Telegram 发送的 GIF 动图转为微信表情包发送（需 agent-wechat >= 2.4.0，失败时自动回退为视频）
-gif_as_sticker = true
-# 可选：将 Telegram 发送的常见 Unicode Emoji 反向转为微信自带小黄脸代码（环境变量 EMOJI_TO_WECHAT，默认关闭）
+# 可选：将 Telegram 发送的常见 Unicode Emoji 反向转为微信自带小黄脸代码（默认关闭）
 #   例如 😁 → [呲牙]、🤦‍♂️/🤦 → [捂脸]、🫡 → [社会社会]；关闭时原样发送 Unicode Emoji
 emoji_to_wechat = false
-# 可选：微信掉线/退出登录后自动尝试重新登录一次（环境变量 AUTO_RELOGIN，默认关闭）
+# Telegram -> 微信发送位置时的输入坐标系：
+#   "gcj02"（默认，适配 iOS/macOS Apple Maps 与国内道路底图选点，避免二次火星坐标偏移）或 "wgs84"（纯裸 GPS 客户端按需开启转换）
+location_coord_system = "gcj02"
+# Telegram 发送纯坐标位置时自动逆地理编码补全地点名称与详细地址（默认开启，免 Key 使用 OpenStreetMap Nominatim；
+# 如需腾讯/高德 POI 级精度，在 .env 中配置 TENCENT_MAP_KEY 或 AMAP_KEY）
+location_reverse_geocode = true
+# 可选：微信掉线/退出登录后自动尝试重新登录一次（默认关闭）
 #   前提：需先在手机微信中为本设备开启「自动登录该设备」
 #   防风控机制：检测到掉线后先随机延迟一段时间再发起单次登录；失败/需扫码/超时会立即取消并提醒手动登录，
 #   不会循环重试；两次自动登录尝试之间有冷却时间保护（重启也生效）；等待期间也可点按钮取消或立即手动登录
@@ -143,7 +62,7 @@ auto_relogin = false
 # auto_relogin_timeout_seconds = 60
 # 两次自动登录尝试之间的最小冷却时间（秒），默认 3600 秒（1 小时），防止短时间反复掉线触发风控
 # auto_relogin_cooldown_seconds = 3600
-# Telegram 暂时不可达期间的本地持久化待补发队列（环境变量 TG_RETRY_MAX_AGE_HOURS / TG_RETRY_MAX_ITEMS）
+# Telegram 暂时不可达期间的本地持久化待补发队列：
 #   tg_retry_max_age_hours  单条积压事件最多保留小时数，默认 72 小时
 #   tg_retry_max_items      队列最多保留事件条数，默认 2000（设为 0 可关闭持久化队列）
 # tg_retry_max_age_hours = 72

@@ -18,7 +18,7 @@ def _make_bridge(tmp: str, daemon, *, web_app_url: str = "") -> Bridge:
     cfg = Config(
         wechat=WeChatConfig(base_url="http://daemon", token="secret-token", account=ACC),
         telegram=TelegramConfig(api_id=12345, api_hash="hash", bot_token="123:tok"),
-        bridge=BridgeConfig(data_dir=tmp, mode="groups", sync_avatar=False, web_app_url=web_app_url),
+        bridge=BridgeConfig(data_dir=tmp, mode="groups", web_app_url=web_app_url),
         path=Path(tmp) / "config.toml",
     )
     b = Bridge(cfg, bot_client=FakeBot(), user_client=FakeUser())
@@ -273,7 +273,7 @@ class LoginSelfWxidSyncTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             wechat=WeChatConfig(base_url="http://daemon", token="secret-token", account=""),
             telegram=TelegramConfig(api_id=12345, api_hash="hash", bot_token="123:tok"),
-            bridge=BridgeConfig(data_dir=self.tmp.name, mode="groups", sync_avatar=False),
+            bridge=BridgeConfig(data_dir=self.tmp.name, mode="groups"),
             path=Path(self.tmp.name) / "config.toml",
         )
         self.b = Bridge(cfg, bot_client=FakeBot(), user_client=FakeUser())

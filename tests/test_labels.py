@@ -160,11 +160,12 @@ class LabelTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = LabelDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",

@@ -184,12 +184,11 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
             finally:
                 store.close()
 
-    def test_docker_and_compose_configure_glibc_malloc_and_precompiled_bytecode(self):
+    def test_docker_configures_glibc_malloc_and_precompiled_bytecode(self):
         from bridge import wechat
 
         root = Path(__file__).resolve().parent.parent
         dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
-        compose = (root / "compose.yaml").read_text(encoding="utf-8")
         self.assertIn("PYTHONMALLOC=malloc", dockerfile)
         self.assertIn("PYTHONNODEBUGRANGES=1", dockerfile)
         self.assertIn("MALLOC_ARENA_MAX=2", dockerfile)
@@ -200,9 +199,6 @@ class ClientAndStoreMemoryTests(unittest.TestCase):
         self.assertIn("compileall -b -q -f /opt/dist-packages/telethon/tl", dockerfile)
         self.assertIn("compileall -q", dockerfile)
         self.assertIn('"/usr/bin/python", "-OO", "-m", "bridge"', dockerfile)
-        self.assertIn("PYTHONMALLOC", compose)
-        self.assertIn("MALLOC_ARENA_MAX", compose)
-        self.assertIn("MALLOC_TRIM_THRESHOLD_", compose)
         self.assertEqual(wechat.MEDIA_SPILL_BYTES, 1 * 1024 * 1024)
 
 
@@ -447,7 +443,7 @@ class TelegramMediaSpillTests(unittest.IsolatedAsyncioTestCase):
             cfg = Config(
                 WeChatConfig(token="tok"),
                 TelegramConfig(api_id=1, api_hash="h", bot_token="1:a"),
-                BridgeConfig(mode="topics", gif_as_sticker=True),
+                BridgeConfig(mode="topics"),
                 Path(tmp) / "config.toml",
             )
             b = core.Bridge(cfg)

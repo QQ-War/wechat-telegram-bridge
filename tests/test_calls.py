@@ -33,9 +33,10 @@ class CallBridgeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False), Path(self.tmp.name) / "config.toml")
+                     BridgeConfig(), Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})
@@ -1190,11 +1191,11 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
         import aiohttp
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False,
-                                  web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
+                     BridgeConfig(web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
                      Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})
@@ -2116,7 +2117,6 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
         # deletes `/call` and bot card, reposts once as user with duration, silent=outgoing_silent,
         # and suppresses both concurrent and late UpdateNewMessage self-echoes (even with `<Alice>`).
         self.daemon.threads["wxid_alice"]["displayName"] = "<Alice>"
-        self.b.cfg.bridge.outgoing_silent = True
         self.daemon.sends.clear()
         card1, ws1 = await _dial_call(chat, 40, "/call", "out-v1", call_type="video", connected=True)
         self.b._active_calls["out-v1"]["connected_at"] -= 65
@@ -2163,7 +2163,6 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_tg_message(tg_event(chat, rec1.id, plain1))
         self.assertEqual(self.daemon.sends, [])
         self.daemon.threads["wxid_alice"]["displayName"] = "Alice"
-        self.b.cfg.bridge.outgoing_silent = False
 
         # 2) Basic group: user command delete fails -> falls back to bot deletion with bot-side cmd ID,
         # while the final call record is still posted by user and old bot card is deleted.
@@ -2513,13 +2512,13 @@ class CallConcurrencyAndCrashHardeningTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
             BridgeConfig(
-                create_interval_seconds=0, sync_avatar=False,
                 web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0",
             ),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -2976,6 +2975,115 @@ class TxBacklogTrimTests(unittest.TestCase):
         self.assertLessEqual(sess._tx_backlog * 1000 / 16000, TX_BACKLOG_HARD_MS)
         self.assertGreater(sess.tx_trimmed_samples, 0)
 
+    def test_jitter_stalls_on_realtime_stream_do_not_drop_quiet_consonants_and_overrun_crossfades(self):
+        import array
+        from unittest import mock
+        from bridge.webapp import CallSession
+        from bridge.wechat import decode_wxcm_frame
+
+        sess, trim = self._session()
+        clock = [10.0]
+        stall_starts = (12.00, 13.80, 15.60, 17.40, 19.20)
+        with mock.patch("bridge.webapp.calls.time.monotonic", lambda: clock[0]):
+            for idx in range(500):  # 10.0s @ exact 1.0x real-time (320 samples / 20ms)
+                ideal_t = 10.0 + idx * 0.020
+                arrive_t = ideal_t
+                for st in stall_starts:
+                    if st <= ideal_t < st + 0.150:
+                        arrive_t = st + 0.150
+                        break
+                clock[0] = arrive_t
+                peak = 220 if (idx % 4 == 3) else 9000
+                trim(320, peak)
+        self.assertEqual(
+            sess.tx_trimmed_samples,
+            0,
+            f"WebApp CallSession falsely dropped {sess.tx_trimmed_samples} consonant samples after WebView jitter",
+        )
+
+        # Verify actual CallSession.from_page crossfades 8 leading samples across an overrun drop (+12000 -> -12000)
+        sent_wxcm: list[bytes] = []
+
+        class _RecMedia:
+            async def send_bytes(self, b: bytes) -> None:
+                sent_wxcm.append(b)
+
+        fake_web = SimpleNamespace(bridge=SimpleNamespace(_calls_sock=None))
+        cs = CallSession(fake_web, {"call_id": "c-xfade", "terminal": False}, "tok", False)  # type: ignore[arg-type]
+        ws_marker = object()
+        cs.active_ws = ws_marker  # type: ignore[assignment]
+        cs.media = _RecMedia()
+        cs.send_track = 1
+        cs.send_gen = 1
+        pos_pcm = array.array("h", [12000] * 320).tobytes()
+        quiet_pcm = array.array("h", [150] * 320).tobytes()
+        neg_pcm = array.array("h", [-12000] * 320).tobytes()
+
+        async def _drive_overrun() -> None:
+            with mock.patch("bridge.webapp.calls.time.monotonic", lambda: 50.0):
+                for _ in range(6):  # 120ms reaches soft limit with +12000
+                    await cs.from_page(ws_marker, pos_pcm)  # type: ignore[arg-type]
+                await cs.from_page(ws_marker, quiet_pcm)  # type: ignore[arg-type]  # >120ms quiet -> dropped!
+                await cs.from_page(ws_marker, neg_pcm)  # type: ignore[arg-type]  # loud -> kept, must crossfade!
+
+        asyncio.run(_drive_overrun())
+        self.assertEqual(cs.tx_trimmed_samples, 320)
+        self.assertEqual(len(sent_wxcm), 7)
+        resumed_payload = decode_wxcm_frame(sent_wxcm[-1])["payload"]  # type: ignore[index]
+        resumed_samples = array.array("h")
+        resumed_samples.frombytes(resumed_payload)
+        self.assertGreater(
+            resumed_samples[0],
+            -10000,
+            f"Overrun drop spliced +12000 -> {resumed_samples[0]} without crossfade",
+        )
+        prev_tail = 12000
+        joined = [prev_tail, *list(resumed_samples[:12])]
+        max_jump = max(abs(joined[i] - joined[i - 1]) for i in range(1, len(joined)))
+        self.assertLess(max_jump, 5000, f"Post-trim splice caused {max_jump} click discontinuity")
+
+        # Verify WebApp CallSession._video_to_page drops post-discontinuity H.264 P-frames & requests a fresh keyframe
+        page_bytes: list[bytes] = []
+        media_jsons: list[dict] = []
+
+        class _PageWs:
+            closed = False
+
+            async def send_bytes(self, b: bytes) -> None:
+                page_bytes.append(b)
+
+        class _VidMedia:
+            async def send_json(self, obj: dict) -> None:
+                media_jsons.append(obj)
+
+        fake_web_v = SimpleNamespace(
+            bridge=SimpleNamespace(_calls_sock=None),
+            is_ws_visible=lambda _ws: True,
+        )
+        csv = CallSession(
+            fake_web_v,  # type: ignore[arg-type]
+            {"call_id": "c-vdisc", "terminal": False},
+            "tok",
+            False,
+            video_receive=True,
+        )
+        csv.active_ws = _PageWs()  # type: ignore[assignment]
+        csv.media = _VidMedia()
+        csv.video_rx_tracks[65538] = {"id": 65538, "codec": "h264", "active": True}
+
+        async def _drive_vdisc() -> None:
+            from bridge.wechat import WXCM_KIND_H264
+
+            await csv._video_to_page({"trackId": 65538, "kind": WXCM_KIND_H264, "flags": 0x01, "payload": b"idr1"})
+            await csv._video_to_page(
+                {"trackId": 65538, "kind": WXCM_KIND_H264, "flags": 0x00, "payload": b"p-broken", "discontinuity": True}
+            )
+            await csv._video_to_page({"trackId": 65538, "kind": WXCM_KIND_H264, "flags": 0x01, "payload": b"idr2"})
+
+        asyncio.run(_drive_vdisc())
+        self.assertEqual(len(page_bytes), 2, "Broken post-discontinuity P-frame must not be forwarded to WebCodecs")
+        self.assertEqual(media_jsons, [{"type": "video.request_keyframe", "trackId": 65538}])
+
 
 class CallsLoopHardeningTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -2985,10 +3093,11 @@ class CallsLoopHardeningTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-            BridgeConfig(mode="groups", create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(mode="groups"),
             Path(self.tmp.name) / "config.toml",
         )
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),

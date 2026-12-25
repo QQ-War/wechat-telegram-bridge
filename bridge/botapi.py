@@ -789,6 +789,30 @@ class BotIncomingMessage:
             )
             return
 
+        # Check `venue` BEFORE `location`: Bot API populates both fields for venues.
+        if isinstance(venue := raw.get("venue"), dict):
+            vloc = venue.get("location") if isinstance(venue.get("location"), dict) else raw.get("location")
+            if isinstance(vloc, dict):
+                lat, lng = vloc.get("latitude"), vloc.get("longitude")
+                if isinstance(lat, (int, float)) and not isinstance(lat, bool) and isinstance(lng, (int, float)) and not isinstance(lng, bool):
+                    self.media = types.MessageMediaVenue(
+                        geo=types.GeoPoint(long=float(lng), lat=float(lat), access_hash=0),
+                        title=str(venue.get("title") or ""),
+                        address=str(venue.get("address") or ""),
+                        provider="",
+                        venue_id=str(venue.get("foursquare_id") or venue.get("google_place_id") or ""),
+                        venue_type=str(venue.get("foursquare_type") or venue.get("google_place_type") or ""),
+                    )
+                    return
+
+        if isinstance(loc := raw.get("location"), dict):
+            lat, lng = loc.get("latitude"), loc.get("longitude")
+            if isinstance(lat, (int, float)) and not isinstance(lat, bool) and isinstance(lng, (int, float)) and not isinstance(lng, bool):
+                self.media = types.MessageMediaGeo(
+                    geo=types.GeoPoint(long=float(lng), lat=float(lat), access_hash=0),
+                )
+                return
+
         if isinstance(photos := raw.get("photo"), list) and photos:
             best = photos[-1]
             self.photo = True

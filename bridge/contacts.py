@@ -93,6 +93,11 @@ CONTACT_ERRORS = {
     "profile_busy": "微信资料正在同步写入，请稍后重试",
     "unreadable_contact_records": "部分联系人记录暂时无法解析，可稍后再试",
     "contact_record_unreadable": "部分联系人记录当前版本无法解析",
+    # agent-wechat v4.15.0: contact description & remark image (#1415)
+    "contact_remark_image_not_set": "该联系人尚未设置备注图片",
+    "contact_remark_image_unavailable": "暂时无法获取备注图片，请稍后重试",
+    "contact_remark_image_update_failed": "更新备注图片失败，请稍后重试",
+    "invalid_contact_remark_image": "备注图片格式无效或超过 10 MB 大小限制（仅支持 JPG/PNG/WebP/GIF）",
 }
 
 _CARD_SYSTEM_IDS = {
@@ -271,7 +276,7 @@ class ContactsMixin:
     # --- events ---------------------------------------------------------------
     async def on_friend_request_event(self, data: dict) -> None:
         # Our own accept/delete/send also logs an event (with operationId); the card already shows it.
-        if not self.cfg.bridge.friend_requests or data.get("operationId"):
+        if data.get("operationId"):
             return
         rid = data.get("requestId")
         if not rid:
@@ -309,8 +314,6 @@ class ContactsMixin:
                 wa.invalidate_group(wx_id)
             else:
                 wa.invalidate_contact(wx_id)
-        if not self.cfg.bridge.auto_rename:
-            return False
         if not asked and not is_group_id(wx_id) and (
                 self._names_syncing or time.monotonic() < self._names_quiet_until):
             return False  # a /syncnames reports every contact as updated: renaming them all hits flood limits
@@ -414,8 +417,7 @@ class ContactsMixin:
         self._forget_names(wx_id)
         noun = self._thread_noun(wx_id)
         done = f"已把备注改为 <b>{_esc(remark)}</b>" if remark else "已清除备注"
-        follow = f"，{noun}标题会跟着更新" if self.cfg.bridge.auto_rename else ""
-        await say_done(f"✅ {done}。几秒后同步到手机微信{follow}。")
+        await say_done(f"✅ {done}。几秒后同步到手机微信，{noun}标题会跟着更新。")
         # The daemon also reports the change as contact.updated;
         # following it here as well covers a missed event
         await self._await_remark(wx_id, remark)
@@ -1645,11 +1647,10 @@ class ContactsMixin:
                 self._delivering_wx_msgs.add(local)
             if chat_id is not None and user_msg_id is not None:
                 self._record_send(chat_id, user_msg_id, thread_id, res)
-            if self.cfg.bridge.mark_read_on_reply:
-                try:
-                    await self.wx.mark_read(thread_id)
-                except Exception:
-                    pass
+            try:
+                await self.wx.mark_read(thread_id)
+            except Exception:
+                pass
             return True, "", res
         finally:
             self.pending_sends[thread_id] -= 1
@@ -2016,30 +2017,28 @@ class ContactsMixin:
                 else res
             )
 
-            card_png: bytes | None = None
-            if self.cfg.bridge.link_card_images:
-                card_png = await asyncio.to_thread(
-                    cards.render_contact_card,
-                    card_kind=str(summary.get("cardKind") or ""),
-                    nickname=_normalize_wx_text(summary.get("nickname")),
-                    remark=remark_val,
-                    alias=str(summary.get("alias") or "").strip(),
-                    username=str(summary.get("username") or "").strip(),
-                    region=localize_region_text(_normalize_wx_text(summary.get("region"))),
-                    organization=_normalize_wx_text(summary.get("organization")),
-                    cert_info=_normalize_wx_text(summary.get("certInfo")),
-                    verified=summary.get("verified") is True,
-                    is_self=summary.get("isSelf") is True,
-                    avatar_bytes=avatar_bytes,
-                )
-                self._schedule_card_cache_clear()
+            card_png = await asyncio.to_thread(
+                cards.render_contact_card,
+                card_kind=str(summary.get("cardKind") or ""),
+                nickname=_normalize_wx_text(summary.get("nickname")),
+                remark=remark_val,
+                alias=str(summary.get("alias") or "").strip(),
+                username=str(summary.get("username") or "").strip(),
+                region=localize_region_text(_normalize_wx_text(summary.get("region"))),
+                organization=_normalize_wx_text(summary.get("organization")),
+                cert_info=_normalize_wx_text(summary.get("certInfo")),
+                verified=summary.get("verified") is True,
+                is_self=summary.get("isSelf") is True,
+                avatar_bytes=avatar_bytes,
+            )
+            self._schedule_card_cache_clear()
 
             card_tail = contact_card_caption_tail(summary)
             target_cid = str(summary.get("contactId") or "").strip()
             card_title = _normalize_wx_text(summary.get("nickname")) or "个人名片"
 
             top = self._topic_for(chat_id, thread_id)
-            silent = self.cfg.bridge.outgoing_silent
+            silent = True
             user_client = getattr(self, "user", None)
             use_user = (
                 not self.bot_only

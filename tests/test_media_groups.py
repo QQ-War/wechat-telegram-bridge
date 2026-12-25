@@ -192,7 +192,7 @@ class BidirectionalMediaGroupsBridgeTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             wechat=WeChatConfig(base_url="http://daemon", token="secret-token", account=ACC),
             telegram=TelegramConfig(api_id=12345, api_hash="hash", bot_token="123:tok"),
-            bridge=BridgeConfig(data_dir=self.tmp.name, mode="groups", sync_avatar=False),
+            bridge=BridgeConfig(data_dir=self.tmp.name, mode="groups"),
             path=Path(self.tmp.name) / "config.toml",
         )
         self.bot = FakeBot()

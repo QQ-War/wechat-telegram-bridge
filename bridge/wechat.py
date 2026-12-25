@@ -146,6 +146,11 @@ FORWARDABLE_APP_SUBTYPES = frozenset({
     1, 3, 4, 5, 6, 8, 19, 24, 33, 36, 50, 51, 53, 57, 63, 68, 82, 87, 92, 93,
     101, 105, 111, 130, 132, 135, 139,
 })
+# Official WeChat message translation target language codes (agent-wechat >= 4.15.0 #1441)
+TRANSLATION_LANGUAGES = (
+    "zh_CN", "zh_TW", "zh_HK", "en", "id", "ms", "es", "ko", "it",
+    "ja", "pt", "ru", "th", "vi", "ar", "tr", "de", "fr",
+)
 
 
 def is_sticker_message(msg: dict | None) -> bool:
@@ -999,6 +1004,54 @@ class WeChatClient:
                              headers=headers, timeout=_SEND_TIMEOUT)
         return await self._wait_operation(op)
 
+    async def set_contact_description(
+        self, username: str, description: str | None, version: str,
+    ) -> dict:
+        """Set (or, with None, clear) my private description for an ordinary contact (agent-wechat >= 4.15.0)."""
+        op = await self._req("PATCH", self._a(f"contacts/{_id(username)}"),
+                             json={"expectedVersion": version, "description": description},
+                             timeout=_SEND_TIMEOUT)
+        return await self._wait_operation(op)
+
+    async def contact_remark_image(self, username: str) -> tuple[bytes, str, str] | None:
+        """Download a contact's private remark image `(bytes, mime, etag)` or None when unset (>= 4.15.0)."""
+        try:
+            r = await self._req(
+                "GET", self._a(f"contacts/{_id(username)}/remark-image"),
+                raw=True, timeout=_SEND_TIMEOUT,
+            )
+        except WeChatError as e:
+            if e.status == 404 and e.code in ("contact_remark_image_not_set", "not_found", "contact_not_found"):
+                return None
+            raise
+        mime = r.headers.get("content-type", "image/jpeg").split(";")[0].strip().lower()
+        if not mime.startswith("image/") or not r.content:
+            return None
+        etag = (r.headers.get("etag") or "").strip().strip('"')
+        return r.content, mime, etag
+
+    async def upload_contact_remark_image(
+        self, username: str, data: bytes, *, content_type: str = "image/jpeg",
+    ) -> dict:
+        """Set or replace a contact's private remark image (`admin` scope, >= 4.15.0)."""
+        res = await self._req(
+            "PUT",
+            self._a(f"contacts/{_id(username)}/remark-image"),
+            content=data,
+            headers={"Content-Type": content_type},
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def delete_contact_remark_image(self, username: str) -> dict:
+        """Remove a contact's private remark image (`admin` scope, >= 4.15.0)."""
+        res = await self._req(
+            "DELETE",
+            self._a(f"contacts/{_id(username)}/remark-image"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
     async def set_contact_labels(
         self, username: str, label_ids: list[int], version: str, key: str | None = None,
     ) -> dict:
@@ -1230,6 +1283,65 @@ class WeChatClient:
 
     async def clear_group_announcement(self, room: str, key: str | None = None) -> dict:
         return await self._group_mutation("DELETE", f"groups/{_id(room)}/announcement", key)
+
+    async def add_group_administrator(self, room: str, username: str) -> dict:
+        """Promote a group member to administrator (`admin` scope, owner only, >= 4.15.0)."""
+        res = await self._req(
+            "PUT",
+            self._a(f"groups/{_id(room)}/administrators/{_id(username)}"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def remove_group_administrator(self, room: str, username: str) -> dict:
+        """Demote a group administrator (`admin` scope, owner only, >= 4.15.0)."""
+        res = await self._req(
+            "DELETE",
+            self._a(f"groups/{_id(room)}/administrators/{_id(username)}"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def set_group_join_approval(self, room: str, required: bool) -> dict:
+        """Toggle whether new members require owner/admin approval (`admin` scope, owner only, >= 4.15.0)."""
+        res = await self._req(
+            "PUT",
+            self._a(f"groups/{_id(room)}/join-approval"),
+            json={"required": bool(required)},
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def group_pins(self, room: str) -> list[dict]:
+        """List messages currently pinned at the top of a group (`read` scope, >= 4.15.0)."""
+        data = await self._req("GET", self._a(f"groups/{_id(room)}/pins"), timeout=_SEND_TIMEOUT)
+        if not isinstance(data, dict):
+            return []
+        return [it for it in (data.get("items") or []) if isinstance(it, dict)]
+
+    async def pin_group_message(
+        self, room: str, message_id: str, *, replace_earliest: bool = False,
+    ) -> dict:
+        """Pin a saved message in a group (`admin` scope, >= 4.15.0)."""
+        body: dict[str, Any] = {"messageId": str(message_id)}
+        if replace_earliest:
+            body["replaceEarliest"] = True
+        res = await self._req(
+            "POST",
+            self._a(f"groups/{_id(room)}/pins"),
+            json=body,
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def unpin_group_message(self, room: str, pin_id: int) -> dict:
+        """Remove a pinned message from a group (`admin` scope, >= 4.15.0)."""
+        res = await self._req(
+            "DELETE",
+            self._a(f"groups/{_id(room)}/pins/{int(pin_id)}"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
 
     async def group_qr_code(self, room: str) -> tuple[bytes, str, str]:
         """Fetch a joined group's live invite QR code `(bytes, mime, qr_url)` (agent-wechat >= 4.1.0)."""
@@ -1580,6 +1692,16 @@ class WeChatClient:
         )
         return res if isinstance(res, dict) else {}
 
+    async def set_favorite_starred(self, fav_id: int | str, starred: bool) -> dict:
+        """Star or unstar one favorite on WeChat (`admin` scope, synchronous 200, >= 4.15.0)."""
+        res = await self._req(
+            "PATCH",
+            self._a(f"favorites/{_id(str(fav_id))}"),
+            json={"starred": bool(starred)},
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
     async def delete_favorite(self, fav_id: int | str) -> dict:
         """Delete a favorite on WeChat (`admin` scope, synchronous 200)."""
         res = await self._req("DELETE", self._a(f"favorites/{_id(str(fav_id))}"), timeout=_SEND_TIMEOUT)
@@ -1612,8 +1734,9 @@ class WeChatClient:
         before: str | None = None,
         limit: int = 20,
         refresh: bool = False,
+        pinned: bool = False,
     ) -> dict:
-        """List the Moments feed or one author's album, newest first (`read` scope)."""
+        """List the Moments feed or one author's album (or pinned posts, >= 4.15.0), newest first (`read` scope)."""
         params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
         if author:
             params["author"] = author
@@ -1621,6 +1744,8 @@ class WeChatClient:
             params["before"] = before
         if refresh:
             params["refresh"] = "true"
+        if pinned:
+            params["pinned"] = "true"
         data = await self._req("GET", self._a("moments"), params=params, timeout=_SEND_TIMEOUT)
         if not isinstance(data, dict):
             return {"items": [], "next": None, "notice": None}
@@ -1829,6 +1954,16 @@ class WeChatClient:
         )
         return data if isinstance(data, dict) else {}
 
+    async def set_moment_pinned(self, moment_id: str, pinned: bool) -> dict:
+        """Pin or unpin one of this account's own Moments posts (`send` scope, >= 4.15.0, takes no Idempotency-Key)."""
+        data = await self._req(
+            "PATCH",
+            self._a(f"moments/{_id(str(moment_id))}"),
+            json={"pinned": bool(pinned)},
+            timeout=_SEND_TIMEOUT,
+        )
+        return data if isinstance(data, dict) else {}
+
     async def moment_notices(
         self,
         *,
@@ -1976,7 +2111,7 @@ class WeChatClient:
 
     async def mark_read(self, thread_id: str) -> None:
         t = await self.thread(thread_id)
-        if t.get("unreadCount"):
+        if t.get("unreadCount") or t.get("markedUnread") or t.get("badgeCount"):
             await self._req("POST", self._a(f"threads/{_id(thread_id)}/read-state"),
                             json={"expectedVersion": t["readStateVersion"]})
 
@@ -2048,6 +2183,35 @@ class WeChatClient:
                                  timeout=_SEND_TIMEOUT)
         res = await self._wait(intent, lambda i: f"sends/{_id(i['id'])}", SEND_DONE, 120)
         _log_send_failure("contact_card", contact_id, key, res)
+        return res
+
+    async def send_location(
+        self,
+        thread_id: str,
+        latitude: float,
+        longitude: float,
+        name: str,
+        key: str,
+        *,
+        address: str | None = None,
+        coordinate_system: str | None = None,
+    ) -> dict:
+        """Send a static location pin (`kind: "location"`, agent-wechat >= 4.15.0). Coordinates default to WGS-84."""
+        body: dict[str, Any] = {
+            "kind": "location",
+            "threadId": thread_id,
+            "latitude": float(latitude),
+            "longitude": float(longitude),
+            "name": name,
+        }
+        if address:
+            body["address"] = address
+        if coordinate_system:
+            body["coordinateSystem"] = coordinate_system
+        intent = await self._req("POST", self._a("sends"), json=body, headers={"Idempotency-Key": key},
+                                 timeout=_SEND_TIMEOUT)
+        res = await self._wait(intent, lambda i: f"sends/{_id(i['id'])}", SEND_DONE, 120)
+        _log_send_failure("location", thread_id, key, res)
         return res
 
     async def send_pat(
@@ -2357,6 +2521,43 @@ class WeChatClient:
         if isinstance(op, dict) and op.get("id") and op.get("state") not in done:
             op = await self._wait(op, lambda o: f"operations/{_id(o['id'])}", done, self._recall_timeout)
         return op if isinstance(op, dict) else {}
+
+    async def transcribe_voice(self, message_id: str, *, timeout: float = 90.0) -> dict:
+        """Transcribe a voice message using WeChat's built-in transcription (agent-wechat >= 4.15.0).
+
+        Takes no Idempotency-Key: repeating the request returns the saved transcript without contacting WeChat.
+        """
+        res = await self._req(
+            "POST",
+            self._a(f"messages/{_id(message_id)}/transcript"),
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def translate_message(self, message_id: str, to: str = "zh_CN", *, timeout: float = 30.0) -> dict:
+        """Translate a text, quote reply text, or transcribed voice message via WeChat (agent-wechat >= 4.15.0 #1441).
+
+        Takes no Idempotency-Key: repeating with the same language returns the saved translation without contacting WeChat.
+        """
+        res = await self._req(
+            "POST",
+            self._a(f"messages/{_id(message_id)}/translation"),
+            json={"to": to},
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def clear_message_translation(self, message_id: str, *, timeout: float = 15.0) -> dict:
+        """Remove the saved translation of a WeChat message (agent-wechat >= 4.15.0 #1441).
+
+        Takes no Idempotency-Key: removing when none is saved succeeds cleanly.
+        """
+        res = await self._req(
+            "DELETE",
+            self._a(f"messages/{_id(message_id)}/translation"),
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
 
     async def _wait(self, item: dict, path, done: set[str], timeout: float, *,
                     initial_delay: float | None = None, max_delay: float = 2.0) -> dict:
@@ -3021,13 +3222,14 @@ def _ws_mask(payload: bytes, mask: bytes) -> bytes:
 
 
 class _BoundedMediaQueue:
-    """Queue for CallsSocket that bounds binary media frames without ever dropping control/error/EOF items."""
+    """Queue for CallsSocket that bounds binary media frames while protecting audio & keyframes."""
 
     def __init__(self, max_media_frames: int = _WS_MAX_QUEUED_MEDIA_FRAMES):
         self._max_media_frames = max(1, int(max_media_frames))
         self._items: deque[tuple[dict | Exception | None, bool]] = deque()
         self._media_count = 0
         self.dropped_media_frames = 0
+        self._pending_discontinuity_tracks: set[int] = set()
         self._non_empty = asyncio.Event()
 
     def qsize(self) -> int:
@@ -3037,17 +3239,59 @@ class _BoundedMediaQueue:
     def media_count(self) -> int:
         return self._media_count
 
+    def _select_eviction_index(self) -> int | None:
+        """Prefer evicting oldest non-keyframe video, then oldest video keyframe, and audio only as last resort."""
+        first_video_kf: int | None = None
+        first_audio: int | None = None
+        for idx, (entry, entry_is_media) in enumerate(self._items):
+            if not entry_is_media:
+                continue
+            if isinstance(entry, dict) and entry.get("type") == "video.frame":
+                if not (int(entry.get("flags") or 0) & 0x01):
+                    return idx
+                if first_video_kf is None:
+                    first_video_kf = idx
+            elif first_audio is None:
+                first_audio = idx
+        if first_video_kf is not None:
+            return first_video_kf
+        return first_audio
+
+    def _mark_video_discontinuity_from(self, start_idx: int, track_id: int) -> None:
+        for idx in range(start_idx, len(self._items)):
+            entry, entry_is_media = self._items[idx]
+            if (
+                entry_is_media
+                and isinstance(entry, dict)
+                and entry.get("type") == "video.frame"
+                and int(entry.get("trackId") or 0) == track_id
+            ):
+                entry["discontinuity"] = True
+                return
+        self._pending_discontinuity_tracks.add(track_id)
+
     def put_nowait(self, item: dict | Exception | None, *, is_media: bool = False) -> None:
         if is_media:
             while self._media_count >= self._max_media_frames:
-                for idx, (_, entry_is_media) in enumerate(self._items):
-                    if entry_is_media:
-                        del self._items[idx]
-                        self._media_count -= 1
-                        self.dropped_media_frames += 1
-                        break
-                else:
+                drop_idx = self._select_eviction_index()
+                if drop_idx is None:
                     break
+                dropped_item, _ = self._items[drop_idx]
+                del self._items[drop_idx]
+                self._media_count -= 1
+                self.dropped_media_frames += 1
+                if isinstance(dropped_item, dict) and dropped_item.get("type") == "video.frame":
+                    if int(dropped_item.get("kind") or 0) in (WXCM_KIND_H264, WXCM_KIND_H265):
+                        self._mark_video_discontinuity_from(drop_idx, int(dropped_item.get("trackId") or 0))
+            if (
+                self._pending_discontinuity_tracks
+                and isinstance(item, dict)
+                and item.get("type") == "video.frame"
+            ):
+                tid = int(item.get("trackId") or 0)
+                if tid in self._pending_discontinuity_tracks:
+                    self._pending_discontinuity_tracks.discard(tid)
+                    item["discontinuity"] = True
             self._media_count += 1
         self._items.append((item, is_media))
         self._non_empty.set()
@@ -3162,7 +3406,9 @@ class CallsSocket:
         head.extend(mask)
         masked = _ws_mask(payload, mask)
         async with self._write_lock:
-            self.writer.write(bytes(head) + masked)
+            self.writer.write(bytes(head))
+            if masked:
+                self.writer.write(masked)
             await self.writer.drain()
 
     async def send_json(self, obj: dict) -> None:

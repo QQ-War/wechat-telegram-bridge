@@ -615,6 +615,12 @@
     flex: 1 1 auto;
     min-width: 0;
   }
+  .post-author-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
   .post-author {
     display: inline-block;
     color: var(--wx-blue);
@@ -628,6 +634,173 @@
     text-overflow: ellipsis;
   }
   .post-author:active { opacity: 0.65; }
+  .post-pin-badge {
+    flex: 0 0 auto;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.2;
+    padding: 2px 6px;
+    border-radius: 4px;
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+  /* Official WeChat-style compact pinned section at top of album view */
+  .album-pinned-group {
+    padding: 14px 16px 12px;
+    border-bottom: 1px solid var(--divider);
+    background: var(--bg);
+  }
+  .album-pin-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+  }
+  .album-pin-row + .album-pin-row {
+    margin-top: 10px;
+  }
+  .album-pin-label {
+    flex: 0 0 44px;
+    width: 44px;
+    font-size: 19px;
+    font-weight: 700;
+    line-height: 1.25;
+    color: var(--fg);
+    letter-spacing: -0.02em;
+    padding-top: 1px;
+    user-select: none;
+  }
+  .album-pin-card {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: stretch;
+    gap: 10px;
+    cursor: pointer;
+    border-radius: 6px;
+    transition: background-color 0.12s ease;
+  }
+  .album-pin-card:active {
+    background: var(--surface-active);
+  }
+  .album-pin-card.is-text-only {
+    display: block;
+    background: var(--card-bg);
+    padding: 9px 11px;
+  }
+  .album-pin-card.is-text-only:active {
+    background: var(--card-active);
+  }
+  .album-pin-mosaic {
+    position: relative;
+    flex: 0 0 76px;
+    width: 76px;
+    height: 76px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--surface);
+    display: grid;
+    gap: 1.5px;
+  }
+  .album-pin-mosaic.cnt-1 {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+  }
+  .album-pin-mosaic.cnt-2 {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr;
+  }
+  .album-pin-mosaic.cnt-3 {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .album-pin-mosaic.cnt-3 .album-pin-tile:first-child {
+    grid-row: 1 / 3;
+  }
+  .album-pin-mosaic.cnt-4 {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr 1fr;
+  }
+  .album-pin-tile {
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    background: var(--surface);
+  }
+  .album-pin-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+  .album-pin-play {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.22);
+    color: #ffffff;
+    pointer-events: none;
+  }
+  .album-pin-content {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    padding: 1px 0;
+  }
+  .album-pin-text {
+    font-size: 14.5px;
+    line-height: 1.42;
+    color: var(--fg);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .album-pin-sub {
+    margin-top: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    line-height: 1.25;
+    color: var(--time);
+  }
+  .album-pin-unpin {
+    border: 0;
+    background: transparent;
+    padding: 1px 0;
+    color: var(--wx-blue);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    flex: 0 0 auto;
+  }
+  .album-pin-unpin:active { opacity: 0.6; }
+  .album-pin-unpin:disabled { opacity: 0.45; cursor: default; }
+  .album-pin-fold-row {
+    margin-top: 8px;
+    padding-left: 58px;
+  }
+  .album-pin-fold-btn {
+    border: 0;
+    background: transparent;
+    padding: 4px 0;
+    color: var(--wx-blue);
+    font: inherit;
+    font-size: 12.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .album-pin-fold-btn:active { opacity: 0.6; }
 
   /* Body text + WeChat 5-line fold ("全文" / "收起") */
   .post-text {
@@ -1417,7 +1590,8 @@
     gap: 10px;
     min-width: 0;
   }
-  .post-del-btn {
+  .post-del-btn,
+  .post-pin-btn {
     border: 0;
     background: transparent;
     padding: 2px 0;
@@ -1427,7 +1601,9 @@
     line-height: 1.2;
     cursor: pointer;
   }
-  .post-del-btn:active { opacity: 0.6; }
+  .post-del-btn:active,
+  .post-pin-btn:active { opacity: 0.6; }
+  .post-pin-btn:disabled { opacity: 0.45; cursor: default; }
   .post-deleted-card {
     margin-top: 6px;
     padding: 12px 14px;
@@ -4013,6 +4189,7 @@
     selfId: '',
     profile: {id: '', name: '朋友圈', avatarUrl: ''},
     posts: [],
+    pinnedExpanded: false,
     next: null,
     notice: '',
     hasLoaded: false,
@@ -5543,6 +5720,7 @@
     if (opts.visibility !== undefined) body.visibility = opts.visibility;
     if (opts.mentions !== undefined) body.mentions = opts.mentions;
     if (opts.idempotencyKey) body.idempotencyKey = opts.idempotencyKey;
+    if (typeof opts.pinned === 'boolean') body.pinned = opts.pinned;
     if (opts.unread) body.unread = true;
     if (opts.refresh) body.refresh = true;
     if (opts.limit) body.limit = opts.limit;
@@ -5587,6 +5765,7 @@
     state.momentId = '';
     state.profile = {id: authorId, name: authorName || authorId, avatarUrl: ''};
     state.posts = [];
+    state.pinnedExpanded = false;
     state.next = null;
     state.notice = '';
     state.hasLoaded = false;
@@ -6636,9 +6815,14 @@
         closeDeleteSheet();
         if (state.mode === 'single') {
           var deletedCopy = Object.assign({}, targetPost, {
-            deleted: true, canDelete: false, text: '', media: [], share: null, location: null, likes: [], comments: [], likedByMe: false
+            deleted: true, canDelete: false, canPin: false, pinned: false, text: '', media: [], share: null, location: null, likes: [], comments: [], likedByMe: false
           });
           replacePostInPlace(deletedCopy);
+          for (var ni = navStack.length - 1; ni >= 0; ni--) {
+            if (Array.isArray(navStack[ni].posts)) {
+              navStack[ni].posts = navStack[ni].posts.filter(function (p) { return p.id !== targetPost.id; });
+            }
+          }
         } else {
           removePostFromFeed(targetPost.id);
         }
@@ -9502,11 +9686,20 @@
     var body = document.createElement('div');
     body.className = 'post-body';
 
+    var authorRow = document.createElement('div');
+    authorRow.className = 'post-author-row';
     var authorEl = document.createElement('div');
     authorEl.className = 'post-author';
     authorEl.textContent = post.authorName || post.author || '微信好友';
     authorEl.addEventListener('click', function () { openAuthorAlbum(post.author, post.authorName); });
-    body.appendChild(authorEl);
+    authorRow.appendChild(authorEl);
+    if (post.pinned && !post.deleted && state.mode === 'single') {
+      var pinBadge = document.createElement('span');
+      pinBadge.className = 'post-pin-badge';
+      pinBadge.textContent = '置顶';
+      authorRow.appendChild(pinBadge);
+    }
+    body.appendChild(authorRow);
 
     if (post.deleted) {
       var delCard = document.createElement('div');
@@ -9837,6 +10030,17 @@
     timeEl.className = 'post-time';
     timeEl.textContent = post.timeText || '';
     mLeft.appendChild(timeEl);
+    if (post.canPin) {
+      var pinBtn = document.createElement('button');
+      pinBtn.type = 'button';
+      pinBtn.className = 'post-pin-btn';
+      pinBtn.textContent = post.pinned ? '取消置顶' : '置顶';
+      pinBtn.addEventListener('click', function (e) {
+        e.stopPropagation();
+        onToggleMomentPin(post, pinBtn);
+      });
+      mLeft.appendChild(pinBtn);
+    }
     if (post.canDelete) {
       var delBtn = document.createElement('button');
       delBtn.type = 'button';
@@ -10300,6 +10504,155 @@
     }
   }
 
+  var ALBUM_PINNED_COLLAPSE_LIMIT = 3;
+
+  function sortAlbumPosts(list) {
+    var pinnedList = [];
+    var normalList = [];
+    (list || []).forEach(function (p) {
+      if (p && p.pinned && !p.deleted) pinnedList.push(p);
+      else if (p) normalList.push(p);
+    });
+    pinnedList.sort(function (a, b) { return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0); });
+    normalList.sort(function (a, b) { return (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0); });
+    return pinnedList.concat(normalList);
+  }
+
+  function buildAlbumPinnedGroupNode(pinnedPosts) {
+    var sec = document.createElement('section');
+    sec.className = 'album-pinned-group';
+    sec.setAttribute('aria-label', '置顶动态');
+
+    var needFold = pinnedPosts.length > ALBUM_PINNED_COLLAPSE_LIMIT;
+    var visible = (needFold && !state.pinnedExpanded)
+      ? pinnedPosts.slice(0, ALBUM_PINNED_COLLAPSE_LIMIT)
+      : pinnedPosts;
+
+    visible.forEach(function (post, idx) {
+      var row = document.createElement('div');
+      row.className = 'album-pin-row';
+      row.dataset.id = post.id;
+
+      var lbl = document.createElement('div');
+      lbl.className = 'album-pin-label';
+      lbl.textContent = idx === 0 ? '置顶' : '';
+      row.appendChild(lbl);
+
+      var media = Array.isArray(post.media) ? post.media : [];
+      var photos = media.filter(function (m) { return m && m.kind !== 'video'; });
+      var video = media.find(function (m) { return m && m.kind === 'video'; }) || null;
+      var hasThumb = photos.length > 0 || !!video || !!(post.share && post.share.coverUrl);
+
+      var card = document.createElement('div');
+      card.className = 'album-pin-card' + (hasThumb ? '' : ' is-text-only');
+      card.addEventListener('click', function () {
+        openSingleMoment(post.id);
+      });
+
+      if (hasThumb) {
+        var mosaic = document.createElement('div');
+        var tiles = [];
+        var isVideoTile = false;
+        if (photos.length > 0) {
+          tiles = photos.slice(0, 4).map(function (p) { return p.thumbUrl || p.fullUrl || ''; }).filter(Boolean);
+        } else if (video) {
+          isVideoTile = true;
+          tiles = [video.thumbUrl || (post.share && post.share.coverUrl) || ''].filter(Boolean);
+        } else if (post.share && post.share.coverUrl) {
+          tiles = [post.share.coverUrl];
+        }
+        var cnt = Math.min(4, Math.max(1, tiles.length));
+        mosaic.className = 'album-pin-mosaic cnt-' + cnt;
+        tiles.slice(0, 4).forEach(function (u) {
+          var tile = document.createElement('div');
+          tile.className = 'album-pin-tile';
+          var img = document.createElement('img');
+          img.loading = 'lazy';
+          img.alt = '';
+          img.src = u;
+          tile.appendChild(img);
+          mosaic.appendChild(tile);
+        });
+        if (isVideoTile) {
+          var play = document.createElement('span');
+          play.className = 'album-pin-play';
+          play.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5.14v14l11-7-11-7z"/></svg>';
+          mosaic.appendChild(play);
+        }
+        card.appendChild(mosaic);
+      }
+
+      var content = document.createElement('div');
+      content.className = 'album-pin-content';
+
+      var summaryText = (post.text || '').trim();
+      if (!summaryText && post.share) {
+        summaryText = (post.share.title || post.share.subtitle || post.share.source || '').trim();
+      }
+      if (!summaryText && post.location && post.location.label) {
+        summaryText = post.location.label;
+      }
+      if (!summaryText) {
+        summaryText = video ? '[视频]' : (photos.length ? '[图片]' : '[动态]');
+      }
+      var textEl = document.createElement('div');
+      textEl.className = 'album-pin-text';
+      textEl.textContent = summaryText;
+      content.appendChild(textEl);
+
+      var sub = document.createElement('div');
+      sub.className = 'album-pin-sub';
+      var metaSpan = document.createElement('span');
+      if (photos.length > 1) {
+        metaSpan.textContent = '共 ' + photos.length + ' 张';
+      } else if (video) {
+        metaSpan.textContent = '视频' + (post.timeText ? (' · ' + post.timeText) : '');
+      } else {
+        metaSpan.textContent = post.timeText || '';
+      }
+      sub.appendChild(metaSpan);
+
+      if (post.canPin) {
+        var unpinBtn = document.createElement('button');
+        unpinBtn.type = 'button';
+        unpinBtn.className = 'album-pin-unpin';
+        unpinBtn.textContent = '取消置顶';
+        unpinBtn.addEventListener('click', function (e) {
+          e.stopPropagation();
+          onToggleMomentPin(post, unpinBtn);
+        });
+        sub.appendChild(unpinBtn);
+      }
+      content.appendChild(sub);
+      card.appendChild(content);
+      row.appendChild(card);
+      sec.appendChild(row);
+    });
+
+    if (needFold) {
+      var foldRow = document.createElement('div');
+      foldRow.className = 'album-pin-fold-row';
+      var foldBtn = document.createElement('button');
+      foldBtn.type = 'button';
+      foldBtn.className = 'album-pin-fold-btn';
+      foldBtn.textContent = state.pinnedExpanded
+        ? '收起置顶 ▴'
+        : ('展开其余 ' + (pinnedPosts.length - ALBUM_PINNED_COLLAPSE_LIMIT) + ' 条置顶 ▾');
+      foldBtn.addEventListener('click', function () {
+        state.pinnedExpanded = !state.pinnedExpanded;
+        var curPinned = state.posts.filter(function (p) { return p && p.pinned && !p.deleted; });
+        var oldGroup = feedEl.querySelector('.album-pinned-group');
+        var nextGroup = buildAlbumPinnedGroupNode(curPinned);
+        if (oldGroup) feedEl.replaceChild(nextGroup, oldGroup);
+        else feedEl.insertBefore(nextGroup, feedEl.firstChild);
+      });
+      foldRow.appendChild(foldBtn);
+      sec.appendChild(foldRow);
+    }
+
+    return sec;
+  }
+
   function renderAll() {
     stopActiveVideo();
     renderHeader();
@@ -10310,7 +10663,20 @@
       return;
     }
     var frag = document.createDocumentFragment();
-    state.posts.forEach(function (post, idx) { frag.appendChild(buildPostNode(post, idx)); });
+    if (state.mode === 'album') {
+      var pinnedPosts = [];
+      var normalPosts = [];
+      state.posts.forEach(function (post) {
+        if (post && post.pinned && !post.deleted) pinnedPosts.push(post);
+        else if (post) normalPosts.push(post);
+      });
+      if (pinnedPosts.length) {
+        frag.appendChild(buildAlbumPinnedGroupNode(pinnedPosts));
+      }
+      normalPosts.forEach(function (post, idx) { frag.appendChild(buildPostNode(post, idx)); });
+    } else {
+      state.posts.forEach(function (post, idx) { frag.appendChild(buildPostNode(post, idx)); });
+    }
     feedEl.appendChild(frag);
     renderFooter('');
   }
@@ -10490,6 +10856,72 @@
     }
   });
 
+  var pinBusyIds = {};
+
+  async function onToggleMomentPin(post, btnEl) {
+    if (!post || !post.id || pinBusyIds[post.id]) return;
+    var wantPinned = !post.pinned;
+    pinBusyIds[post.id] = true;
+    if (btnEl) {
+      btnEl.disabled = true;
+      btnEl.textContent = wantPinned ? '置顶中…' : '取消中…';
+    }
+    try {
+      var data = await apiFetch({
+        action: 'set_pin',
+        momentId: post.id,
+        pinned: wantPinned
+      });
+      var updated = data.post ? data.post : Object.assign({}, post, {pinned: !!data.pinned});
+      // Sync updated pinned state into any saved album frame on navStack (e.g. toggling inside single view)
+      for (var ni = navStack.length - 1; ni >= 0; ni--) {
+        if (Array.isArray(navStack[ni].posts)) {
+          var touched = false;
+          var mapped = navStack[ni].posts.map(function (p) {
+            if (p && p.id === post.id) { touched = true; return updated; }
+            return p;
+          });
+          if (touched) {
+            navStack[ni].posts = navStack[ni].mode === 'album' ? sortAlbumPosts(mapped) : mapped;
+          }
+        }
+      }
+      if (state.mode === 'album') {
+        state.posts = sortAlbumPosts(state.posts.map(function (p) { return p.id === post.id ? updated : p; }));
+        var pinnedPosts = [];
+        var normalPosts = [];
+        state.posts.forEach(function (p) {
+          if (p && p.pinned && !p.deleted) pinnedPosts.push(p);
+          else if (p) normalPosts.push(p);
+        });
+        var byId = {};
+        Array.prototype.forEach.call(feedEl.querySelectorAll('article.post[data-id]'), function (el) {
+          byId[el.getAttribute('data-id')] = el;
+        });
+        var frag = document.createDocumentFragment();
+        if (pinnedPosts.length) {
+          frag.appendChild(buildAlbumPinnedGroupNode(pinnedPosts));
+        }
+        normalPosts.forEach(function (p) {
+          frag.appendChild((p.id === updated.id) ? buildPostNode(p) : (byId[p.id] || buildPostNode(p)));
+        });
+        feedEl.innerHTML = '';
+        feedEl.appendChild(frag);
+      } else {
+        replacePostInPlace(updated);
+      }
+      showToast(updated.pinned ? '已置顶到个人相册' : '已取消置顶');
+    } catch (e) {
+      if (btnEl) {
+        btnEl.disabled = false;
+        btnEl.textContent = post.pinned ? '取消置顶' : '置顶';
+      }
+      showToast((e && e.message) || (wantPinned ? '置顶失败' : '取消置顶失败'));
+    } finally {
+      delete pinBusyIds[post.id];
+    }
+  }
+
   async function loadPage(opts) {
     if (state.mode === 'notices') {
       await loadNotices({reset: !!opts.reset});
@@ -10533,12 +10965,20 @@
           state.latestNoticeAvatarUrl = data.latestNoticeAvatarUrl || '';
         }
         var incoming = Array.isArray(data.items) ? data.items : [];
+        var added = [];
         if (opts.reset) {
           state.posts = incoming;
+          state.pinnedExpanded = false;
         } else {
           var seen = {};
           state.posts.forEach(function (p) { seen[p.id] = true; });
-          incoming.forEach(function (p) { if (!seen[p.id]) state.posts.push(p); });
+          incoming.forEach(function (p) {
+            if (!seen[p.id]) {
+              seen[p.id] = true;
+              state.posts.push(p);
+              added.push(p);
+            }
+          });
         }
         if (opts.reset && isPollableMomentsView()) {
           if (state.mode === 'feed') {
@@ -10567,7 +11007,10 @@
         } else {
           renderHeader();
           var frag = document.createDocumentFragment();
-          incoming.forEach(function (p) { frag.appendChild(buildPostNode(p)); });
+          added.forEach(function (p) {
+            if (state.mode === 'album' && p.pinned && !p.deleted) return;
+            frag.appendChild(buildPostNode(p));
+          });
           feedEl.appendChild(frag);
           renderFooter('');
         }

@@ -593,7 +593,7 @@ class MediaGroupsMixin:
                 await self._send_caption_after_album(chat_id, thread_id, items, key, quote_ref=cap_quote)
                 if any_ok else False
             )
-            if (any_ok or cap_ok) and self.cfg.bridge.mark_read_on_reply:
+            if any_ok or cap_ok:
                 try:
                     await self.wx.mark_read(thread_id)
                 except Exception:
@@ -1027,7 +1027,7 @@ class MediaGroupsMixin:
 
             first_msg = ordered_msgs[0]
             outgoing = self._is_user_outgoing(first_msg)
-            silent = outgoing and self.cfg.bridge.outgoing_silent
+            silent = outgoing
             header = await self._msg_header(thread, first_msg)
             quote_msg = next((m for m in ordered_msgs if isinstance(m.get("quote"), dict)), first_msg)
             reply_to, prefix = await self._resolve_quote(chat, quote_msg)

@@ -240,15 +240,6 @@ class StickerForwardingTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
             await self.b.on_tg_message(make_gif_ev(8102, b"mp4-bytes", "video/mp4", "clip.mp4", ".mp4"))
         self.assertEqual(self.daemon.sends[-1][0]["kind"], "video")
 
-        # 3) Disabled via gif_as_sticker=False -> sends as video directly without sticker conversion
-        self.b.cfg.bridge.gif_as_sticker = False
-        preps_before = len(self.daemon.sticker_preparations)
-        with mock.patch("bridge.stickers.gif_to_wechat_sticker") as m_conv:
-            await self.b.on_tg_message(make_gif_ev(8103, b"mp4-bytes", "video/mp4", "clip.mp4", ".mp4"))
-        m_conv.assert_not_called()
-        self.assertEqual(len(self.daemon.sticker_preparations), preps_before)
-        self.assertEqual(self.daemon.sends[-1][0]["kind"], "video")
-
     async def test_telegram_stickers_use_high_res_limits(self):
         import io
         import re
@@ -1970,11 +1961,12 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False, link_card_images=True),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -2251,13 +2243,13 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grp_sent.kwargs["caption"], "<b>Alice in group</b>：")
         self.assertEqual(_btn_url(grp_sent.kwargs["buttons"][0][0]), xhs_url)
 
-        # 3) Text-only mode (link_card_images = False) uses clean HTML + CTA button without raw URL text
-        self.b.cfg.bridge.link_card_images = False
+        # 3) Text-only fallback when card rendering returns None uses clean HTML + CTA button without raw URL text
         self.daemon.add_message(
             "xhs3", "wxid_alice", "", type_=49, appMessageType=5,
             link={"title": "纯文字卡片测试", "description": "简洁摘要", "sourceName": None, "url": xhs_url},
         )
-        await self.event("xhs3", "wxid_alice")
+        with mock.patch("bridge.cards.render_link_card", return_value=None):
+            await self.event("xhs3", "wxid_alice")
         txt_sent = self.b.bot.sent[-1]
         self.assertIsNone(txt_sent.file)
         self.assertEqual(txt_sent.text, "📕 <b>纯文字卡片测试</b>\n简洁摘要\n<i>来自 小红书</i>")
@@ -2317,14 +2309,14 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(_btn_url(s2.kwargs["buttons"][0][0]), xhs_url)
 
         # Case 3: text-mode send_message rejects buttons -> retries text with clickable title link
-        self.b.cfg.bridge.link_card_images = False
         orig_send_msg = self.b.bot.send_message
         async def reject_buttons_on_msg(chat, text, **kw):
             if kw.get("buttons"):
                 raise errors.ButtonDataInvalidError(None)
             return await orig_send_msg(chat, text, **kw)
 
-        with mock.patch.object(self.b.bot, "send_message", side_effect=reject_buttons_on_msg):
+        with mock.patch("bridge.cards.render_link_card", return_value=None), \
+             mock.patch.object(self.b.bot, "send_message", side_effect=reject_buttons_on_msg):
             await self.event("xhs_txt_btn_err", "wxid_alice")
         s3 = self.b.bot.sent[-1]
         self.assertIn(f'<a href="{xhs_url}"><b>文本按钮降级测试</b></a>', s3.text)
@@ -2504,10 +2496,10 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(grp_sent.kwargs["caption"], "<b>Alice in group</b>：\n笑死我了")
         self.assertEqual(grp_sent.kwargs["buttons"][0][0].text, "🎬 打开抖音极速版")
 
-        # 4) Text-only mode (link_card_images = False) produces clean HTML + CTA button without noise tokens
-        self.b.cfg.bridge.link_card_images = False
+        # 4) Text-only fallback when card rendering returns None produces clean HTML + CTA button without noise tokens
         self.daemon.add_message("dy3", "wxid_alice", dy_text, type_=1)
-        await self.event("dy3", "wxid_alice")
+        with mock.patch("bridge.cards.render_link_card", return_value=None):
+            await self.event("dy3", "wxid_alice")
         txt_sent = self.b.bot.sent[-1]
         self.assertIsNone(txt_sent.file)
         self.assertEqual(
@@ -2524,7 +2516,8 @@ class LinkCardTests(unittest.IsolatedAsyncioTestCase):
             "dy4", "wxid_alice", dy_text, type_=49, appMessageType=57,
             quote={"senderName": "Alice", "embeddedText": "发个搞笑视频"},
         )
-        await self.event("dy4", "wxid_alice")
+        with mock.patch("bridge.cards.render_link_card", return_value=None):
+            await self.event("dy4", "wxid_alice")
         q_sent = self.b.bot.sent[-1]
         self.assertIn("<blockquote>Alice：发个搞笑视频</blockquote>", q_sent.text)
         self.assertIn("🎬 <b>周末露营实用技巧分享 轻松搭帐篷不踩坑...</b>", q_sent.text)

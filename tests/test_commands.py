@@ -944,7 +944,6 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
 
         # Basic group: /rename (updated & unchanged) and /avatar delete service msg + cmd immediately,
         # and auto-delete the silent bot confirmation reply after TTL.
-        self.b.cfg.bridge.sync_avatar = False
         self.b._cmd_notice_ttl = 0.01
 
         async def _upload(f, file_name=None):
@@ -952,9 +951,12 @@ class CommandAndPickerTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
 
         self.b.user.upload_file = _upload
 
+        from unittest import mock
+
         self.daemon.add_thread("filehelper", "文件传输助手")
         self.daemon.add_message("m1", "filehelper", "hello")
-        await self.event("m1", "filehelper")
+        with mock.patch.object(self.b, "_init_chat", new=mock.AsyncMock()):
+            await self.event("m1", "filehelper")
         chat = self.b.store.chat_for_thread("filehelper")
 
         # 1) /rename@mybot updates title, deletes title service message + command immediately, reply after TTL.

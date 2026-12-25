@@ -393,6 +393,15 @@ class FavDaemon(FakeDaemon):
             item = self.fav_by_id.get(fid)
             if item is None:
                 return httpx.Response(404, json={"error": {"code": "favorite_not_found"}})
+            body_dict = body if isinstance(body, dict) else {}
+            if "starred" in body_dict:
+                if body_dict.get("addTags") or body_dict.get("removeTags") or not isinstance(body_dict["starred"], bool):
+                    return httpx.Response(400, json={"error": {"code": "invalid_request"}})
+                starred_val = body_dict["starred"]
+                # Mirror real daemon: PATCH returns accepted starred state; optional lag simulates pre-sync GET
+                if not getattr(self, "star_sync_lag", False):
+                    item["starred"] = starred_val
+                return httpx.Response(200, json={"id": fid, "starred": starred_val, "tags": [], "profileError": None})
             edits = []
             cur = list(item.get("tags") or [])
             for ref in (body or {}).get("addTags") or []:
@@ -504,11 +513,12 @@ class FavoritesTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FavDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -812,8 +822,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -822,6 +830,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         )
         self.daemon = FavDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -1293,27 +1302,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rlinks[dy_url].startswith("https://t.me/mybot/app?startapp=r_"))
         self.assertTrue(rlinks[xhs_url].startswith("/wxcall/read/") and rlinks[xhs_url].endswith("?back=1"))
         self.assertNotIn(tg_url, rlinks)
-
-        self.b.cfg.bridge.links_in_app = False
-        try:
-            async with self.http.post(
-                f"{self.base}/favorites/list/data",
-                json={"action": "detail", "favId": 120, "ticket": d_note["ticket"]},
-            ) as r:
-                self.assertEqual(r.status, 200)
-                d_oa_off = await r.json()
-            self.assertEqual(d_oa_off["item"]["link"]["readerUrl"], "")
-            self.b.cfg.bridge.xhs_reader = False
-            async with self.http.post(
-                f"{self.base}/favorites/list/data",
-                json={"action": "detail", "favId": 122, "ticket": d_note["ticket"]},
-            ) as r:
-                self.assertEqual(r.status, 200)
-                d_off = await r.json()
-            self.assertEqual(d_off["item"]["link"]["readerUrl"], "")
-        finally:
-            self.b.cfg.bridge.links_in_app = True
-            self.b.cfg.bridge.xhs_reader = True
 
         html_src = load_text("favorites.html")
         self.assertIn("openShareUrl(fav.link.url, fav.link.readerUrl || '')", html_src)
@@ -2348,6 +2336,68 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         async with self.http.get(media_url, headers={"If-None-Match": etag}) as r2:
             self.assertEqual(r2.status, 304)
             self.assertEqual(r2.headers.get("ETag"), etag)
+
+    async def test_v415_favorites_starring_filter_and_rpc(self):
+        from bridge.web import load_text
+
+        self.daemon.add_fav(801, "text", title="普通收藏", description="hello")
+        self.daemon.fav_by_id[801]["starred"] = False
+        self.daemon.add_fav(802, "link", title="星标收藏", description="important")
+        self.daemon.fav_by_id[802]["starred"] = True
+
+        good_init = _make_init_data(self.bot_token, 999)
+        data_url = f"{self.base}/favorites/list/data"
+
+        # 1) Default list returns starred field and advertises 'starred' in availableTypes
+        async with self.http.post(data_url, json={"initData": good_init}) as r:
+            self.assertEqual(r.status, 200)
+            lst = await r.json()
+        by_id = {it["id"]: it for it in lst["items"]}
+        self.assertIs(by_id[801]["starred"], False)
+        self.assertIs(by_id[802]["starred"], True)
+        self.assertIn("starred", lst["availableTypes"])
+
+        # 2) Filtering by type='starred' returns only starred items
+        async with self.http.post(data_url, json={"initData": good_init, "type": "starred"}) as r:
+            self.assertEqual(r.status, 200)
+            starred_lst = await r.json()
+        self.assertEqual([it["id"] for it in starred_lst["items"]], [802])
+
+        # 3) RPC set_starred sends {"starred": true} alone and reflects new state even when GET lags behind sync
+        self.daemon.star_sync_lag = True
+        try:
+            async with self.http.post(
+                data_url, json={"initData": good_init, "action": "set_starred", "favId": 801, "starred": True},
+            ) as r:
+                self.assertEqual(r.status, 200)
+                st_res = await r.json()
+            self.assertTrue(st_res["ok"])
+            self.assertIs(st_res["starred"], True)
+            self.assertIs(st_res["item"]["starred"], True)
+            patch_call = [c for c in self.daemon.calls if c[0] == "PATCH" and c[1] == "favorites/801"][-1]
+            self.assertEqual(patch_call[2], {"starred": True})
+        finally:
+            self.daemon.star_sync_lag = False
+
+        # 4) Unstarring returns starred=False; invalid boolean returns 400
+        async with self.http.post(
+            data_url, json={"initData": good_init, "action": "set_starred", "favId": 802, "starred": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            unst_res = await r.json()
+        self.assertTrue(unst_res["ok"])
+        self.assertIs(unst_res["starred"], False)
+        self.assertIs(unst_res["item"]["starred"], False)
+
+        async with self.http.post(
+            data_url, json={"initData": good_init, "action": "set_starred", "favId": 802, "starred": "nope"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+
+        # 5) favorites.html exposes starred filter & star toggle hooks
+        html_src = load_text("favorites.html")
+        for needle in ("set_starred", "starFilled", "fav-star-badge", "星标", "取消星标"):
+            self.assertIn(needle, html_src)
 
 
 if __name__ == "__main__":

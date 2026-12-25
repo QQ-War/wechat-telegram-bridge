@@ -262,11 +262,12 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False, **bridge_kw),
+            BridgeConfig(**bridge_kw),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -675,7 +676,6 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
             web_app_url="http://127.0.0.1/wxcall",
             web_app_listen="127.0.0.1:0",
             web_app_name="wxcall",
-            forward_outgoing=False,
         )
         self.b.bot_only = True
         self.b.user = None
@@ -1269,7 +1269,6 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
             web_app_url="http://127.0.0.1/wxcall",
             web_app_listen="127.0.0.1:0",
             web_app_name="app",
-            forward_outgoing=False,
         )
         self.daemon.add_thread("wxid_alice", "Alice")
         self.daemon.add_thread("filehelper", "文件传输助手", kind="direct")
@@ -1305,23 +1304,23 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(getattr(user_cards[0].file, "name", ""), "chat-history-card.png")
         self.assertIn("查看聊天记录（2 条）", user_cards[0].kwargs.get("caption") or "")
 
-        # (b) link_card_images=False -> user sends compact HTML + clickable hyperlink (never bot)
-        self.b.cfg.bridge.link_card_images = False
-        await self.b.on_tg_message(tg_event(
-            -881, 963, t1.message,
-            fwd_from=tl_types.MessageFwdHeader(
-                date=datetime.fromtimestamp(t1.date, tz=timezone.utc),
-                from_id=tl_types.PeerUser(user_id=777),
-            ),
-        ))
-        await self.b.on_tg_message(tg_event(
-            -881, 964, t2.message,
-            fwd_from=tl_types.MessageFwdHeader(
-                date=datetime.fromtimestamp(t2.date, tz=timezone.utc),
-                from_id=tl_types.PeerUser(user_id=777),
-            ),
-        ))
-        await self._wait_native_fwd_idle(-881, "filehelper")
+        # (b) card rendering unavailable -> user sends compact HTML + clickable hyperlink (never bot)
+        with mock.patch("bridge.cards.render_chat_history_card", return_value=None):
+            await self.b.on_tg_message(tg_event(
+                -881, 963, t1.message,
+                fwd_from=tl_types.MessageFwdHeader(
+                    date=datetime.fromtimestamp(t1.date, tz=timezone.utc),
+                    from_id=tl_types.PeerUser(user_id=777),
+                ),
+            ))
+            await self.b.on_tg_message(tg_event(
+                -881, 964, t2.message,
+                fwd_from=tl_types.MessageFwdHeader(
+                    date=datetime.fromtimestamp(t2.date, tz=timezone.utc),
+                    from_id=tl_types.PeerUser(user_id=777),
+                ),
+            ))
+            await self._wait_native_fwd_idle(-881, "filehelper")
         self.assertEqual([s for s in self.b.bot.sent if s.chat == -881], [])
         compact_msg = self.b.user.sent[-1]
         self.assertIsNone(compact_msg.file)
@@ -1478,7 +1477,6 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
             web_app_url="http://127.0.0.1/wxcall",
             web_app_listen="127.0.0.1:0",
             web_app_name="app",
-            forward_outgoing=False,
         )
         self.daemon.add_thread("wxid_alice", "Alice")
         self.daemon.add_thread("wxid_charlie", "Charlie")
@@ -1579,9 +1577,8 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.daemon.sends), sends_before)
         self.assertEqual(len(self.daemon.forwards), 2)
 
-        # 4) Text-only mode (`link_card_images = False`) -> sends inline article with URL button
-        self.b.cfg.bridge.link_card_images = False
-        try:
+        # 4) Card rendering returns None -> sends inline article with URL button
+        with mock.patch("bridge.cards.render_chat_history_card", return_value=None):
             for msg_id, src in ((975, t1), (976, t2)):
                 await self.b.on_tg_message(tg_event(
                     -891, msg_id, src.message,
@@ -1591,13 +1588,11 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
                     ),
                 ))
             await self._wait_native_fwd_idle(-891, "filehelper")
-            text_inline = self.b.user.inline_sent[-1]
-            self.assertIsNone(text_inline.file)
-            self.assertIn("第一条", text_inline.text)
-            self.assertEqual(text_inline.reply_markup.rows[0].buttons[0].text, "📜 查看聊天记录（2 条）")
-            self.assertIn("startapp=h_", text_inline.reply_markup.rows[0].buttons[0].type.url)
-        finally:
-            self.b.cfg.bridge.link_card_images = True
+        text_inline = self.b.user.inline_sent[-1]
+        self.assertIsNone(text_inline.file)
+        self.assertIn("第一条", text_inline.text)
+        self.assertEqual(text_inline.reply_markup.rows[0].buttons[0].text, "📜 查看聊天记录（2 条）")
+        self.assertIn("startapp=h_", text_inline.reply_markup.rows[0].buttons[0].type.url)
 
         # 5) BotInlineDisabledError -> falls back cleanly to direct send_file with caption link
         self.b.user.inline_error = errors.BotInlineDisabledError(request=None)
@@ -1626,7 +1621,6 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
             web_app_url="http://127.0.0.1/wxcall",
             web_app_listen="127.0.0.1:0",
             web_app_name="app",
-            forward_outgoing=False,
         )
         self.daemon.add_contact("wxid_self", "演示账号小七", nickname="演示账号小七")
         self.daemon.add_contact(
@@ -3207,26 +3201,6 @@ class ForwardAndMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["readerLinks"][bili_url].startswith("https://t.me/mybot/app?startapp=r_"))
         self.assertTrue(payload["readerLinks"][xhs_url].endswith("?back=1"))
         self.assertNotIn(tg_url, payload["readerLinks"])
-
-        self.b.cfg.bridge.links_in_app = False
-        try:
-            async with self.http.post(f"{self.base}/history/{hid}/data", json={"initData": good_init}) as resp:
-                self.assertEqual(resp.status, 200)
-                payload_links_off = await resp.json()
-            self.assertEqual(payload_links_off["items"][0]["readerUrl"], "")
-            self.assertNotIn(inline_url, payload_links_off["readerLinks"])
-            self.assertTrue(payload_links_off["readerLinks"][bili_url].startswith("https://t.me/mybot/app?startapp=r_"))
-            self.assertTrue(payload_links_off["readerLinks"][xhs_url].endswith("?back=1"))
-
-            self.b.cfg.bridge.xhs_reader = False
-            async with self.http.post(f"{self.base}/history/{hid}/data", json={"initData": good_init}) as resp:
-                self.assertEqual(resp.status, 200)
-                payload_off = await resp.json()
-            self.assertEqual(payload_off["items"][4]["readerUrl"], "")
-            self.assertEqual(list(payload_off["readerLinks"].keys()), [bili_url])
-        finally:
-            self.b.cfg.bridge.links_in_app = True
-            self.b.cfg.bridge.xhs_reader = True
 
         html_src = load_text("history.html")
         self.assertIn("openShareUrl(item.url, item.readerUrl || '')", html_src)

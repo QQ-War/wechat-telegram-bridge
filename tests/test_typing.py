@@ -33,24 +33,16 @@ class TypingFilterAndClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(is_typing_supported_thread("bad\nid"))
         self.assertFalse(is_typing_supported_thread("x" * 257))
 
-    def test_config_typing_indicator_default_and_env_override(self):
+    def test_config_removed_typing_indicator(self):
+        base_env = {"WECHAT_TOKEN": "tok", "TG_BOT_TOKEN": "1:b"}
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "config.toml"
-            cfg_default = load_config(p, environ={
-                "WECHAT_TOKEN": "tok",
-                "TG_BOT_TOKEN": "1:b",
-            })
-            self.assertTrue(cfg_default.bridge.typing_indicator)
-            self.assertEqual(cfg_default.bridge.max_media_mb, 512)
+            cfg_default = load_config(p, environ={**base_env, "TYPING_INDICATOR": "false"})
+            self.assertEqual(cfg_default.bridge.web_app_listen, "127.0.0.1:8780")
 
-            cfg_off = load_config(p, environ={
-                "WECHAT_TOKEN": "tok",
-                "TG_BOT_TOKEN": "1:b",
-                "TYPING_INDICATOR": "false",
-            })
-            self.assertFalse(cfg_off.bridge.typing_indicator)
-            with self.assertRaises(ValueError):
-                BridgeConfig(typing_indicator="yes")  # type: ignore[arg-type]
+            p.write_text("[bridge]\ntyping_indicator = false\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unknown keys"):
+                load_config(p, environ=base_env)
 
     async def test_wechat_client_set_thread_typing_sends_put_and_validates_mode(self):
         daemon = FakeDaemon()
@@ -95,7 +87,7 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             wechat=WeChatConfig(base_url="http://daemon", token="secret-token", account=ACC),
             telegram=TelegramConfig(api_id=12345, api_hash="hash", bot_token="123:tok"),
-            bridge=BridgeConfig(data_dir=self.tmp.name, mode="groups", sync_avatar=False),
+            bridge=BridgeConfig(data_dir=self.tmp.name, mode="groups"),
             path=Path(self.tmp.name) / "config.toml",
         )
         self.bot = FakeBot()
@@ -217,11 +209,6 @@ class OutboundTypingBridgeTests(unittest.IsolatedAsyncioTestCase):
         # WeCom contact (@openim)
         await self.b.on_tg_typing(types.UpdateChatUserTyping(
             chat_id=503, from_id=types.PeerUser(OWNER), action=types.SendMessageTypingAction(),
-        ))
-        # Disabled config flag
-        self.b.cfg.bridge.typing_indicator = False
-        await self.b.on_tg_typing(types.UpdateChatUserTyping(
-            chat_id=501, from_id=types.PeerUser(OWNER), action=types.SendMessageTypingAction(),
         ))
         self.assertEqual(self.daemon.typing_calls, [])
 

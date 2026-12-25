@@ -331,6 +331,7 @@ class BotApiConfigTests(unittest.TestCase):
 
             # Bridge(cfg) in groups mode wires BotApiClient with user=None and bot_only=True.
             b = Bridge(cfg)
+            b._create_interval_seconds = 0.0
             try:
                 self.assertIsNone(b.user)
                 self.assertTrue(b.bot_only)
@@ -356,7 +357,7 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(bot_token=self.tg_server.token, api_url=api_url),
-            BridgeConfig(mode=mode, forum_chat=forum_chat, create_interval_seconds=0, sync_avatar=True),
+            BridgeConfig(mode=mode, forum_chat=forum_chat),
             Path(self.tmp.name) / "config.toml",
         )
         bot = BotApiClient(
@@ -367,6 +368,9 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             poll_timeout=0,
         )
         self.b = Bridge(cfg, bot_client=bot)
+        self.b._create_interval_seconds = 0.0
+        from bridge.geocoding import ReverseGeocoder
+        self.b._geocoder = ReverseGeocoder(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
         self.b._card_commit_wait = 0.0
         bot._resolve_reply = self.b._resolve_bot_api_reply
         await self.b.wx.http.aclose()
@@ -757,11 +761,48 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 },
             },
         })
+        await self.b.bot.process_update({
+            "update_id": 24,
+            "message": {
+                "message_id": 405,
+                "from": {"id": OWNER},
+                "chat": {"id": FORUM, "type": "supergroup", "is_forum": True},
+                "is_topic_message": True,
+                "message_thread_id": topic_id,
+                "location": {"latitude": 31.2304, "longitude": 121.4737},
+                "venue": {
+                    "location": {"latitude": 31.2304, "longitude": 121.4737},
+                    "title": "人民广场",
+                    "address": "上海市黄浦区人民大道",
+                },
+            },
+        })
+        await self.b.bot.process_update({
+            "update_id": 25,
+            "message": {
+                "message_id": 406,
+                "from": {"id": OWNER},
+                "chat": {"id": FORUM, "type": "supergroup", "is_forum": True},
+                "is_topic_message": True,
+                "message_thread_id": topic_id,
+                "location": {"latitude": 37.7955, "longitude": -122.3937},
+            },
+        })
         await self._flush_handlers()
 
         kinds = [b.get("kind") for b, _ in self.daemon.sends]
         self.assertIn("image", kinds)
         self.assertIn("sticker", kinds)
+        loc_sends = [b for b, _ in self.daemon.sends if b.get("kind") == "location"]
+        self.assertEqual(len(loc_sends), 2)
+        self.assertEqual(loc_sends[0]["name"], "人民广场")
+        self.assertEqual(loc_sends[0]["address"], "上海市黄浦区人民大道")
+        self.assertEqual(loc_sends[0]["coordinateSystem"], "gcj02")
+        self.assertEqual((loc_sends[0]["latitude"], loc_sends[0]["longitude"]), (31.2304, 121.4737))
+        self.assertEqual((loc_sends[1]["latitude"], loc_sends[1]["longitude"]), (37.7955, -122.3937))
+        self.assertEqual(loc_sends[1]["name"], "位置")
+        self.assertEqual(loc_sends[1]["address"], "37.795500, -122.393700")
+        self.assertEqual(loc_sends[1]["coordinateSystem"], "gcj02")
         texts = [b.get("text") for b, _ in self.daemon.sends if "text" in b]
         self.assertIn("look at this", texts)
         self.assertIn("🎲 5", texts)

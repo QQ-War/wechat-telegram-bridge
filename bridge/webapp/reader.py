@@ -65,11 +65,9 @@ class ReaderWebMixin:
     def reader_kind(self, url: str | None) -> str | None:
         """How the Mini App shows a link: "fetch" (note / embedded video, resolved ahead of time), "link" (any
         other web page, Official Account articles included, opened in place), or None (not through the Mini App)."""
-        cfg = self.bridge.cfg.bridge
-        if (cfg.xhs_reader and xhs.is_note_url(url) or cfg.douyin_reader and douyin.is_video_url(url)
-                or cfg.bilibili_reader and bilibili.is_video_url(url)):
+        if xhs.is_note_url(url) or douyin.is_video_url(url) or bilibili.is_video_url(url):
             return "fetch"
-        if cfg.links_in_app and _is_plain_link(url):
+        if _is_plain_link(url):
             return "link"
         return None
 
@@ -93,8 +91,7 @@ class ReaderWebMixin:
         plain web pages (`redirect.html`), and Douyin/Bilibili embed players (`player.html`) all
         replace the page with an external origin where our script and BackButton cannot survive.
         """
-        cfg = self.bridge.cfg.bridge
-        return bool(cfg.xhs_reader and xhs.is_note_url(url))
+        return bool(xhs.is_note_url(url))
 
     def reader_page_url(self, url: str | None, *, back: bool = False) -> str:
         """Mini App reader URL for opening a link from an already-open Mini App (Moments, Favorites, History).
@@ -102,13 +99,13 @@ class ReaderWebMixin:
         When `back=True`:
         - Same-origin reader URLs (currently Xiaohongshu notes) return `/read/{aid}?back=1` so the page
           opens in place and Telegram's native BackButton returns cleanly to the caller.
-        - Cross-origin redirecting targets (Official Account articles, ordinary web pages when
-          `links_in_app=True`, Douyin/Bilibili embed players) return the `https://t.me/<bot>/<app>?startapp=r_<aid>`
+        - Cross-origin redirecting targets (Official Account articles, ordinary web pages, Douyin/Bilibili
+          embed players) return the `https://t.me/<bot>/<app>?startapp=r_<aid>`
           Mini App deep link (without eager prefetch) when `app_name` and `bot_me` are available. The caller
           opens it via `web_app_open_tg_link`, launching a separate Mini App sheet inside Telegram instead of
           jumping to an external browser (as `web_app_open_link` forces on iOS/Desktop) while keeping the
           caller Mini App and its scroll state intact.
-        - Otherwise (disabled in config, Telegram-native link, or no `app_name`/`bot_me`), returns `""`.
+        - Otherwise (Telegram-native link, or no `app_name`/`bot_me`), returns `""`.
         """
         if back:
             if self.supports_same_origin_reader(url):

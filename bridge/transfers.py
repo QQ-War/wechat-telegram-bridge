@@ -225,8 +225,8 @@ class TransfersMixin:
             log.debug("Could not update transfer buttons %s/%s: %s", chat_id, msg_id, e)
 
     async def _render_transfer_card_media(self, msg: dict) -> Media | None:
-        """Render a WeChat-style transfer PNG card when `link_card_images` is enabled, else None."""
-        if not self.cfg.bridge.link_card_images or not is_transfer_message(msg):
+        """Render a WeChat-style transfer PNG card, or None if unavailable."""
+        if not is_transfer_message(msg):
             return None
         summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
         thread_id = str(msg.get("threadId") or "")

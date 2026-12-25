@@ -117,10 +117,11 @@ class ReaderWebTests(unittest.IsolatedAsyncioTestCase):
         import aiohttp
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="t"), TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False, web_app_name="app",
+                     BridgeConfig(web_app_name="app",
                                   web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
                      Path(self.tmp.name) / "config.toml")
         self.b = Bridge(cfg, user_client=None, bot_client=None)
+        self.b._create_interval_seconds = 0.0
         self.b.bot_me = SimpleNamespace(username="mybot")
         self.web = self.b.web_app
         await self.web.start()
@@ -167,12 +168,9 @@ class ReaderWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(json.dumps("https://v.douyin.com/note1/"), page)
         self.assertIn("frame-src 'none';", csp)
 
-    def test_toggle(self):
-        self.b.cfg.bridge.douyin_reader = False  # no reader: the card still opens in place
-        self.assertEqual(self.web.reader_kind(SHARE), "link")
-        self.b.cfg.bridge.links_in_app = False
-        self.assertIsNone(self.web.article_link(SHARE))
-        self.assertIsNone(self.web.article_link("https://mp.weixin.qq.com/s/abcDEF123"))  # articles are plain links now
+    def test_reader_kinds(self):
+        self.assertEqual(self.web.reader_kind(SHARE), "fetch")
+        self.assertEqual(self.web.reader_kind("https://mp.weixin.qq.com/s/abcDEF123"), "link")
 
 
 if __name__ == "__main__":

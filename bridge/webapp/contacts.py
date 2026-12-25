@@ -41,12 +41,14 @@ from .auth import (
     verify_handoff_ticket,
     verify_init_data,
 )
-from .media import cached_binary_response
+from .media import _sniff_upload_image_mime, cached_binary_response, read_bounded_upload
 
 log = logging.getLogger(__name__)
 
 _CONTACT_ENTRY_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 _CONTACT_ID_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,54}$")
+_DESCRIPTION_MAX_BYTES = 4096
+_REMARK_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 _CONTACT_CACHE_MAX = 1000
 _CONTACT_CACHE_TTL = 300.0
@@ -348,6 +350,7 @@ class ContactsWebMixin:
         contact: dict | None = None,
         labels_override: list[dict] | None = None,
         remark_override: tuple[bool, str | None] = (False, None),
+        description_override: tuple[bool, str | None] = (False, None),
         starred_override: tuple[bool, bool] = (False, False),
         blocked_override: tuple[bool, bool] = (False, False),
         folded_override: tuple[bool, bool] = (False, False),
@@ -367,12 +370,19 @@ class ContactsWebMixin:
 
         nickname = str(contact.get("nickname") or "")
         raw_remark = str(contact.get("remark") or "")
+        raw_desc = str(contact.get("description") or "")
         remark_pending = bool(contact.get("remarkPending"))
         if remark_override[0]:
             wanted = str(remark_override[1] or "")
             if raw_remark != wanted:
                 raw_remark = wanted
                 remark_pending = True
+        if description_override[0]:
+            wanted_desc = str(description_override[1] or "")
+            if raw_desc != wanted_desc:
+                raw_desc = wanted_desc
+                remark_pending = True
+        remark_image_rev = str(contact.get("remarkImageRevision") or "").strip()
 
         display_name = (
             raw_remark
@@ -446,9 +456,17 @@ class ContactsWebMixin:
             and wx_id != "filehelper"
             and not _is_official_account(wx_id)
         )
+        has_voip = bool(self.bridge.voip_ready)
         dial_err = self.bridge._dial_unavailable(wx_id) if can_call else ""
         can_voice_now = bool(can_call and not dial_err)
-        can_video_now = bool(can_voice_now and self.can_dial(False, video=True))
+        can_video_now = bool(
+            can_voice_now
+            and (
+                self.bridge.voip_can_dial(False, video=True)
+                if has_voip
+                else self.can_dial(False, video=True)
+            )
+        )
         raw_muted = contact.get("_threadMuted")
         if not isinstance(raw_muted, bool):
             raw_muted = contact.get("muted")
@@ -479,6 +497,10 @@ class ContactsWebMixin:
             f"{self.prefix}/contact/{quote(eid)}/avatar/{quote(wx_id, safe='')}?ticket={quote(ticket, safe='')}",
             wx_id,
         )
+        remark_image_url = (
+            f"{self.prefix}/contact/{quote(eid)}/remark-image?ticket={quote(ticket, safe='')}&v={quote(remark_image_rev, safe='')}"
+            if remark_image_rev else ""
+        )
 
         return {
             "contact": {
@@ -489,6 +511,9 @@ class ContactsWebMixin:
                 "nickname": nickname,
                 "nicknameRendered": replace_wx_emojis(nickname),
                 "remark": raw_remark,
+                "description": raw_desc,
+                "remarkImageRevision": remark_image_rev,
+                "remarkImageUrl": remark_image_url,
                 "remarkPending": remark_pending,
                 "alias": alias,
                 "region": region,
@@ -514,18 +539,21 @@ class ContactsWebMixin:
                 "canMessage": can_message,
                 "canCall": can_call,
                 "canVideoCall": bool(can_call and (can_video_now or not can_voice_now)),
+                "nativeVoipCall": has_voip,
                 "canAddFriend": can_add_friend,
                 "privacy": privacy_out,
                 "privacyVersion": version,
                 "privacyUnavailable": privacy_why,
                 "canEditRemark": bool(version),
+                "canEditDescription": bool(relation != "non_contact" and version and not is_wecom),
+                "canEditRemarkImage": bool(relation != "non_contact" and not is_wecom),
                 "canEditLabels": bool(relation != "non_contact" and version and not is_wecom),
                 "canRemove": bool(relation == "friend"),
                 "labels": shown_labels,
                 "labelsSyncing": labels_syncing,
                 "momentsUrl": moments_url,
                 "momentsPageUrl": moments_page_url,
-                "autoRename": bool(self.bridge.cfg.bridge.auto_rename),
+                "autoRename": True,
             },
             "allLabels": all_labels,
             "labelsRefreshPending": labels_refresh_pending,
@@ -608,6 +636,95 @@ class ContactsWebMixin:
             return await self._build_contact_state(*args, signed=use_signed, **kwargs)
 
         try:
+            if action == "set_description":
+                desc_raw = str(payload.get("description") or "").strip()
+                desc_val = desc_raw or None
+                if desc_val and len(desc_val.encode("utf-8")) > _DESCRIPTION_MAX_BYTES:
+                    return web.json_response(
+                        {"error": f"描述太长了（最多 {_DESCRIPTION_MAX_BYTES} 字节）"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                contact = await self.bridge.wx.contact(wx_id)
+                current_desc = str(contact.get("description") or "").strip()
+                if (desc_val or "") == current_desc:
+                    self._seed_contact_cache(wx_id, contact)
+                    state = await _contact_state(wx_id, eid, ticket, contact=contact)
+                    return web.json_response(
+                        {"ticket": ticket, "ok": True, "message": "描述没有变化", **state},
+                        headers={"Cache-Control": "no-store"},
+                    )
+                op = {}
+                for attempt in range(2):
+                    version = str(contact.get("privacyVersion") or "")
+                    if not version:
+                        why = contact.get("privacyUnavailable")
+                        msg = friendly(why) if why else "暂时读不到资料版本，无法修改描述"
+                        return web.json_response({"error": msg}, status=400, headers={"Cache-Control": "no-store"})
+                    try:
+                        op = await self.bridge.wx.set_contact_description(wx_id, desc_val, version)
+                    except WeChatError as e:
+                        if e.status == 400 and e.code == "invalid_request":
+                            return web.json_response(
+                                {"error": "当前 agent-wechat 版本不支持设置联系人描述，请升级至 v4.15.0 及以上"},
+                                status=400,
+                                headers={"Cache-Control": "no-store"},
+                            )
+                        if e.code != "stale_contact_privacy" or attempt:
+                            return web.json_response(
+                                {"error": friendly(e.code)},
+                                status=e.status if 400 <= e.status < 600 else 502,
+                                headers={"Cache-Control": "no-store"},
+                            )
+                        contact = await self.bridge.wx.contact(wx_id)
+                        continue
+                    if op.get("state") in OP_OK:
+                        break
+                    if _op_code(op) == "stale_contact_privacy" and not attempt:
+                        contact = await self.bridge.wx.contact(wx_id)
+                        continue
+                    break
+                if op.get("state") not in OP_OK:
+                    return web.json_response(
+                        {"error": op_error(op)}, status=502, headers={"Cache-Control": "no-store"},
+                    )
+                self.invalidate_contact(wx_id)
+                fresh_contact = await self._get_contact_cached(wx_id, force=True)
+                state = await _contact_state(
+                    wx_id, eid, ticket, contact=fresh_contact, description_override=(True, desc_val),
+                )
+                msg = "已保存联系人描述" if desc_val else "已清除联系人描述"
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "message": msg, **state},
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if action == "delete_remark_image":
+                try:
+                    updated_contact = await self.bridge.wx.delete_contact_remark_image(wx_id)
+                except WeChatError as e:
+                    if e.status in (404, 405) and e.code in ("request_failed", "route_not_found", "method_not_allowed"):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 版本不支持备注图片，请升级至 v4.15.0 及以上"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    return web.json_response(
+                        {"error": friendly(e.code)},
+                        status=e.status if 400 <= e.status < 600 else 502,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                self.invalidate_contact(wx_id)
+                contact_obj = dict(updated_contact) if isinstance(updated_contact, dict) and updated_contact else None
+                if contact_obj is not None:
+                    contact_obj["remarkImageRevision"] = None
+                    self._seed_contact_cache(wx_id, contact_obj)
+                state = await _contact_state(wx_id, eid, ticket, contact=contact_obj, force_contact=contact_obj is None)
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "message": "已移除备注图片", **state},
+                    headers={"Cache-Control": "no-store"},
+                )
+
             if action == "set_remark":
                 remark_raw = str(payload.get("remark") or "").strip()
                 remark = remark_raw or None
@@ -1134,7 +1251,21 @@ class ContactsWebMixin:
                         status=400,
                         headers={"Cache-Control": "no-store"},
                     )
-                if is_video and not self.can_dial(False, video=True):
+                has_voip = bool(self.bridge.voip_ready)
+                if has_voip:
+                    if is_video and not self.bridge.voip_can_dial(False, video=True):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 或编码环境不支持原生视频通话，请改用语音通话"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    if self.bridge._active_voip_call is not None:
+                        return web.json_response(
+                            {"error": "当前已有正在进行的原生通话，请挂断后再试"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                elif is_video and not self.can_dial(False, video=True):
                     return web.json_response(
                         {"error": "当前 agent-wechat 不支持发起微信视频通话，请改用语音通话"},
                         status=400,
@@ -1166,7 +1297,11 @@ class ContactsWebMixin:
                     "msg_id": None,
                     "cmd_msg_id": None,
                     "bot_cmd_msg_id": None,
-                    "status_text": "点击下方按钮，在通话页面授权设备后拨出",
+                    "status_text": (
+                        "点击下方按钮，话务小号将立即回拨你的 Telegram，接听即拨出"
+                        if has_voip
+                        else "点击下方按钮，在通话页面授权设备后拨出"
+                    ),
                     "live": True,
                     "dialing": False,
                     "call_id": None,
@@ -1177,6 +1312,29 @@ class ContactsWebMixin:
                 req["expire_task"] = exp_task
                 self.bridge._notice_tasks.add(exp_task)
                 exp_task.add_done_callback(self.bridge._notice_tasks.discard)
+                if has_voip:
+                    from ..voip import VoipCallError
+
+                    try:
+                        await self.bridge.start_voip_dial(req, video=is_video)
+                    except VoipCallError as e:
+                        await self.bridge._close_dial_request(req, f"⚠️ 原生回拨失败：{e}")
+                        return web.json_response(
+                            {"error": str(e)},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    return web.json_response(
+                        {
+                            "ticket": ticket,
+                            "ok": True,
+                            "callType": call_type,
+                            "nativeVoip": True,
+                            "closeApp": True,
+                            "message": "正在通过原生通话回拨你的 Telegram，请接听…",
+                        },
+                        headers={"Cache-Control": "no-store"},
+                    )
                 call_token = self.token_for_dial(req, video=is_video)
                 page_url = f"{self.prefix}/call/{quote(call_token, safe='')}"
                 if self.app_name:
@@ -1595,3 +1753,94 @@ class ContactsWebMixin:
             return web.Response(status=404, text="not found")
         raw, content_type = got
         return cached_binary_response(request, raw, content_type, cache_control="private, max-age=300")
+
+    async def _contact_remark_image(self, request: web.Request) -> web.Response:
+        eid = request.match_info["eid"]
+        ticket = request.query.get("ticket", "")
+        bot_token = self.bridge.cfg.telegram.bot_token
+        resolved = self._resolve_contact_entry(eid)
+        if resolved is None:
+            return web.Response(status=404, text="not found")
+        if not verify_handoff_ticket(ticket, f"c:{eid}", bot_token):
+            return web.Response(status=403, text="forbidden")
+        wx_id = resolved[0]
+        try:
+            got = await self.bridge.wx.contact_remark_image(wx_id)
+        except WeChatError as e:
+            return web.Response(status=e.status if 400 <= e.status < 600 else 502, text=friendly(e.code))
+        if got is None:
+            return web.Response(status=404, text="not found")
+        raw, content_type, etag = got
+        ver = str(request.query.get("v") or etag).strip()
+        cache_ctl = "private, max-age=3600, immutable" if ver else "private, max-age=120"
+        return cached_binary_response(request, raw, content_type, cache_control=cache_ctl)
+
+    async def _contact_set_remark_image(self, request: web.Request) -> web.Response:
+        eid = request.match_info["eid"]
+        init_data = str(request.headers.get("X-Contact-Init-Data") or "")
+        ticket_in = str(request.headers.get("X-Contact-Ticket") or request.query.get("ticket") or "")
+        sig_in = str(request.headers.get("X-Contact-Sig") or request.query.get("sig") or "")
+        err = self._authorize_contact(eid, init_data=init_data, ticket=ticket_in, sig=sig_in)
+        if err:
+            return web.json_response(
+                {"error": err},
+                status=404 if "无效" in err or "过期" in err else 403,
+                headers={"Cache-Control": "no-store"},
+            )
+        if not self.bridge.wx_ready:
+            return web.json_response(
+                {"error": "微信尚未登录，请先在 Telegram 发送 /wxlogin 登录后重试"},
+                status=503,
+                headers={"Cache-Control": "no-store"},
+            )
+        resolved = self._resolve_contact_entry(eid)
+        if resolved is None:
+            return web.json_response({"error": "入口无效"}, status=404, headers={"Cache-Control": "no-store"})
+        wx_id = resolved[0]
+
+        async with self._upload_sem:
+            raw, read_err = await read_bounded_upload(
+                request,
+                max_bytes=_REMARK_IMAGE_MAX_BYTES,
+                too_large_error="备注图片超过 10 MB 大小限制",
+                empty_error="上传的备注图片为空",
+            )
+            if read_err is not None:
+                return read_err
+            if raw is None:
+                raise RuntimeError("Uploaded remark image payload unexpectedly missing")
+            mime = _sniff_upload_image_mime(raw)
+            if mime is None:
+                return web.json_response(
+                    {"error": friendly("invalid_contact_remark_image")},
+                    status=400,
+                    headers={"Cache-Control": "no-store"},
+                )
+            try:
+                updated = await self.bridge.wx.upload_contact_remark_image(wx_id, raw, content_type=mime)
+            except WeChatError as e:
+                if e.status in (404, 405) and e.code in ("request_failed", "route_not_found", "method_not_allowed"):
+                    return web.json_response(
+                        {"error": "当前 agent-wechat 版本不支持备注图片，请升级至 v4.15.0 及以上"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                return web.json_response(
+                    {"error": friendly(e.code)},
+                    status=e.status if 400 <= e.status < 600 else 502,
+                    headers={"Cache-Control": "no-store"},
+                )
+
+        self.invalidate_contact(wx_id)
+        ticket = make_stable_handoff_ticket(f"c:{eid}", self.bridge.cfg.telegram.bot_token, ticket_in)
+        use_signed = should_sign_inapp_nav(init_data, sig_in, self.bridge.cfg.telegram.bot_token)
+        contact_obj = dict(updated) if isinstance(updated, dict) and updated else None
+        if contact_obj is not None:
+            self._seed_contact_cache(wx_id, contact_obj)
+        state = await self._build_contact_state(
+            wx_id, eid, ticket, contact=contact_obj, force_contact=contact_obj is None, signed=use_signed,
+        )
+        return web.json_response(
+            {"ticket": ticket, "ok": True, "message": "已更新备注图片", **state},
+            headers={"Cache-Control": "no-store"},
+        )

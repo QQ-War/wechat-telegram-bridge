@@ -1133,6 +1133,53 @@
     line-height: 22px;
   }
   .modal-input::placeholder { color: var(--muted); }
+  .modal-textarea {
+    width: 100%;
+    min-height: 112px;
+    max-height: 220px;
+    border: 0;
+    outline: 0;
+    resize: vertical;
+    background: var(--input-bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 15px;
+    line-height: 1.5;
+    padding: 10px 12px;
+    border-radius: 12px;
+    margin-bottom: 10px;
+  }
+  .modal-textarea::placeholder { color: var(--muted); }
+  .remark-img-thumb {
+    width: 34px;
+    height: 34px;
+    border-radius: 5px;
+    object-fit: cover;
+    display: block;
+    background: var(--chip-bg);
+    flex: 0 0 auto;
+  }
+  .remark-img-preview-box {
+    background: var(--input-bg);
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 140px;
+    margin-bottom: 12px;
+  }
+  .remark-img-preview-box img {
+    max-width: 100%;
+    max-height: 260px;
+    border-radius: 8px;
+    object-fit: contain;
+    cursor: pointer;
+  }
+  .remark-img-empty {
+    font-size: 13.5px;
+    color: var(--muted);
+  }
   .modal-hint { font-size: 12.5px; line-height: 1.5; color: var(--sub); margin: 2px 2px 6px; }
   .modal-err { font-size: 13px; color: var(--danger); margin: -4px 2px 10px; }
   .modal-btns { display: flex; gap: 10px; }
@@ -2066,6 +2113,229 @@
     setTimeout(function () { inp.focus(); }, 40);
   }
 
+  function openDescriptionModal() {
+    var c = state.contact;
+    if (!c || !c.canEditDescription) return;
+    modalSheet.textContent = '';
+
+    var handle = document.createElement('div');
+    handle.className = 'sheet-handle';
+    modalSheet.appendChild(handle);
+
+    var hdr = document.createElement('div');
+    hdr.className = 'sheet-hdr';
+    var cancelBtn = document.createElement('button');
+    cancelBtn.className = 'sheet-cancel';
+    cancelBtn.type = 'button';
+    cancelBtn.textContent = '取消';
+    cancelBtn.addEventListener('click', closeModal);
+
+    var title = document.createElement('div');
+    title.className = 'sheet-title';
+    title.textContent = '描述';
+
+    var okBtn = document.createElement('button');
+    okBtn.className = 'nav-done-btn';
+    okBtn.type = 'button';
+    okBtn.textContent = '完成';
+
+    hdr.appendChild(cancelBtn);
+    hdr.appendChild(title);
+    hdr.appendChild(okBtn);
+    modalSheet.appendChild(hdr);
+
+    var ta = document.createElement('textarea');
+    ta.className = 'modal-textarea';
+    ta.placeholder = '添加更多备注信息（仅自己可见），留空则清除描述';
+    ta.value = c.description || '';
+    modalSheet.appendChild(ta);
+
+    var errEl = document.createElement('div');
+    errEl.className = 'modal-err';
+    errEl.hidden = true;
+    modalSheet.appendChild(errEl);
+
+    var hint = document.createElement('p');
+    hint.className = 'modal-hint';
+    hint.textContent = '支持换行，最多 4096 字节，仅自己可见。';
+    modalSheet.appendChild(hint);
+
+    async function submitDescription() {
+      var val = ta.value.trim();
+      okBtn.disabled = true;
+      cancelBtn.disabled = true;
+      okBtn.textContent = '保存中';
+      errEl.hidden = true;
+      try {
+        var res = await apiCall({action: 'set_description', description: val});
+        applyServerState(res);
+        closeModal();
+        render();
+        showToast(res.message || '已保存联系人描述');
+        scheduleSyncPoll(true);
+      } catch (e) {
+        errEl.textContent = (e && e.message) || '修改描述失败';
+        errEl.hidden = false;
+        okBtn.disabled = false;
+        cancelBtn.disabled = false;
+        okBtn.textContent = '完成';
+      }
+    }
+    okBtn.addEventListener('click', submitDescription);
+    setModalVisible(true);
+    setTimeout(function () { ta.focus(); }, 40);
+  }
+
+  function openRemarkImageModal() {
+    var c = state.contact;
+    if (!c || (!c.canEditRemarkImage && !c.remarkImageUrl)) return;
+    modalSheet.textContent = '';
+
+    var handle = document.createElement('div');
+    handle.className = 'sheet-handle';
+    modalSheet.appendChild(handle);
+
+    var hdr = document.createElement('div');
+    hdr.className = 'sheet-hdr';
+    var closeBtn = document.createElement('button');
+    closeBtn.className = 'sheet-cancel';
+    closeBtn.type = 'button';
+    closeBtn.textContent = '关闭';
+    closeBtn.addEventListener('click', closeModal);
+
+    var title = document.createElement('div');
+    title.className = 'sheet-title';
+    title.textContent = '名片/备注图片';
+
+    var spacer = document.createElement('span');
+    spacer.style.width = '40px';
+    hdr.appendChild(closeBtn);
+    hdr.appendChild(title);
+    hdr.appendChild(spacer);
+    modalSheet.appendChild(hdr);
+
+    var box = document.createElement('div');
+    box.className = 'remark-img-preview-box';
+    if (c.remarkImageUrl) {
+      var img = document.createElement('img');
+      img.alt = '备注图片';
+      img.src = c.remarkImageUrl;
+      img.addEventListener('click', function () {
+        if (lb && lbImg) {
+          lbImg.src = c.remarkImageUrl;
+          lb.hidden = false;
+        }
+      });
+      box.appendChild(img);
+    } else {
+      var empty = document.createElement('div');
+      empty.className = 'remark-img-empty';
+      empty.textContent = '尚未设置备注图片（仅自己可见）';
+      box.appendChild(empty);
+    }
+    modalSheet.appendChild(box);
+
+    var errEl = document.createElement('div');
+    errEl.className = 'modal-err';
+    errEl.hidden = true;
+    modalSheet.appendChild(errEl);
+
+    if (c.canEditRemarkImage) {
+      var fileInp = document.createElement('input');
+      fileInp.type = 'file';
+      fileInp.accept = 'image/jpeg,image/png,image/webp,image/gif';
+      fileInp.hidden = true;
+      modalSheet.appendChild(fileInp);
+
+      var btns = document.createElement('div');
+      btns.className = 'modal-btns';
+
+      var upBtn = document.createElement('button');
+      upBtn.type = 'button';
+      upBtn.className = 'modal-btn primary';
+      upBtn.textContent = c.remarkImageUrl ? '更换图片' : '上传图片';
+      upBtn.addEventListener('click', function () {
+        fileInp.value = '';
+        fileInp.click();
+      });
+      btns.appendChild(upBtn);
+
+      var delBtn = null;
+      if (c.remarkImageUrl) {
+        delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'modal-btn danger';
+        delBtn.textContent = '移除图片';
+        delBtn.addEventListener('click', async function () {
+          upBtn.disabled = true;
+          delBtn.disabled = true;
+          errEl.hidden = true;
+          try {
+            var res = await apiCall({action: 'delete_remark_image'});
+            applyServerState(res);
+            closeModal();
+            render();
+            showToast(res.message || '已移除备注图片');
+            scheduleSyncPoll(true);
+          } catch (e) {
+            errEl.textContent = (e && e.message) || '移除备注图片失败';
+            errEl.hidden = false;
+            upBtn.disabled = false;
+            delBtn.disabled = false;
+          }
+        });
+        btns.appendChild(delBtn);
+      }
+
+      fileInp.addEventListener('change', async function () {
+        var f = fileInp.files && fileInp.files[0];
+        if (!f) return;
+        if (f.size > 10 * 1024 * 1024) {
+          errEl.textContent = '图片超过 10 MB 大小限制';
+          errEl.hidden = false;
+          return;
+        }
+        upBtn.disabled = true;
+        if (delBtn) delBtn.disabled = true;
+        upBtn.textContent = '上传中…';
+        errEl.hidden = true;
+        try {
+          var resp = await fetch(base + '/contact/' + encodeURIComponent(eid) + '/remark-image', {
+            method: 'POST',
+            headers: {
+              'Content-Type': f.type || 'application/octet-stream',
+              'X-Contact-Init-Data': initData,
+              'X-Contact-Ticket': ticket,
+              'X-Contact-Sig': sig
+            },
+            body: f
+          });
+          var data = null;
+          try { data = await resp.json(); } catch (e) {}
+          if (!resp.ok || !data || data.error) {
+            throw new Error((data && data.error) || ('上传失败（HTTP ' + resp.status + '）'));
+          }
+          if (data.ticket) ticket = data.ticket;
+          applyServerState(data);
+          closeModal();
+          render();
+          showToast(data.message || '已更新备注图片');
+          scheduleSyncPoll(true);
+        } catch (e) {
+          errEl.textContent = (e && e.message) || '上传备注图片失败';
+          errEl.hidden = false;
+          upBtn.disabled = false;
+          if (delBtn) delBtn.disabled = false;
+          upBtn.textContent = c.remarkImageUrl ? '更换图片' : '上传图片';
+        }
+      });
+
+      modalSheet.appendChild(btns);
+    }
+
+    setModalVisible(true);
+  }
+
   async function doCreateLabel(name, autoSelect) {
     var v = validateLabelName(name);
     if (v.err) {
@@ -2491,15 +2761,37 @@
     }
   }
 
+  function closeMiniAppAfterVoip() {
+    if (inTg || embedded) {
+      if (postTg('web_app_close')) return;
+      try {
+        if (window.Telegram && window.Telegram.WebApp && typeof window.Telegram.WebApp.close === 'function') {
+          window.Telegram.WebApp.close();
+          return;
+        }
+      } catch (e) {}
+    }
+    try { window.close(); } catch (e) {}
+  }
+
   async function startContactCall(callType) {
     var c = state.contact;
     if (!c || !c.canCall || state.busyAction) return;
     haptic('light');
     state.busyAction = true;
-    showToast(callType === 'video' ? '正在打开视频通话…' : '正在打开语音通话…');
+    showToast(
+      c.nativeVoipCall
+        ? (callType === 'video' ? '正在发起原生视频呼叫…' : '正在发起原生语音呼叫…')
+        : (callType === 'video' ? '正在打开视频通话…' : '正在打开语音通话…')
+    );
     try {
       var res = await apiCall({action: 'start_call', callType: callType, name: c.displayName || c.id});
       closeModal();
+      if (res.nativeVoip) {
+        if (res.message) showToast(res.message);
+        if (res.closeApp !== false) closeMiniAppAfterVoip();
+        return;
+      }
       if (res.pageUrl) {
         var callDest = res.pageUrl + (inTg ? location.hash : '');
         if (embedded && postTg('contact_profile_navigate', {url: callDest, keepBack: false})) return;
@@ -3240,6 +3532,62 @@
       lblCell.appendChild(lLeft);
       lblCell.appendChild(lRight);
       grpBasic.appendChild(lblCell);
+
+      if (c.canEditDescription || c.description) {
+        var descCell = document.createElement(c.canEditDescription ? 'button' : 'div');
+        descCell.className = 'cell' + (c.canEditDescription ? ' tap' : '');
+        if (c.canEditDescription) descCell.type = 'button';
+        var dLeft = document.createElement('div');
+        dLeft.className = 'cell-left';
+        var dTitle = document.createElement('span');
+        dTitle.className = 'cell-title';
+        dTitle.textContent = '描述';
+        dLeft.appendChild(dTitle);
+        var dRight = document.createElement('div');
+        dRight.className = 'cell-right';
+        var dVal = document.createElement('span');
+        dVal.className = 'cell-val' + (c.description ? '' : ' empty');
+        dVal.textContent = c.description ? c.description.replace(/\s+/g, ' ') : '添加描述';
+        dRight.appendChild(dVal);
+        if (c.canEditDescription) {
+          dRight.appendChild(makeChevron());
+          descCell.addEventListener('click', openDescriptionModal);
+        }
+        descCell.appendChild(dLeft);
+        descCell.appendChild(dRight);
+        grpBasic.appendChild(descCell);
+      }
+
+      if (c.canEditRemarkImage || c.remarkImageUrl) {
+        var riCell = document.createElement('button');
+        riCell.className = 'cell tap';
+        riCell.type = 'button';
+        var riLeft = document.createElement('div');
+        riLeft.className = 'cell-left';
+        var riTitle = document.createElement('span');
+        riTitle.className = 'cell-title';
+        riTitle.textContent = '备注图片';
+        riLeft.appendChild(riTitle);
+        var riRight = document.createElement('div');
+        riRight.className = 'cell-right';
+        if (c.remarkImageUrl) {
+          var riThumb = document.createElement('img');
+          riThumb.className = 'remark-img-thumb';
+          riThumb.alt = '备注图片';
+          riThumb.src = c.remarkImageUrl;
+          riRight.appendChild(riThumb);
+        } else {
+          var riVal = document.createElement('span');
+          riVal.className = 'cell-val empty';
+          riVal.textContent = '添加图片';
+          riRight.appendChild(riVal);
+        }
+        riRight.appendChild(makeChevron());
+        riCell.addEventListener('click', openRemarkImageModal);
+        riCell.appendChild(riLeft);
+        riCell.appendChild(riRight);
+        grpBasic.appendChild(riCell);
+      }
     }
     if (c.canStar) {
       var starRow = document.createElement('div');
