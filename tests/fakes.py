@@ -192,6 +192,13 @@ class FakeDaemon:
         self.transcript_results: dict[str, dict] = {}
         self.transcript_default: dict = {"provider": "wechat", "status": "done", "text": "你好，明天见。"}
         self.transcript_error: tuple[int, str | None] | None = None
+        # native WeChat message translation (agent-wechat >= 4.15.0 #1441)
+        self.translation_calls: list[tuple[str, str]] = []
+        self.translation_clear_calls: list[str] = []
+        self.translation_results: dict = {}
+        self.translation_default: dict = {"provider": "wechat", "text": "你好，世界。", "to": "zh_CN"}
+        self.translation_error: tuple[int, str | None] | None = None
+        self.translation_clear_error: tuple[int, str | None] | None = None
 
     def add_thread(self, tid, name, kind="direct"):
         self.threads[tid] = {"id": tid, "accountId": ACC, "peerId": tid, "kind": kind, "displayName": name,
@@ -503,7 +510,68 @@ class FakeDaemon:
             if msg.get("type") != 34:
                 return httpx.Response(400, json={"error": {"code": "voice_message_required", "retryable": False}})
             res = dict(self.transcript_results.get(mid, self.transcript_default))
+            if str(res.get("status") or "").lower() == "done" and str(res.get("text") or "").strip():
+                msg["transcript"] = res
             return httpx.Response(200, json=res)
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "translation" and m == "POST":
+            mid = rest[1]
+            body = json.loads(request.content) if request.content else {}
+            to = str(body.get("to") or "")
+            self.translation_calls.append((mid, to))
+            if self.translation_error:
+                st, code = self.translation_error
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            valid_langs = {
+                "zh_CN", "zh_TW", "zh_HK", "en", "id", "ms", "es", "ko", "it",
+                "ja", "pt", "ru", "th", "vi", "ar", "tr", "de", "fr",
+            }
+            if set(body.keys()) != {"to"} or to not in valid_langs:
+                return httpx.Response(400, json={"error": {"code": "invalid_translation_language", "retryable": False}})
+            msg = self.messages.get(mid)
+            if msg is None:
+                return httpx.Response(404, json={"error": {"code": "message_not_found", "retryable": False}})
+            override = self.translation_results.get((mid, to))
+            if override is None:
+                override = self.translation_results.get(mid)
+            if isinstance(override, tuple):
+                st, code = override
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            mtype = msg.get("type")
+            if mtype == 34:
+                tr = msg.get("transcript")
+                if not isinstance(tr, dict) or str(tr.get("status") or "").lower() != "done" or not str(tr.get("text") or "").strip():
+                    return httpx.Response(400, json={"error": {"code": "voice_transcript_required", "retryable": False}})
+                src_text = str(tr.get("text") or "").strip()
+            elif mtype == 1 or (mtype == 49 and msg.get("appMessageType") == 57):
+                src_text = str(msg.get("body") or "").strip()
+                if not src_text:
+                    return httpx.Response(400, json={"error": {"code": "translation_text_required", "retryable": False}})
+            else:
+                return httpx.Response(400, json={"error": {"code": "translation_text_required", "retryable": False}})
+            if len(src_text.encode("utf-8")) > 16384:
+                return httpx.Response(400, json={"error": {"code": "translation_text_too_long", "retryable": False}})
+            res = dict(override if isinstance(override, dict) else self.translation_default)
+            res.setdefault("provider", "wechat")
+            res["to"] = res.get("to") or to
+            msg["translation"] = res
+            return httpx.Response(200, json=res)
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "translation" and m == "DELETE":
+            mid = rest[1]
+            self.translation_clear_calls.append(mid)
+            if self.translation_clear_error:
+                st, code = self.translation_clear_error
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            msg = self.messages.get(mid)
+            if msg is None:
+                return httpx.Response(404, json={"error": {"code": "message_not_found", "retryable": False}})
+            msg.pop("translation", None)
+            return httpx.Response(200, json={"messageId": mid})
         if rest[:2] == ["operations", "rcop"]:
             return httpx.Response(200, json=self.recall_op)
         if rest[0] == "messages" and len(rest) == 5 and rest[2] == "items" and rest[4] == "media" and m == "GET":

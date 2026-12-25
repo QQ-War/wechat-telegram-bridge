@@ -102,10 +102,12 @@ from .formatting import (
     format_chat_history_compact,
     format_help,
     format_start,  # noqa: F401
+    format_translation_language_label,
     format_wx_body,
     format_xhs_caption,
     forum_setup_text,
     history_items_from_sources,
+    is_non_chinese_translatable,
     parse_chat_history,
     quote_has_embedded_content,
     quote_inline_text,
@@ -155,6 +157,7 @@ from .wechat import (
     SYSMSG,
     SYSTEM,
     SYSTEM_TYPES,
+    TEXT,
     VIDEO,
     VOICE,
     CursorExpired,
@@ -177,6 +180,7 @@ if TYPE_CHECKING:  # pragma: no cover
 log = logging.getLogger("bridge")
 
 TG_ENTITY_CACHE_LIMIT = 500
+TG_TEXT_MAX = 4096
 TG_VOICE_CAPTION_MAX = 1024
 NAMES_CACHE_MAX = 4000
 CARD_CACHE_IDLE_SECONDS = 600.0
@@ -587,6 +591,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             if b.web_app_url else None)
         self._xhs_fetcher = None
         self._transcribing_voices: set[tuple[int, int]] = set()
+        self._translating_msgs: set[tuple[int, int]] = set()
         self._transfer_busy: set[str] = set()
         self._red_packet_busy: set[str] = set()
         self._red_packet_uncertain: set[str] = set()
@@ -963,6 +968,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         if data.startswith(b"vtt:"):
             await self._on_voice_transcribe_callback(event, data[4:].decode("utf-8", errors="ignore"))
+            return
+        if data.startswith(b"tr:"):
+            await self._on_msg_translate_callback(event, data[3:].decode("utf-8", errors="ignore"))
             return
         if data.startswith(b"mbretry:"):
             await self._on_media_batch_retry_callback(event, data[8:].decode("utf-8", errors="ignore"))
@@ -2659,10 +2667,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             candidate_html = f"{orig_html}\n{transcript_block}" if orig_html else transcript_block
             plain_candidate, _ = tghtml.HTML.parse(candidate_html)
             fits_caption = tghtml.utf16_len(plain_candidate) <= TG_VOICE_CAPTION_MAX
+            next_buttons = self._msg_translate_buttons() if self._should_offer_translate_text(transcript) else None
 
             if fits_caption:
                 try:
-                    await self._edit_voice_caption(chat_id, msg_id, candidate_html, buttons=None)
+                    await self._edit_voice_caption(chat_id, msg_id, candidate_html, buttons=next_buttons)
                 except errors.MessageNotModifiedError:
                     pass
                 except errors.MediaCaptionTooLongError:
@@ -2671,11 +2680,159 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     log.info("Could not edit voice caption %s/%s (%s); falling back to reply", chat_id, msg_id, e)
                     fits_caption = False
             if not fits_caption:
-                await self._edit_voice_buttons(chat_id, msg_id, None)
+                await self._edit_voice_buttons(chat_id, msg_id, next_buttons)
                 await self._send_voice_transcript_reply(chat_id, msg_id, transcript)
             await _notify()
         finally:
             self._transcribing_voices.discard(key)
+
+    @staticmethod
+    def _saved_msg_translation(msg: dict) -> tuple[str, str]:
+        tr = msg.get("translation")
+        if not isinstance(tr, dict):
+            return "", ""
+        text = str(tr.get("text") or "").strip()
+        if not text:
+            return "", ""
+        to = str(tr.get("to") or "").strip()
+        return text, to
+
+    def _msg_translate_buttons(self) -> list:
+        return [[Button.inline("🌐 翻译", b"tr:run")]]
+
+    @staticmethod
+    def _should_offer_translate_text(text: str | None) -> bool:
+        return is_non_chinese_translatable(text)
+
+    @staticmethod
+    def _format_translation_block(translated: str, to: str = "") -> str:
+        label = format_translation_language_label(to) if (to and to != "zh_CN") else ""
+        if label:
+            return f"<blockquote>🌐 <b>{_esc(label)}</b>\n{_esc(translated)}</blockquote>"
+        return f"<blockquote>🌐 {_esc(translated)}</blockquote>"
+
+    async def _send_msg_translation_reply(self, chat_id: int, msg_id: int | None, translated: str, *, to: str = "") -> list:
+        label = format_translation_language_label(to) if (to and to != "zh_CN") else ""
+        prefix = f"🌐 <b>翻译（{_esc(label)}）：</b>\n" if label else "🌐 <b>翻译：</b>\n"
+        reply_html = f"{prefix}{_esc(translated)}"
+        sent: list = []
+        kw: dict = {"parse_mode": "html", "silent": True, "link_preview": False}
+        if msg_id is not None:
+            kw["reply_to"] = msg_id
+        for part in _chunks(reply_html):
+            sent.append(await self.bot.send_message(chat_id, part, **kw))
+        return sent
+
+    async def _on_msg_translate_callback(self, event, action: str) -> None:
+        if event.sender_id != self.owner_id:
+            await event.answer("只有桥接账号本人可以操作", alert=True)
+            return
+        if action == "busy":
+            await event.answer("正在翻译中，请稍候…")
+            return
+        chat_id = event.chat_id
+        msg_id = _callback_msg_id(event)
+        if chat_id is None or msg_id is None:
+            await event.answer("无法定位该消息", alert=True)
+            return
+        key = (int(chat_id), int(msg_id))
+        if key in self._translating_msgs:
+            await event.answer("正在翻译中，请稍候…")
+            return
+        entry = self.store.wx_entry_for_tg(chat_id, msg_id, side="bot")
+        if not entry:
+            entry = self.store.wx_entry_for_tg(chat_id, msg_id, side="user")
+        wx_msg_id: str | None = None
+        if entry:
+            wx_thread, wx_msg, wx_server = entry
+            wx_msg_id = await self._resolve_wx_msg_id(chat_id, msg_id, wx_thread, wx_msg, wx_server)
+        if not wx_msg_id:
+            await event.answer("找不到该消息对应的微信记录，无法翻译", alert=True)
+            return
+        self._translating_msgs.add(key)
+        started = time.monotonic()
+        busy_btn = [[Button.inline("⏳ 翻译中…", b"tr:busy")]]
+        ready_btn = self._msg_translate_buttons()
+
+        async def _notify(text: str | None = None, *, alert: bool = False, fallback_chat: bool = False) -> None:
+            answered = True
+            try:
+                await event.answer(text, alert=alert)
+            except Exception:
+                answered = False
+            if fallback_chat and text and (not answered or time.monotonic() - started >= 15.0):
+                try:
+                    notice = await self.bot.send_message(chat_id, text, reply_to=msg_id, silent=True)
+                except Exception as e:
+                    log.debug("Could not send translate fallback notice %s/%s: %s", chat_id, msg_id, e)
+                else:
+                    if notice is not None and getattr(notice, "id", None) is not None:
+                        self._schedule_delete_notice(chat_id, notice.id, 8.0, label="translate notice")
+
+        try:
+            await self._edit_voice_buttons(chat_id, msg_id, busy_btn)
+            try:
+                res = await self.wx.translate_message(wx_msg_id, to="zh_CN")
+            except WeChatError as e:
+                if e.code == "translation_not_needed":
+                    await self._edit_voice_buttons(chat_id, msg_id, None)
+                    await _notify("该消息已是中文，无需翻译")
+                    return
+                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
+                if e.status == 404 and e.code in ("request_failed", "route_not_found"):
+                    err_text = "当前 agent-wechat 版本不支持原生消息翻译，请升级至 v4.15.0 及以上"
+                else:
+                    err_text = MEDIA_REASONS.get(e.code, f"微信消息翻译失败（{e.code}）")
+                await _notify(f"⚠️ {err_text}", alert=True, fallback_chat=True)
+                return
+            except httpx.TimeoutException:
+                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
+                await _notify("⚠️ 微信消息翻译超时，请稍后重试", alert=True, fallback_chat=True)
+                return
+            except Exception:
+                log.exception("Unexpected error during message translation for %s/%s", chat_id, msg_id)
+                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
+                await _notify("⚠️ 消息翻译失败，请稍后重试", alert=True, fallback_chat=True)
+                return
+
+            translated = str((res or {}).get("text") or "").strip()
+            if not translated:
+                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
+                await _notify("未获取到有效译文")
+                return
+
+            msg = await event.get_message() if hasattr(event, "get_message") else None
+            is_media_msg = bool(getattr(msg, "media", None) or getattr(msg, "voice", False))
+            limit = TG_VOICE_CAPTION_MAX if is_media_msg else TG_TEXT_MAX
+            orig_plain = getattr(msg, "message", "") or ""
+            orig_entities = getattr(msg, "entities", None)
+            orig_html = tghtml.HTML.unparse(orig_plain, orig_entities).rstrip("\n") if orig_plain else ""
+            tr_block = self._format_translation_block(translated)
+            candidate_html = f"{orig_html}\n{tr_block}" if orig_html else tr_block
+            plain_candidate, _ = tghtml.HTML.parse(candidate_html)
+            fits = (bool(orig_plain) or is_media_msg) and tghtml.utf16_len(plain_candidate) <= limit
+
+            if fits:
+                try:
+                    if is_media_msg:
+                        await self._edit_voice_caption(chat_id, msg_id, candidate_html, buttons=None)
+                    else:
+                        await self.bot.edit_message(
+                            chat_id, msg_id, candidate_html, parse_mode="html", buttons=None, link_preview=False,
+                        )
+                except errors.MessageNotModifiedError:
+                    pass
+                except (errors.MediaCaptionTooLongError, errors.MessageTooLongError):
+                    fits = False
+                except errors.BadRequestError as e:
+                    log.info("Could not edit translated message %s/%s (%s); falling back to reply", chat_id, msg_id, e)
+                    fits = False
+            if not fits:
+                await self._edit_voice_buttons(chat_id, msg_id, None)
+                await self._send_msg_translation_reply(chat_id, msg_id, translated)
+            await _notify()
+        finally:
+            self._translating_msgs.discard(key)
 
     def _get_article_fetcher(self):
         if self.web_app is not None:
@@ -3666,7 +3823,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         self._saved_voice_transcript(msg)
                         if (t == VOICE and send_media.mime.startswith("audio/")) else ""
                     )
+                    saved_voice_tr_text, saved_voice_tr_to = (
+                        self._saved_msg_translation(msg)
+                        if (t == VOICE and saved_voice_transcript) else ("", "")
+                    )
                     deferred_voice_transcript = ""
+                    deferred_voice_translation: tuple[str, str] | None = None
                     if saved_voice_transcript:
                         transcript_block = f"<blockquote>📝 {_esc(saved_voice_transcript)}</blockquote>"
                         base_cap = caption.rstrip("\n")
@@ -3676,11 +3838,30 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             caption = cand_cap
                         else:
                             deferred_voice_transcript = saved_voice_transcript
-                    voice_buttons = (
-                        self._voice_stt_buttons()
-                        if (t == VOICE and send_media.mime.startswith("audio/") and not saved_voice_transcript)
-                        else None
-                    )
+                        if saved_voice_tr_text:
+                            tr_block = self._format_translation_block(
+                                saved_voice_tr_text,
+                                saved_voice_tr_to if saved_voice_tr_to != "zh_CN" else "",
+                            )
+                            if not deferred_voice_transcript:
+                                base_cap2 = caption.rstrip("\n")
+                                cand_cap2 = f"{base_cap2}\n{tr_block}" if base_cap2 else tr_block
+                                plain_cand2, _ = tghtml.HTML.parse(cand_cap2)
+                                if tghtml.utf16_len(plain_cand2) <= TG_VOICE_CAPTION_MAX:
+                                    caption = cand_cap2
+                                else:
+                                    deferred_voice_translation = (saved_voice_tr_text, saved_voice_tr_to)
+                            else:
+                                deferred_voice_translation = (saved_voice_tr_text, saved_voice_tr_to)
+                    if t == VOICE and send_media.mime.startswith("audio/"):
+                        if not saved_voice_transcript:
+                            voice_buttons = self._voice_stt_buttons()
+                        elif not saved_voice_tr_text and self._should_offer_translate_text(saved_voice_transcript):
+                            voice_buttons = self._msg_translate_buttons()
+                        else:
+                            voice_buttons = None
+                    else:
+                        voice_buttons = None
                     is_video = (
                         t == VIDEO
                         or ((is_channels or is_xhs_video) and send_media.mime.startswith("video/"))
@@ -3855,6 +4036,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             out.extend(await self._send_voice_transcript_reply(
                                 chat_id, first_media.id, deferred_voice_transcript,
                             ))
+                        if deferred_voice_translation and getattr(first_media, "id", None) is not None:
+                            out.extend(await self._send_msg_translation_reply(
+                                chat_id, first_media.id, deferred_voice_translation[0],
+                                to=deferred_voice_translation[1] if deferred_voice_translation[1] != "zh_CN" else "",
+                            ))
                         rest_caps = cap_parts[1:]
                         for idx, extra in enumerate(rest_caps):
                             extra_btns = (
@@ -3898,6 +4084,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e):
                             raise
                         log.info("Telegram refused venue (%s); falling back to text + geo point", e)
+                deferred_text_translation: tuple[str, str] | None = None
+                has_translate_btn = False
                 if isinstance(send_media, str):
                     text = header + prefix + _media_failure_text(msg, send_media)
                     buttons = None
@@ -3916,6 +4104,22 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 else:
                     buttons = card_buttons or gn_buttons or tx_buttons or rp_buttons
                     text = header + prefix + self._body(msg) + channels_err_note
+                    is_translatable_text = t == TEXT or (t == APP and msg.get("appMessageType") == APP_QUOTE)
+                    if is_translatable_text and not buttons:
+                        saved_tr_text, saved_tr_to = self._saved_msg_translation(msg)
+                        if saved_tr_text:
+                            tr_block = self._format_translation_block(
+                                saved_tr_text, saved_tr_to if saved_tr_to != "zh_CN" else "",
+                            )
+                            cand_text = f"{text.rstrip(chr(10))}\n{tr_block}" if text else tr_block
+                            plain_cand, _ = tghtml.HTML.parse(cand_text)
+                            if tghtml.utf16_len(plain_cand) <= TG_TEXT_LIMIT:
+                                text = cand_text
+                            else:
+                                deferred_text_translation = (saved_tr_text, saved_tr_to)
+                        elif self._should_offer_translate_text(msg.get("body") or ""):
+                            buttons = self._msg_translate_buttons()
+                            has_translate_btn = True
                     parts = _chunks(text)
                 parts = [p for p in parts if tghtml.has_renderable_text(p)]
                 if not parts:
@@ -3933,7 +4137,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             link_preview=False,
                         ))
                 except errors.RPCError as e:
-                    if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e) or not ((is_link or is_contact_card or is_chat_history or is_group_note or is_transfer or is_red_packet) and buttons):
+                    if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e) or not ((is_link or is_contact_card or is_chat_history or is_group_note or is_transfer or is_red_packet or has_translate_btn) and buttons):
                         raise
                     out.clear()
                     if is_link:
@@ -3949,6 +4153,11 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             reply_to=reply if i == 0 else top,
                             link_preview=False,
                         ))
+                if deferred_text_translation and out and getattr(out[-1], "id", None) is not None:
+                    out.extend(await self._send_msg_translation_reply(
+                        chat_id, out[-1].id, deferred_text_translation[0],
+                        to=deferred_text_translation[1] if deferred_text_translation[1] != "zh_CN" else "",
+                    ))
                 if (
                     t == LOCATION
                     and (loc := msg.get("location"))

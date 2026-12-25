@@ -1520,6 +1520,13 @@ MEDIA_REASONS = {
     "voice_message_required": "该消息不是语音消息，无法转文字",
     "voice_transcription_failed": "微信语音转文字失败，请稍后重试",
     "voice_transcription_timeout": "微信语音转文字超时，请稍后重试",
+    # agent-wechat v4.15.0 (#1441): native message translation
+    "invalid_translation_language": "微信不支持翻译为该目标语言",
+    "translation_not_needed": "该消息已经是目标语言，无需翻译",
+    "voice_transcript_required": "请先将该语音转为文字后再翻译",
+    "translation_text_required": "该消息没有可翻译的文字内容",
+    "translation_text_too_long": "消息文本过长（超过 16 KiB），无法翻译",
+    "translation_failed": "微信消息翻译失败，请稍后重试",
     "message_not_found": "找不到对应的微信消息",
     "invalid_location_request": "位置消息参数无效（坐标超范围或地点名称无效）",
     "contact_remark_image_not_set": "该联系人尚未设置备注图片",
@@ -3478,3 +3485,87 @@ def quote_msg_summary(orig: dict) -> str:
         if sub in APP_TYPE_NAMES:
             return f"[{APP_TYPE_NAMES[sub]}]"
     return body
+
+
+# ---------------------------------------------------------------------------
+# Native WeChat message translation helpers (agent-wechat >= 4.15.0 #1441)
+# ---------------------------------------------------------------------------
+TRANSLATION_TEXT_MAX_BYTES = 16384
+
+TRANSLATION_LANGUAGE_LABELS: dict[str, str] = {
+    "zh_CN": "简体中文",
+    "zh_TW": "繁体中文",
+    "zh_HK": "繁体中文（香港）",
+    "en": "英语",
+    "id": "印尼语",
+    "ms": "马来语",
+    "es": "西班牙语",
+    "ko": "韩语",
+    "it": "意大利语",
+    "ja": "日语",
+    "pt": "葡萄牙语",
+    "ru": "俄语",
+    "th": "泰语",
+    "vi": "越南语",
+    "ar": "阿拉伯语",
+    "tr": "土耳其语",
+    "de": "德语",
+    "fr": "法语",
+}
+
+_TR_STRIP_RE = re.compile(
+    r"https?://\S+|www\.\S+|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+    r"|\[[^\s\[\]]{1,12}\]|(?:^|(?<=\s))@[^\s\u2005]+",
+    re.IGNORECASE,
+)
+
+
+def format_translation_language_label(code: str | None) -> str:
+    """Return a friendly Chinese display label for a WeChat translation language code."""
+    c = (code or "").strip()
+    if not c:
+        return ""
+    return TRANSLATION_LANGUAGE_LABELS.get(c, c)
+
+
+def is_non_chinese_translatable(text: str | None) -> bool:
+    """True when `text` is a translatable non-Chinese message that should display the translate button."""
+    raw = (text or "").strip()
+    if not raw or len(raw.encode("utf-8")) > TRANSLATION_TEXT_MAX_BYTES:
+        return False
+    cleaned = _TR_STRIP_RE.sub(" ", raw)
+    han = kana = hangul = latin = other_alpha = 0
+    for ch in cleaned:
+        cp = ord(ch)
+        if (
+            (0x4E00 <= cp <= 0x9FFF)
+            or (0x3400 <= cp <= 0x4DBF)
+            or (0xF900 <= cp <= 0xFAFF)
+            or (0x20000 <= cp <= 0x2EBEF)
+        ):
+            han += 1
+        elif (0x3040 <= cp <= 0x30FF) or (0x31F0 <= cp <= 0x31FF) or (0xFF66 <= cp <= 0xFF9F):
+            kana += 1
+        elif (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF) or (0x3130 <= cp <= 0x318F):
+            hangul += 1
+        elif (
+            ("A" <= ch <= "Z")
+            or ("a" <= ch <= "z")
+            or (0x00C0 <= cp <= 0x024F)
+            or (0x1E00 <= cp <= 0x1EFF)
+        ):
+            latin += 1
+        elif ch.isalpha():
+            other_alpha += 1
+
+    if kana > 0 or hangul > 0:
+        return True
+    if other_alpha > 0:
+        return han == 0 or other_alpha >= han * 3
+    if latin == 0:
+        return False
+    if han == 0:
+        return latin >= 2
+    if han == 1:
+        return latin >= 6
+    return latin >= han * 4

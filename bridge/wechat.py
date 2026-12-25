@@ -146,6 +146,11 @@ FORWARDABLE_APP_SUBTYPES = frozenset({
     1, 3, 4, 5, 6, 8, 19, 24, 33, 36, 50, 51, 53, 57, 63, 68, 82, 87, 92, 93,
     101, 105, 111, 130, 132, 135, 139,
 })
+# Official WeChat message translation target language codes (agent-wechat >= 4.15.0 #1441)
+TRANSLATION_LANGUAGES = (
+    "zh_CN", "zh_TW", "zh_HK", "en", "id", "ms", "es", "ko", "it",
+    "ja", "pt", "ru", "th", "vi", "ar", "tr", "de", "fr",
+)
 
 
 def is_sticker_message(msg: dict | None) -> bool:
@@ -2525,6 +2530,31 @@ class WeChatClient:
         res = await self._req(
             "POST",
             self._a(f"messages/{_id(message_id)}/transcript"),
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def translate_message(self, message_id: str, to: str = "zh_CN", *, timeout: float = 30.0) -> dict:
+        """Translate a text, quote reply text, or transcribed voice message via WeChat (agent-wechat >= 4.15.0 #1441).
+
+        Takes no Idempotency-Key: repeating with the same language returns the saved translation without contacting WeChat.
+        """
+        res = await self._req(
+            "POST",
+            self._a(f"messages/{_id(message_id)}/translation"),
+            json={"to": to},
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def clear_message_translation(self, message_id: str, *, timeout: float = 15.0) -> dict:
+        """Remove the saved translation of a WeChat message (agent-wechat >= 4.15.0 #1441).
+
+        Takes no Idempotency-Key: removing when none is saved succeeds cleanly.
+        """
+        res = await self._req(
+            "DELETE",
+            self._a(f"messages/{_id(message_id)}/translation"),
             timeout=timeout,
         )
         return res if isinstance(res, dict) else {}
