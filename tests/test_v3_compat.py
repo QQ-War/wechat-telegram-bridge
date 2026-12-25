@@ -2119,7 +2119,9 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(group_error("group_qr_code_unavailable"), "group_qr_code_unavailable")
 
     def test_v415_error_code_translations(self):
+        from bridge.contacts import CONTACT_ERRORS
         from bridge.formatting import MEDIA_REASONS
+        from bridge.groups import GROUP_ERRORS
 
         for code in (
             "recall_window_expired",
@@ -2132,9 +2134,45 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
             "voice_transcription_timeout",
             "message_not_found",
             "invalid_location_request",
+            "contact_remark_image_not_set",
+            "contact_remark_image_unavailable",
+            "contact_remark_image_update_failed",
+            "invalid_contact_remark_image",
+            "group_change_rejected",
+            "group_change_uncertain",
+            "group_member_not_found",
+            "group_pin_id_invalid",
+            "group_pin_limit_reached",
+            "group_pin_not_found",
+            "group_pin_rejected",
+            "group_pin_uncertain",
+            "group_pin_unsupported_message",
+            "group_pins_unavailable",
         ):
             self.assertIn(code, MEDIA_REASONS)
             self.assertNotEqual(MEDIA_REASONS[code], code)
+
+        for code in (
+            "contact_remark_image_not_set",
+            "contact_remark_image_unavailable",
+            "contact_remark_image_update_failed",
+            "invalid_contact_remark_image",
+        ):
+            self.assertIn(code, CONTACT_ERRORS)
+
+        for code in (
+            "group_change_rejected",
+            "group_change_uncertain",
+            "group_member_not_found",
+            "group_pin_id_invalid",
+            "group_pin_limit_reached",
+            "group_pin_not_found",
+            "group_pin_rejected",
+            "group_pin_uncertain",
+            "group_pin_unsupported_message",
+            "group_pins_unavailable",
+        ):
+            self.assertIn(code, GROUP_ERRORS)
 
 
 

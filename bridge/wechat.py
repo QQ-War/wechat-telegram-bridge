@@ -999,6 +999,54 @@ class WeChatClient:
                              headers=headers, timeout=_SEND_TIMEOUT)
         return await self._wait_operation(op)
 
+    async def set_contact_description(
+        self, username: str, description: str | None, version: str,
+    ) -> dict:
+        """Set (or, with None, clear) my private description for an ordinary contact (agent-wechat >= 4.15.0)."""
+        op = await self._req("PATCH", self._a(f"contacts/{_id(username)}"),
+                             json={"expectedVersion": version, "description": description},
+                             timeout=_SEND_TIMEOUT)
+        return await self._wait_operation(op)
+
+    async def contact_remark_image(self, username: str) -> tuple[bytes, str, str] | None:
+        """Download a contact's private remark image `(bytes, mime, etag)` or None when unset (>= 4.15.0)."""
+        try:
+            r = await self._req(
+                "GET", self._a(f"contacts/{_id(username)}/remark-image"),
+                raw=True, timeout=_SEND_TIMEOUT,
+            )
+        except WeChatError as e:
+            if e.status == 404 and e.code in ("contact_remark_image_not_set", "not_found", "contact_not_found"):
+                return None
+            raise
+        mime = r.headers.get("content-type", "image/jpeg").split(";")[0].strip().lower()
+        if not mime.startswith("image/") or not r.content:
+            return None
+        etag = (r.headers.get("etag") or "").strip().strip('"')
+        return r.content, mime, etag
+
+    async def upload_contact_remark_image(
+        self, username: str, data: bytes, *, content_type: str = "image/jpeg",
+    ) -> dict:
+        """Set or replace a contact's private remark image (`admin` scope, >= 4.15.0)."""
+        res = await self._req(
+            "PUT",
+            self._a(f"contacts/{_id(username)}/remark-image"),
+            content=data,
+            headers={"Content-Type": content_type},
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def delete_contact_remark_image(self, username: str) -> dict:
+        """Remove a contact's private remark image (`admin` scope, >= 4.15.0)."""
+        res = await self._req(
+            "DELETE",
+            self._a(f"contacts/{_id(username)}/remark-image"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
     async def set_contact_labels(
         self, username: str, label_ids: list[int], version: str, key: str | None = None,
     ) -> dict:
@@ -1230,6 +1278,65 @@ class WeChatClient:
 
     async def clear_group_announcement(self, room: str, key: str | None = None) -> dict:
         return await self._group_mutation("DELETE", f"groups/{_id(room)}/announcement", key)
+
+    async def add_group_administrator(self, room: str, username: str) -> dict:
+        """Promote a group member to administrator (`admin` scope, owner only, >= 4.15.0)."""
+        res = await self._req(
+            "PUT",
+            self._a(f"groups/{_id(room)}/administrators/{_id(username)}"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def remove_group_administrator(self, room: str, username: str) -> dict:
+        """Demote a group administrator (`admin` scope, owner only, >= 4.15.0)."""
+        res = await self._req(
+            "DELETE",
+            self._a(f"groups/{_id(room)}/administrators/{_id(username)}"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def set_group_join_approval(self, room: str, required: bool) -> dict:
+        """Toggle whether new members require owner/admin approval (`admin` scope, owner only, >= 4.15.0)."""
+        res = await self._req(
+            "PUT",
+            self._a(f"groups/{_id(room)}/join-approval"),
+            json={"required": bool(required)},
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def group_pins(self, room: str) -> list[dict]:
+        """List messages currently pinned at the top of a group (`read` scope, >= 4.15.0)."""
+        data = await self._req("GET", self._a(f"groups/{_id(room)}/pins"), timeout=_SEND_TIMEOUT)
+        if not isinstance(data, dict):
+            return []
+        return [it for it in (data.get("items") or []) if isinstance(it, dict)]
+
+    async def pin_group_message(
+        self, room: str, message_id: str, *, replace_earliest: bool = False,
+    ) -> dict:
+        """Pin a saved message in a group (`admin` scope, >= 4.15.0)."""
+        body: dict[str, Any] = {"messageId": str(message_id)}
+        if replace_earliest:
+            body["replaceEarliest"] = True
+        res = await self._req(
+            "POST",
+            self._a(f"groups/{_id(room)}/pins"),
+            json=body,
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
+    async def unpin_group_message(self, room: str, pin_id: int) -> dict:
+        """Remove a pinned message from a group (`admin` scope, >= 4.15.0)."""
+        res = await self._req(
+            "DELETE",
+            self._a(f"groups/{_id(room)}/pins/{int(pin_id)}"),
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
 
     async def group_qr_code(self, room: str) -> tuple[bytes, str, str]:
         """Fetch a joined group's live invite QR code `(bytes, mime, qr_url)` (agent-wechat >= 4.1.0)."""

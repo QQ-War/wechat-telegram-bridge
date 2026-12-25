@@ -4440,6 +4440,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 await self.on_group_command(
                     chat_id, await self._bot_reply_id(chat_id, msg.id), thread_id,
                     cmd_name, arg.strip(), cmd_msg_id=msg.id,
+                    reply_msg_id=_reply_target(msg), tg_side=tg_side,
                 )
                 return
             if cmd_name in ("/members", "/at"):

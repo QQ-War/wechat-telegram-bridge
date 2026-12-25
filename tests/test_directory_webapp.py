@@ -538,7 +538,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             grp,
             [
-                "info", "moments", "members", "call", "recall", "pat", "card", "jielong",
+                "info", "moments", "members", "call", "recall", "pinmsg", "pat", "card", "jielong",
                 "transfers", "wx", "rename", "avatar", "link", "unlink", "oaforum", "help",
             ],
         )

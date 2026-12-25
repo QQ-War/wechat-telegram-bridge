@@ -672,3 +672,135 @@ class GroupMiniAppTests(unittest.IsolatedAsyncioTestCase):
         finally:
             for _ in acquired:
                 app._avatar_slots.release()
+
+    async def test_group_admins_join_approval_and_pins(self):
+        from bridge.web import load_text
+
+        owner_init = _make_init_data(self.bot_token, 999)
+
+        # 1) As non-owner admin (self=ADMIN, owner=OWNER), cannot manage admins or join approval, CAN manage pins
+        async with self.http.post(f"{self.base}/group/r_42/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            d_adm = await r.json()
+        ticket = d_adm["ticket"]
+        self.assertFalse(d_adm["group"]["isOwner"])
+        self.assertFalse(d_adm["group"]["canManageAdmins"])
+        self.assertFalse(d_adm["group"]["canManageJoinApproval"])
+        self.assertTrue(d_adm["group"]["canViewPins"])
+        self.assertTrue(d_adm["group"]["canManagePins"])
+
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "set_admin", "memberId": ALICE, "isAdmin": True},
+        ) as r:
+            self.assertEqual(r.status, 403)
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "set_join_approval", "required": True},
+        ) as r:
+            self.assertEqual(r.status, 403)
+
+        # 2) As owner: can add/remove admins and toggle join approval
+        self.daemon.groups[ROOM]["ownerId"] = ADMIN
+        self.daemon.groups[ROOM]["administratorIds"] = []
+        self.b.web_app.invalidate_group(ROOM)
+        async with self.http.post(f"{self.base}/group/r_42/data", json={"ticket": ticket}) as r:
+            self.assertEqual(r.status, 200)
+            d_own = await r.json()
+        self.assertTrue(d_own["group"]["isOwner"])
+        self.assertTrue(d_own["group"]["canManageAdmins"])
+        self.assertTrue(d_own["group"]["canManageJoinApproval"])
+        self.assertFalse(d_own["group"]["joinApproval"])
+
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "set_admin", "memberId": ALICE, "isAdmin": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            add_res = await r.json()
+        self.assertTrue(add_res["ok"])
+        self.assertEqual(add_res["group"]["adminCount"], 1)
+        self.assertIn(ALICE, self.daemon.groups[ROOM]["administratorIds"])
+
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "set_admin", "memberId": ALICE, "isAdmin": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            rm_res = await r.json()
+        self.assertEqual(rm_res["group"]["adminCount"], 0)
+        self.assertEqual(self.daemon.groups[ROOM]["administratorIds"], [])
+
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "set_join_approval", "required": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            ja_res = await r.json()
+        self.assertTrue(ja_res["group"]["joinApproval"])
+        self.assertIn("已开启群聊邀请确认", ja_res["message"])
+
+        # 3) Group pins list & unpin + /pins command Mini App button
+        self.daemon.group_pins[ROOM] = [
+            {
+                "id": 7,
+                "messageId": "m7",
+                "messageType": 1,
+                "pinnedById": ADMIN,
+                "senderId": ALICE,
+                "serverId": "7001",
+                "summary": "重要通知[微笑]",
+            }
+        ]
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "list_pins"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            lp = await r.json()
+        self.assertEqual(len(lp["items"]), 1)
+        self.assertEqual(lp["items"][0]["id"], 7)
+        self.assertEqual(lp["items"][0]["senderName"], "小陈")
+        self.assertEqual(lp["items"][0]["pinnedByName"], "我")
+
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "unpin_message", "pinId": 7},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            up = await r.json()
+        self.assertTrue(up["ok"])
+        self.assertEqual(up["items"], [])
+
+        # Old daemon (< 4.15.0) list_pins degrades gracefully with unsupported=True
+        self.daemon.pin_error = (404, "route_not_found")
+        async with self.http.post(
+            f"{self.base}/group/r_42/data",
+            json={"ticket": ticket, "action": "list_pins"},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            uns = await r.json()
+        self.assertTrue(uns.get("unsupported"))
+        self.assertEqual(uns["items"], [])
+        self.daemon.pin_error = None
+
+        # /pins in WebApp mode opens Mini App pins tab
+        await self.b.on_tg_message(tg_event(-700, 912, "/pins"))
+        pins_btn = self.b.bot.sent[-1].kwargs["buttons"][0][0]
+        self.assertEqual(pins_btn.text, "群置顶消息")
+        pins_eid = _btn_url(pins_btn).split("?startapp=g_", 1)[1]
+        self.assertEqual(self.b.web_app._resolve_group_entry(pins_eid), (ROOM, "pins"))
+
+        # WeCom group hides admins, join approval & pins
+        async with self.http.post(f"{self.base}/group/i_88/data", json={"initData": owner_init}) as r:
+            self.assertEqual(r.status, 200)
+            wc_g = (await r.json())["group"]
+        self.assertFalse(wc_g["canManageAdmins"])
+        self.assertFalse(wc_g["canManageJoinApproval"])
+        self.assertFalse(wc_g["canViewPins"])
+
+        # group.html includes new views & keeps CSP invariants
+        html_src = load_text("group.html")
+        for needle in ("群管理员", "群聊邀请确认", "群置顶消息", "set_admin", "set_join_approval", "list_pins", "unpin_message"):
+            self.assertIn(needle, html_src)
+        self.assertNotIn("backdrop-filter", html_src)

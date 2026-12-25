@@ -74,7 +74,7 @@ class GroupsWebMixin:
     def group_link(self, room: str, *, tab: str = "", signed: bool = False) -> str:
         """Mini App link (`?startapp=g_<eid>`) or signed HTTPS URL for a WeChat group."""
         rid = str(room or "").strip()
-        tab_norm = tab if tab in ("members", "qr", "announcement", "invite", "kick") else ""
+        tab_norm = tab if tab in ("members", "qr", "announcement", "invite", "kick", "admins", "pins") else ""
         if not tab_norm and rid.endswith("@im.chatroom"):
             stem = rid[:-len("@im.chatroom")]
             eid = f"i_{stem}" if _GROUP_STEM_SAFE_RE.fullmatch(stem) else ""
@@ -348,11 +348,13 @@ class GroupsWebMixin:
         raw_ann = str(g.get("announcement") or "").strip()
         is_in_group = g.get("isInGroup") is not False
         is_wecom = is_wecom_group_id(room)
+        is_owner = bool(self_id and owner_id and self_id == owner_id)
         not_mgr = self.bridge._not_manager(g)
         is_manager = not bool(not_mgr)
         muted = g.get("muted")
         pinned = g.get("pinned")
         saved = g.get("savedToContacts")
+        join_approval = g.get("joinApproval")
         can_fold = bool(is_in_group and not is_wecom)
 
         return {
@@ -370,8 +372,10 @@ class GroupsWebMixin:
                 "pinned": (pinned if isinstance(pinned, bool) else False) if is_in_group else None,
                 "folded": bool(g.get("folded")) if can_fold else None,
                 "savedToContacts": saved if isinstance(saved, bool) else None,
+                "joinApproval": join_approval if isinstance(join_approval, bool) else None,
                 "isInGroup": is_in_group,
                 "isWecom": is_wecom,
+                "isOwner": is_owner,
                 "isManager": is_manager,
                 "managerHint": not_mgr,
                 "ownerId": owner_id,
@@ -387,12 +391,60 @@ class GroupsWebMixin:
                 "canFold": can_fold,
                 "canInvite": bool(is_in_group),
                 "canKick": bool(is_in_group and is_manager and any(not m["isSelf"] for m in members_out)),
+                "canManageAdmins": bool(is_in_group and not is_wecom and is_owner),
+                "canManageJoinApproval": bool(is_in_group and not is_wecom and is_owner),
+                "canViewPins": bool(is_in_group and not is_wecom),
+                "canManagePins": bool(is_in_group and not is_wecom and is_manager),
                 "canLeave": bool(is_in_group),
                 "qrUrl": f"{self.prefix}/group/{quote(eid)}/qr?ticket={t_q}" if is_in_group else "",
                 "autoRename": bool(self.bridge.cfg.bridge.auto_rename),
             },
             "members": members_out,
         }
+
+    async def _enrich_group_pins(self, room: str, items: list[dict]) -> list[dict]:
+        """Normalize `GroupPin` dicts with resolved sender/pinner display names."""
+        cached = self._group_cache.get(room)
+        members_by_id: dict[str, dict] = {}
+        if cached is not None:
+            _, m_raw, _ = cached[0]
+            for m in m_raw:
+                if isinstance(m, dict):
+                    uid = str(m.get("id") or m.get("username") or "").strip()
+                    if uid:
+                        members_by_id[uid] = m
+
+        names_cache: dict[str, str] = {}
+
+        async def _who(uid: str) -> str:
+            if not uid:
+                return ""
+            if uid not in names_cache:
+                names_cache[uid] = await self.bridge._group_member_name(
+                    room, uid, members_by_id.get(uid),
+                )
+            return names_cache[uid]
+
+        out: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sender_id = str(item.get("senderId") or "").strip()
+            pinned_by_id = str(item.get("pinnedById") or "").strip()
+            sender_name = await _who(sender_id)
+            pinned_by_name = await _who(pinned_by_id)
+            out.append({
+                "id": item.get("id"),
+                "messageId": str(item.get("messageId") or "").strip(),
+                "messageType": item.get("messageType"),
+                "serverId": str(item.get("serverId") or "").strip(),
+                "summary": replace_wx_emojis(str(item.get("summary") or "").strip()),
+                "senderId": sender_id,
+                "senderName": replace_wx_emojis(sender_name),
+                "pinnedById": pinned_by_id,
+                "pinnedByName": replace_wx_emojis(pinned_by_name),
+            })
+        return out
 
     async def _follow_group_title_change(self, room: str) -> None:
         try:
@@ -807,6 +859,170 @@ class GroupsWebMixin:
                 if detail:
                     resp["notice"] = detail
                 return web.json_response(resp, headers={"Cache-Control": "no-store"})
+
+            if action == "set_admin":
+                if is_wecom_group_id(room):
+                    return web.json_response(
+                        {"error": GROUP_ERRORS["ordinary_group_required"]},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                g = await self.bridge.wx.group(room)
+                self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+                owner_id = str(g.get("ownerId") or "").strip()
+                if self_id and owner_id and self_id != owner_id:
+                    return web.json_response(
+                        {"error": "只有群主可以设置群管理员"},
+                        status=403,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                member_id = str(payload.get("memberId") or "").strip()
+                is_admin = payload.get("isAdmin")
+                if (
+                    not member_id
+                    or member_id == self_id
+                    or member_id == owner_id
+                    or is_group_id(member_id)
+                ):
+                    return web.json_response(
+                        {"error": "无效的群成员"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                if not isinstance(is_admin, bool):
+                    return web.json_response(
+                        {"error": "参数无效"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                try:
+                    if is_admin:
+                        await self.bridge.wx.add_group_administrator(room, member_id)
+                    else:
+                        await self.bridge.wx.remove_group_administrator(room, member_id)
+                except WeChatError as e:
+                    if e.status == 405 or (
+                        e.status == 404 and e.code in ("request_failed", "route_not_found")
+                    ):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 版本暂不支持管理群管理员，请升级到 v4.15.0 或更高版本"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    raise
+                self.invalidate_group(room)
+                state = await self._build_group_state(room, eid, ticket, force=True)
+                msg = "已设为群管理员" if is_admin else "已取消群管理员"
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "message": msg, **state},
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if action == "set_join_approval":
+                if is_wecom_group_id(room):
+                    return web.json_response(
+                        {"error": GROUP_ERRORS["ordinary_group_required"]},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                g = await self.bridge.wx.group(room)
+                self_id = str(getattr(self.bridge, "_self_wxid", "") or "").strip()
+                owner_id = str(g.get("ownerId") or "").strip()
+                if self_id and owner_id and self_id != owner_id:
+                    return web.json_response(
+                        {"error": "只有群主可以修改群聊邀请确认"},
+                        status=403,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                required = payload.get("required")
+                if not isinstance(required, bool):
+                    return web.json_response(
+                        {"error": "参数无效"},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                try:
+                    await self.bridge.wx.set_group_join_approval(room, required)
+                except WeChatError as e:
+                    if e.status == 405 or (
+                        e.status == 404 and e.code in ("request_failed", "route_not_found")
+                    ):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 版本暂不支持设置群聊邀请确认，请升级到 v4.15.0 或更高版本"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    raise
+                self.invalidate_group(room)
+                state = await self._build_group_state(room, eid, ticket, force=True)
+                msg = "已开启群聊邀请确认" if required else "已关闭群聊邀请确认"
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "message": msg, **state},
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if action == "list_pins":
+                if is_wecom_group_id(room):
+                    return web.json_response(
+                        {"error": GROUP_ERRORS["ordinary_group_required"]},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                try:
+                    raw_pins = await self.bridge.wx.group_pins(room)
+                except WeChatError as e:
+                    if e.status == 405 or (
+                        e.status == 404 and e.code in ("request_failed", "route_not_found")
+                    ):
+                        return web.json_response(
+                            {"ticket": ticket, "ok": True, "items": [], "unsupported": True},
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    raise
+                items = await self._enrich_group_pins(room, raw_pins)
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "items": items},
+                    headers={"Cache-Control": "no-store"},
+                )
+
+            if action == "unpin_message":
+                if is_wecom_group_id(room):
+                    return web.json_response(
+                        {"error": GROUP_ERRORS["ordinary_group_required"]},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                g = await self.bridge.wx.group(room)
+                if why := self.bridge._not_manager(g):
+                    return web.json_response({"error": why}, status=403, headers={"Cache-Control": "no-store"})
+                pin_id = payload.get("pinId")
+                if not isinstance(pin_id, int) or isinstance(pin_id, bool) or pin_id < 0:
+                    return web.json_response(
+                        {"error": GROUP_ERRORS["group_pin_id_invalid"]},
+                        status=400,
+                        headers={"Cache-Control": "no-store"},
+                    )
+                try:
+                    await self.bridge.wx.unpin_group_message(room, pin_id)
+                except WeChatError as e:
+                    if e.status == 405 or (
+                        e.status == 404 and e.code in ("request_failed", "route_not_found")
+                    ):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 版本暂不支持群置顶消息，请升级到 v4.15.0 或更高版本"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    raise
+                try:
+                    raw_pins = await self.bridge.wx.group_pins(room)
+                except WeChatError:
+                    raw_pins = []
+                items = await self._enrich_group_pins(room, raw_pins)
+                return web.json_response(
+                    {"ticket": ticket, "ok": True, "message": "已移除群置顶", "items": items},
+                    headers={"Cache-Control": "no-store"},
+                )
 
             if action == "leave":
                 op = await self.bridge.wx.leave_group(room, f"grp-leave-{secrets.token_hex(8)}")

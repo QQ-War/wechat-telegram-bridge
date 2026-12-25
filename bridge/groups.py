@@ -27,6 +27,7 @@ log = logging.getLogger("groups")
 GROUP_COMMANDS = (
     "/group", "/groupinfo", "/groupname", "/myname", "/announce", "/groupqr",
     "/invite", "/kick", "/mute", "/unmute", "/pin", "/unpin", "/fold", "/unfold", "/leave",
+    "/pinmsg", "/pins",
 )
 
 GROUP_ERRORS = {
@@ -60,6 +61,17 @@ GROUP_ERRORS = {
     "fold_requires_mute": "需要先开启「消息免打扰」，才能折叠该聊天",
     "thread_folding_unavailable": "当前会话或当前 agent-wechat 版本不支持折叠聊天",
     "wecom_unpin_rejected": "微信已接受折叠，但取消置顶被拒绝；同步完成后聊天仍会处于折叠状态，请稍后刷新确认",
+    # agent-wechat v4.15.0: group administrators, join approval & group pins (#1433, #1403)
+    "group_change_rejected": "微信拒绝了此群管理操作（通常仅群主可操作）",
+    "group_change_uncertain": "群管理操作未收到微信确认，请刷新或重试",
+    "group_member_not_found": "该成员不在当前群聊中",
+    "group_pin_id_invalid": "群置顶 ID 无效",
+    "group_pin_limit_reached": "当前群置顶已达 5 条上限",
+    "group_pin_not_found": "找不到该条群置顶（可能已被取消）",
+    "group_pin_rejected": "微信拒绝了此次群置顶操作（可能没有权限）",
+    "group_pin_uncertain": "群置顶操作未收到微信确认，请重试",
+    "group_pin_unsupported_message": "该消息类型暂不支持置顶到群顶部",
+    "group_pins_unavailable": "暂时无法获取群置顶消息列表，请稍后重试",
 }
 
 PICK_PAGE = 10            # members shown per picker page (two per row)
@@ -163,7 +175,7 @@ class GroupsMixin:
     # --- commands in a bridged chat -------------------------------------------------
     async def on_group_command(
         self, chat_id: int, reply_to: int | None, thread_id: str, cmd: str, arg: str,
-        *, cmd_msg_id: int | None = None,
+        *, cmd_msg_id: int | None = None, reply_msg_id: int | None = None, tg_side: str = "bot",
     ) -> None:
         async def say(text: str, buttons=None) -> None:
             await self.bot.send_message(chat_id, text, parse_mode="html", buttons=buttons, reply_to=reply_to,
@@ -252,6 +264,13 @@ class GroupsMixin:
             elif cmd == "/leave":
                 text, buttons = await self._leave_prompt(thread_id, chat_id=chat_id, cmd_msg=cmd_msg_id)
                 await say(text, buttons)
+            elif cmd == "/pinmsg":
+                await self._cmd_pin_message(
+                    say, chat_id, thread_id, reply_msg_id, tg_side,
+                    say_done=say_done, cmd_msg_id=cmd_msg_id,
+                )
+            elif cmd == "/pins":
+                await self._cmd_pins(say, say_panel, thread_id)
         except WeChatError as e:
             await say(f"⚠️ 操作失败：{_esc(_api_error(e))}")
 
@@ -348,6 +367,9 @@ class GroupsMixin:
         saved = g.get("savedToContacts")
         if saved is not None:
             lines.append("通讯录：" + ("⭐ 已保存到通讯录" if saved else "未保存"))
+        join_approval = g.get("joinApproval")
+        if isinstance(join_approval, bool):
+            lines.append("群聊邀请确认：" + ("🔒 已开启" if join_approval else "未开启"))
         announcement = replace_wx_emojis((g.get("announcement") or "").strip())
         if announcement:
             short = announcement if len(announcement) <= 300 else announcement[:300] + "…"
@@ -383,6 +405,8 @@ class GroupsMixin:
             last = []
             if announcement:
                 last.append(Button.inline("🧹 清空群公告", tok("gp_clear_ask")))
+            if not is_wecom_group_id(room):
+                last.append(Button.inline("📌 群置顶", tok("gp_pins_refresh")))
             last.append(Button.inline("🚪 退出群聊", tok("gp_leave_ask")))
             buttons.append(last)
         return "\n".join(lines), buttons
@@ -438,6 +462,112 @@ class GroupsMixin:
                 else:
                     self.web_app.invalidate_contact(thread_id)
             await self._say_outcome(say, status, detail, str(op.get("id") or ""), what)
+
+    async def _cmd_pin_message(
+        self, say, chat_id: int, room: str, reply_msg_id: int | None, tg_side: str,
+        *, say_done=None, cmd_msg_id: int | None = None,
+    ) -> None:
+        if is_wecom_group_id(room):
+            await say(f"⚠️ {GROUP_ERRORS['ordinary_group_required']}")
+            return
+        if not reply_msg_id:
+            await say("📌 请<b>回复</b>一条群消息再发送 <code>/pinmsg</code>，将其置顶到微信群顶部（最多 5 条）。")
+            return
+        wx_msg_id = await self._resolve_replied_wx_msg_id(chat_id, reply_msg_id, room, tg_side)
+        if not wx_msg_id:
+            await say("⚠️ 找不到这条消息对应的微信记录，无法置顶。")
+            return
+        try:
+            pin = await self.wx.pin_group_message(room, wx_msg_id)
+        except WeChatError as e:
+            if e.code == "group_pin_limit_reached":
+                rep_payload: dict = {"action": "gp_pin_replace", "room": room, "msg_id": wx_msg_id, "chat_id": chat_id}
+                cancel_payload: dict = {"action": "cancel", "chat_id": chat_id, "in_group": True}
+                if cmd_msg_id is not None:
+                    rep_payload["cmd_msg"] = cmd_msg_id
+                    cancel_payload["cmd_msg"] = cmd_msg_id
+                buttons = [[
+                    Button.inline("📌 替换最早置顶", self._make_ui_token(rep_payload)),
+                    Button.inline("❌ 取消", self._make_ui_token(cancel_payload)),
+                ]]
+                await say("📌 当前群置顶已达 5 条上限。是否替换最早的一条置顶消息？", buttons)
+                return
+            if e.status == 405 or (e.status == 404 and e.code in ("request_failed", "route_not_found")):
+                await say("⚠️ 当前 agent-wechat 版本暂不支持群置顶消息，请升级到 v4.15.0 或更高版本。")
+                return
+            await say(f"⚠️ 置顶消息失败：{_esc(_api_error(e))}")
+            return
+        summary = replace_wx_emojis(str((pin or {}).get("summary") or "").strip())
+        short = summary if len(summary) <= 80 else summary[:80] + "…"
+        await (say_done or say)(
+            "📌 已置顶该消息到群顶部" + (f"：{_esc(short)}" if short else "")
+        )
+
+    async def _group_pins_card(self, room: str, *, note: str = "") -> tuple[str, list | None]:
+        try:
+            items = await self.wx.group_pins(room)
+        except WeChatError as e:
+            if e.status == 405 or (e.status == 404 and e.code in ("request_failed", "route_not_found")):
+                return "⚠️ 当前 agent-wechat 版本暂不支持群置顶消息，请升级到 v4.15.0 或更高版本。", None
+            raise
+        g: dict = {}
+        try:
+            g = await self.wx.group(room)
+        except WeChatError:
+            g = {}
+        is_mgr = not bool(self._not_manager(g)) if g else True
+        lines = [f"📌 <b>群置顶消息</b>（{len(items)}/5）"]
+        if not items:
+            lines += ["", "暂无群置顶消息。", "💡 在群里回复消息发送 <code>/pinmsg</code> 即可置顶到群顶部。"]
+        else:
+            lines.append("")
+            for idx, item in enumerate(items, 1):
+                if not isinstance(item, dict):
+                    continue
+                summary = replace_wx_emojis(str(item.get("summary") or "").strip()) or "（无文字摘要）"
+                if len(summary) > 100:
+                    summary = summary[:100] + "…"
+                sender_id = str(item.get("senderId") or "").strip()
+                who = await self._group_member_name(room, sender_id) if sender_id else ""
+                line = f"{idx}. {_esc(summary)}"
+                if who:
+                    line += f"  <i>— {_esc(replace_wx_emojis(who))}</i>"
+                lines.append(line)
+        if note:
+            lines += ["", note]
+
+        buttons: list = []
+        if is_mgr and items:
+            row: list = []
+            for idx, item in enumerate(items, 1):
+                pid = item.get("id") if isinstance(item, dict) else None
+                if isinstance(pid, int) and not isinstance(pid, bool):
+                    row.append(Button.inline(
+                        f"✖️ 移除第 {idx} 条",
+                        self._make_ui_token({"action": "gp_unpin", "room": room, "pin_id": pid}),
+                    ))
+                    if len(row) == 2:
+                        buttons.append(row)
+                        row = []
+            if row:
+                buttons.append(row)
+        buttons.append([
+            Button.inline("🔄 刷新", self._make_ui_token({"action": "gp_pins_refresh", "room": room})),
+            Button.inline("↩️ 群资料", self._make_ui_token({"action": "gp_card", "room": room})),
+        ])
+        return "\n".join(lines), buttons
+
+    async def _cmd_pins(self, say, say_panel, room: str) -> None:
+        if is_wecom_group_id(room):
+            await say(f"⚠️ {GROUP_ERRORS['ordinary_group_required']}")
+            return
+        wa = getattr(self, "web_app", None)
+        if wa is not None:
+            wa.maybe_prewarm_group(room)
+            await say_panel(_GROUP_OPEN_PROMPT, [[Button.url("群置顶消息", wa.group_link(room, tab="pins"))]])
+            return
+        text, buttons = await self._group_pins_card(room)
+        await say(text, buttons)
 
     async def _cmd_rename(self, say, room: str, arg: str, *, say_done=None) -> None:
         name = " ".join(arg.split())
@@ -795,6 +925,9 @@ class GroupsMixin:
             "gp_leave": self._ui_leave,
             "gp_unlink": self._ui_unlink,
             "gp_check": self._ui_check,
+            "gp_pin_replace": self._ui_pin_replace,
+            "gp_unpin": self._ui_unpin,
+            "gp_pins_refresh": self._ui_pins_refresh,
         }.get(action)
         if handler is None:
             await event.answer()
@@ -1089,6 +1222,51 @@ class GroupsMixin:
         )
         if isinstance(cb_chat, int) and cb_chat < 0 and isinstance(cb_mid, int):
             self._schedule_delete_notice(cb_chat, cb_mid, self._cmd_notice_ttl, label="/leave unlink reply")
+
+    async def _ui_pin_replace(self, event, p: dict) -> None:
+        room = str(p.get("room") or "").strip()
+        msg_id = str(p.get("msg_id") or "").strip()
+        if not room or not msg_id:
+            await event.answer("参数无效", alert=True)
+            return
+        await event.answer("正在替换置顶…")
+        pin = await self.wx.pin_group_message(room, msg_id, replace_earliest=True)
+        summary = replace_wx_emojis(str((pin or {}).get("summary") or "").strip())
+        short = summary if len(summary) <= 80 else summary[:80] + "…"
+        cb_chat = p.get("chat_id") or getattr(event, "chat_id", None)
+        cb_mid = (
+            getattr(event, "message_id", None)
+            or getattr(event, "msg_id", None)
+            or getattr(getattr(event, "original_update", None), "msg_id", None)
+        )
+        if p.get("cmd_msg") is not None and isinstance(cb_chat, int):
+            await self._delete_cmd_msg(cb_chat, p["cmd_msg"])
+        await self._edit_ui_msg(
+            event,
+            "📌 已替换最早置顶并置顶该消息" + (f"：{_esc(short)}" if short else ""),
+        )
+        if p.get("cmd_msg") is not None and isinstance(cb_chat, int) and isinstance(cb_mid, int):
+            self._schedule_delete_notice(cb_chat, cb_mid, self._cmd_notice_ttl, label="/pinmsg replace reply")
+
+    async def _ui_unpin(self, event, p: dict) -> None:
+        room = str(p.get("room") or "").strip()
+        pin_id = p.get("pin_id")
+        if not room or not isinstance(pin_id, int) or isinstance(pin_id, bool) or pin_id < 0:
+            await event.answer("参数无效", alert=True)
+            return
+        await event.answer("正在移除置顶…")
+        await self.wx.unpin_group_message(room, pin_id)
+        text, buttons = await self._group_pins_card(room, note="✅ 已移除该条群置顶")
+        await self._edit_ui_msg(event, text, buttons)
+
+    async def _ui_pins_refresh(self, event, p: dict) -> None:
+        room = str(p.get("room") or "").strip()
+        if not room:
+            await event.answer("参数无效", alert=True)
+            return
+        await event.answer()
+        text, buttons = await self._group_pins_card(room)
+        await self._edit_ui_msg(event, text, buttons)
 
     async def _ui_check(self, event, p: dict) -> None:
         await event.answer("正在查询…")

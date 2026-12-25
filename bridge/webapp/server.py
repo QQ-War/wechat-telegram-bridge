@@ -268,6 +268,8 @@ class WebApp(
         app.router.add_get(p + "/contact/{eid}", self._contact_page)
         app.router.add_post(p + "/contact/{eid}/data", self._contact_data)
         app.router.add_get(p + "/contact/{eid}/avatar/{uid}", self._contact_avatar)
+        app.router.add_get(p + "/contact/{eid}/remark-image", self._contact_remark_image)
+        app.router.add_post(p + "/contact/{eid}/remark-image", self._contact_set_remark_image)
         app.router.add_get(p + "/group/{eid}", self._group_page)
         app.router.add_post(p + "/group/{eid}/data", self._group_data)
         app.router.add_get(p + "/group/{eid}/avatar/{uid}", self._group_avatar)

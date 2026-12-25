@@ -93,6 +93,11 @@ CONTACT_ERRORS = {
     "profile_busy": "微信资料正在同步写入，请稍后重试",
     "unreadable_contact_records": "部分联系人记录暂时无法解析，可稍后再试",
     "contact_record_unreadable": "部分联系人记录当前版本无法解析",
+    # agent-wechat v4.15.0: contact description & remark image (#1415)
+    "contact_remark_image_not_set": "该联系人尚未设置备注图片",
+    "contact_remark_image_unavailable": "暂时无法获取备注图片，请稍后重试",
+    "contact_remark_image_update_failed": "更新备注图片失败，请稍后重试",
+    "invalid_contact_remark_image": "备注图片格式无效或超过 10 MB 大小限制（仅支持 JPG/PNG/WebP/GIF）",
 }
 
 _CARD_SYSTEM_IDS = {

@@ -33,13 +33,18 @@ class GroupDaemon(FakeDaemon):
         self.qr_url: str = "https://weixin.qq.com/g/demo123"
         self.qr_fetches: list[str] = []
         self.member_lookup: dict[tuple[str, str], dict | None] = {}
+        self.group_pins: dict[str, list[dict]] = {}
+        self.pin_seq: int = 100
+        self.admin_error: tuple[int, str] | None = None
+        self.join_approval_error: tuple[int, str] | None = None
+        self.pin_error: tuple[int, str] | None = None
 
     def add_group(self, gid, name, **extra):
         self.add_thread(gid, name, kind="group")
         self.groups[gid] = {"id": gid, "roomId": gid, "name": name, "displayName": name, "remark": None,
                             "ownerId": "wxid_owner", "administratorIds": [], "muted": False,
                             "savedToContacts": False, "myDisplayName": None, "announcement": None,
-                            "isInGroup": True, **extra}
+                            "joinApproval": False, "isInGroup": True, **extra}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/v1/")
@@ -48,6 +53,88 @@ class GroupDaemon(FakeDaemon):
             return super().handler(request)
         m = request.method
         key = request.headers.get("idempotency-key")
+        # Synchronous v4.15.0 group admin / join-approval / pins endpoints (no Idempotency-Key)
+        if rest[0] == "groups" and len(rest) == 4 and rest[2] == "administrators" and m in ("PUT", "DELETE"):
+            assert key is None, "group administrators must not send Idempotency-Key"
+            if self.admin_error:
+                st, code = self.admin_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            gid, uid = rest[1], rest[3]
+            g = self.groups.get(gid)
+            if g is None:
+                return httpx.Response(404, json={"error": {"code": "not_found"}})
+            admins = list(g.get("administratorIds") or [])
+            if m == "PUT":
+                if uid not in admins:
+                    admins.append(uid)
+            else:
+                admins = [a for a in admins if a != uid]
+            g["administratorIds"] = admins
+            self.mutations.append((m, "/".join(rest), None, key))
+            return httpx.Response(200, json={"administratorIds": admins})
+        if rest[0] == "groups" and len(rest) == 3 and rest[2] == "join-approval" and m == "PUT":
+            assert key is None, "join-approval must not send Idempotency-Key"
+            if self.join_approval_error:
+                st, code = self.join_approval_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            gid = rest[1]
+            g = self.groups.get(gid)
+            if g is None:
+                return httpx.Response(404, json={"error": {"code": "not_found"}})
+            body = json.loads(request.content) if request.content else {}
+            req = bool(body.get("required"))
+            g["joinApproval"] = req
+            self.mutations.append((m, "/".join(rest), body, key))
+            return httpx.Response(200, json={"required": req})
+        if rest[0] == "groups" and len(rest) >= 3 and rest[2] == "pins":
+            gid = rest[1]
+            if self.pin_error:
+                st, code = self.pin_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            pins = self.group_pins.setdefault(gid, [])
+            if len(rest) == 3 and m == "GET":
+                return httpx.Response(200, json={"items": list(pins)})
+            if len(rest) == 3 and m == "POST":
+                assert key is None, "pin message must not send Idempotency-Key"
+                body = json.loads(request.content) if request.content else {}
+                replace = bool(body.get("replaceEarliest"))
+                if len(pins) >= 5 and not replace:
+                    return httpx.Response(409, json={"error": {"code": "group_pin_limit_reached"}})
+                if len(pins) >= 5 and replace:
+                    pins.pop(0)
+                self.pin_seq += 1
+                mid = str(body.get("messageId") or "")
+                msg_obj = next((x for x in self.messages.values() if str(x.get("id")) == mid), None)
+                msg_text = ""
+                if isinstance(msg_obj, dict):
+                    content = msg_obj.get("content")
+                    msg_text = (
+                        msg_obj.get("body")
+                        or (content.get("text") if isinstance(content, dict) else "")
+                        or msg_obj.get("text")
+                        or ""
+                    )
+                pin = {
+                    "id": self.pin_seq,
+                    "messageId": mid,
+                    "messageType": 1,
+                    "pinnedById": "wxid_me",
+                    "senderId": (msg_obj or {}).get("senderId") or (msg_obj or {}).get("sender") or "wxid_bob",
+                    "serverId": str((msg_obj or {}).get("serverId") or self.pin_seq),
+                    "summary": str(msg_text or f"置顶消息 {mid}"),
+                }
+                pins.append(pin)
+                self.mutations.append((m, "/".join(rest), body, key))
+                return httpx.Response(200, json=pin)
+            if len(rest) == 4 and m == "DELETE":
+                assert key is None, "unpin message must not send Idempotency-Key"
+                pid = int(rest[3])
+                hit = next((x for x in pins if x.get("id") == pid), None)
+                if hit is None:
+                    return httpx.Response(404, json={"error": {"code": "group_pin_not_found"}})
+                pins[:] = [x for x in pins if x.get("id") != pid]
+                self.mutations.append((m, "/".join(rest), None, key))
+                return httpx.Response(200, json=hit)
         mutation = (
             (rest[0] == "groups" and m in ("POST", "PATCH", "PUT", "DELETE") and not rest[-1] == "refresh")
             or (rest[0] == "threads" and len(rest) == 3 and rest[2] in ("notifications", "pin", "fold"))
@@ -232,7 +319,7 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("通讯录：未保存", card.text)
         self.assertEqual(self.labels(card.kwargs["buttons"]),
                          ["🔕 开启免打扰", "🔄 从微信刷新", "⭐ 保存到通讯录", "📱 群二维码",
-                          "➕ 邀请成员", "➖ 移出成员", "🧹 清空群公告", "🚪 退出群聊"])
+                          "➕ 邀请成员", "➖ 移出成员", "🧹 清空群公告", "📌 群置顶", "🚪 退出群聊"])
 
         cb = await self.click(card.kwargs["buttons"], "开启免打扰")
         self.assertEqual(self.daemon.mutations[-1][:3], ("PUT", f"threads/{ROOM}/notifications", {"muted": True}))
@@ -839,6 +926,43 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(qr_cmd, self.b.user.deleted)
         await asyncio.sleep(0.05)
         self.assertIn(qr_msg.id, self.b.bot.deleted)
+
+    async def test_group_pinmsg_and_pins_commands(self):
+        self.daemon.groups[ROOM]["ownerId"] = "wxid_me"
+        # Non-reply /pinmsg prompts user to reply
+        r0 = await self.send("/pinmsg")
+        self.assertIn("回复", r0.text)
+
+        # Reply to a bridged message with /pinmsg pins it
+        self.b.store.map_message(self.chat, "user", 301, ROOM, "g1", "1001")
+        self.msg_id += 1
+        await self.b.on_tg_message(tg_event(self.chat, self.msg_id, "/pinmsg", reply_to=301))
+        r1 = self.b.bot.sent[-1]
+        self.assertIn("已置顶该消息到群顶部", r1.text)
+        self.assertEqual(len(self.daemon.group_pins[ROOM]), 1)
+
+        # /pins lists pinned messages and allows unpinning
+        r_pins = await self.send("/pins")
+        self.assertIn("群置顶消息", r_pins.text)
+        self.assertIn("hi", r_pins.text)
+        cb_unpin = await self.click(r_pins.kwargs["buttons"], "移除第 1 条")
+        self.assertIn("已移除该条群置顶", cb_unpin.edits[-1][0])
+        self.assertEqual(self.daemon.group_pins[ROOM], [])
+
+        # At 5 pins limit, /pinmsg offers inline confirm to replace earliest
+        self.daemon.group_pins[ROOM] = [
+            {"id": i, "messageId": f"m{i}", "messageType": 1, "pinnedById": "wxid_me",
+             "senderId": "wxid_bob", "serverId": str(i), "summary": f"旧置顶 {i}"}
+            for i in range(1, 6)
+        ]
+        self.msg_id += 1
+        await self.b.on_tg_message(tg_event(self.chat, self.msg_id, "/pinmsg", reply_to=301))
+        r_lim = self.b.bot.sent[-1]
+        self.assertIn("5 条上限", r_lim.text)
+        cb_rep = await self.click(r_lim.kwargs["buttons"], "替换最早置顶")
+        self.assertIn("已替换最早置顶", cb_rep.edits[-1][0])
+        self.assertEqual(len(self.daemon.group_pins[ROOM]), 5)
+        self.assertEqual(self.daemon.group_pins[ROOM][-1]["messageId"], "g1")
 
 
 if __name__ == "__main__":

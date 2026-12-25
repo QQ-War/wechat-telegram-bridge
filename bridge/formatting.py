@@ -246,6 +246,7 @@ HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
@@ -281,6 +282,7 @@ GROUP_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
@@ -330,6 +332,7 @@ TOPIC_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
@@ -365,6 +368,7 @@ TOPIC_GROUP_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
@@ -411,6 +415,7 @@ WEBAPP_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与同步</b>\n"
@@ -436,6 +441,7 @@ WEBAPP_GROUP_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与同步</b>\n"
@@ -473,6 +479,7 @@ WEBAPP_TOPIC_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与话题群设置</b>\n"
@@ -499,6 +506,7 @@ WEBAPP_TOPIC_GROUP_HELP = (
     "• <code>/card</code>（<code>/sharecard</code>）[关键词 | me] — 发送微信名片\n"
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
+    "• <code>/pinmsg</code> — 回复群消息置顶到微信群顶部（<code>/pins</code> 查看置顶）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
     "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与话题群设置</b>\n"
@@ -645,6 +653,8 @@ GROUP_BOT_COMMANDS = [
     ("members", "查看群成员（点按复制 @名字）"),
     ("group", "微信群资料与管理"),
     ("announce", "发布或清空微信群公告"),
+    ("pinmsg", "回复消息以置顶到微信群顶部"),
+    ("pins", "查看或管理微信群置顶消息"),
     ("groupqr", "获取微信群邀请二维码"),
     ("invite", "邀请好友进微信群"),
     ("kick", "把成员移出微信群"),
@@ -658,6 +668,7 @@ GROUP_BOT_COMMANDS = [
     ("unfold", "取消折叠当前微信会话"),
     ("leave", "退出微信群"),
     ("recall", "回复消息以撤回微信消息"),
+    ("pinmsg", "回复消息以置顶到微信群顶部"),
     ("avatar", "同步微信头像到群头像"),
     ("rename", "同步最新微信名称到群标题"),
     ("link", "绑定或切换当前群对应的微信会话"),
@@ -702,6 +713,8 @@ TOPIC_GROUP_BOT_COMMANDS = [
     ("members", "查看群成员（点按复制 @名字）"),
     ("group", "微信群资料与管理"),
     ("announce", "发布或清空微信群公告"),
+    ("pinmsg", "回复消息以置顶到微信群顶部"),
+    ("pins", "查看或管理微信群置顶消息"),
     ("groupqr", "获取微信群邀请二维码"),
     ("invite", "邀请好友进微信群"),
     ("kick", "把成员移出微信群"),
@@ -715,6 +728,7 @@ TOPIC_GROUP_BOT_COMMANDS = [
     ("unfold", "取消折叠当前微信会话"),
     ("leave", "退出微信群"),
     ("recall", "回复消息以撤回微信消息"),
+    ("pinmsg", "回复消息以置顶到微信群顶部"),
     ("avatar", "同步微信头像到独立群头像"),
     ("rename", "同步最新微信名称到群/话题标题"),
     ("link", "绑定或切换当前群/话题对应的微信会话"),
@@ -761,6 +775,7 @@ WEBAPP_GROUP_BOT_COMMANDS = [
     ("members", "查看群成员（点按复制 @名字）"),
     ("call", "发起微信语音/视频通话或群通话"),
     ("recall", "回复消息以撤回微信消息"),
+    ("pinmsg", "回复消息以置顶到微信群顶部"),
     ("pat", "拍一拍好友或群成员"),
     ("card", "发送微信名片（好友、公众号或本人）"),
     ("jielong", "发起或参与微信群接龙"),
@@ -780,6 +795,7 @@ WEBAPP_TOPIC_GROUP_BOT_COMMANDS = [
     ("members", "查看群成员（点按复制 @名字）"),
     ("call", "发起微信语音/视频通话或群通话"),
     ("recall", "回复消息以撤回微信消息"),
+    ("pinmsg", "回复消息以置顶到微信群顶部"),
     ("pat", "拍一拍好友或群成员"),
     ("card", "发送微信名片（好友、公众号或本人）"),
     ("jielong", "发起或参与微信群接龙"),
@@ -1506,6 +1522,20 @@ MEDIA_REASONS = {
     "voice_transcription_timeout": "微信语音转文字超时，请稍后重试",
     "message_not_found": "找不到对应的微信消息",
     "invalid_location_request": "位置消息参数无效（坐标超范围或地点名称无效）",
+    "contact_remark_image_not_set": "该联系人尚未设置备注图片",
+    "contact_remark_image_unavailable": "暂时无法获取备注图片，请稍后重试",
+    "contact_remark_image_update_failed": "更新备注图片失败，请稍后重试",
+    "invalid_contact_remark_image": "备注图片格式无效或超过 10 MB 大小限制",
+    "group_change_rejected": "微信拒绝了此群管理操作（通常仅群主可操作）",
+    "group_change_uncertain": "群管理操作未收到微信确认，请重试",
+    "group_member_not_found": "该成员不在当前群聊中",
+    "group_pin_id_invalid": "群置顶 ID 无效",
+    "group_pin_limit_reached": "当前群置顶已达 5 条上限",
+    "group_pin_not_found": "找不到该条群置顶",
+    "group_pin_rejected": "微信拒绝了此次群置顶操作",
+    "group_pin_uncertain": "群置顶操作未收到微信确认，请重试",
+    "group_pin_unsupported_message": "该消息类型暂不支持群置顶",
+    "group_pins_unavailable": "暂时无法获取群置顶列表，请稍后重试",
 }
 
 WX_TYPE_NAMES = {

@@ -782,6 +782,65 @@
     white-space: nowrap;
   }
   .row-at-btn:active { opacity: 0.72; }
+  .row-at-btn:disabled { opacity: 0.48; cursor: default; }
+  .row-danger-btn {
+    border: 0;
+    background: var(--danger-soft);
+    color: var(--danger);
+    border-radius: 999px;
+    padding: 5px 11px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+  .row-danger-btn:active { opacity: 0.72; }
+  .row-danger-btn:disabled { opacity: 0.48; cursor: default; }
+  .admin-sec-hd {
+    margin: 14px 4px 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--sub);
+  }
+  .pin-item {
+    position: relative;
+    padding: 13px 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pin-item + .pin-item::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 15px;
+    right: 0;
+    height: 0.5px;
+    background: var(--divider);
+  }
+  .pin-summary {
+    font-size: 14.5px;
+    line-height: 1.5;
+    color: var(--fg);
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .pin-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .pin-meta {
+    font-size: 12px;
+    color: var(--sub);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
   /* Floating bottom selected avatar dock (4A) */
   .picker-dock {
@@ -1265,15 +1324,17 @@
   var qrSeq = 1;
 
   var state = {
-    view: 'main', // 'main' | 'members' | 'invite' | 'kick' | 'qr' | 'announcement'
+    view: 'main', // 'main' | 'members' | 'invite' | 'kick' | 'qr' | 'announcement' | 'admins' | 'pins'
     loading: true,
     error: '',
     busyRefresh: false,
     busyToggle: false,
     busyPickSubmit: false,
+    busyAdminId: '',
     group: null,
     members: [],
     memberQuery: '',
+    adminQuery: '',
     inviteQuery: '',
     inviteLoading: false,
     inviteCandidates: [],
@@ -1283,7 +1344,13 @@
     kickSelected: {}, // uid -> name
     annEditing: false,
     annDraft: '',
-    annBusy: false
+    annBusy: false,
+    pinsLoading: false,
+    pinsLoaded: false,
+    pinsError: '',
+    pinsUnsupported: false,
+    pins: [],
+    busyUnpinId: null
   };
 
   function showToast(msg) {
@@ -1876,6 +1943,88 @@
     }
   }
 
+  async function toggleJoinApproval(nextVal) {
+    if (state.busyToggle || !state.group || !state.group.canManageJoinApproval) return;
+    haptic('light');
+    state.busyToggle = true;
+    render();
+    try {
+      var res = await apiCall({action: 'set_join_approval', required: !!nextVal});
+      applyServerState(res);
+      showToast(res.message || (nextVal ? '已开启群聊邀请确认' : '已关闭群聊邀请确认'));
+    } catch (e) {
+      showToast(e.message || '设置群聊邀请确认失败');
+    } finally {
+      state.busyToggle = false;
+      render();
+    }
+  }
+
+  async function toggleMemberAdmin(member, makeAdmin) {
+    if (!member || !member.id || state.busyAdminId) return;
+    haptic('light');
+    state.busyAdminId = member.id;
+    refreshAdminsHost();
+    try {
+      var res = await apiCall({action: 'set_admin', memberId: member.id, isAdmin: !!makeAdmin});
+      applyServerState(res);
+      showToast(res.message || (makeAdmin ? '已设为群管理员' : '已取消群管理员'));
+    } catch (e) {
+      showToast(e.message || '更新群管理员失败');
+    } finally {
+      state.busyAdminId = '';
+      if (state.view === 'admins') refreshAdminsHost();
+      else render();
+    }
+  }
+
+  async function loadPins() {
+    if (state.pinsLoading) return;
+    state.pinsLoading = true;
+    state.pinsError = '';
+    if (state.view === 'pins') render();
+    try {
+      var res = await apiCall({action: 'list_pins'});
+      state.pins = Array.isArray(res.items) ? res.items : [];
+      state.pinsUnsupported = !!res.unsupported;
+      state.pinsLoaded = true;
+    } catch (e) {
+      state.pinsError = e.message || '获取群置顶消息失败';
+    } finally {
+      state.pinsLoading = false;
+      if (state.view === 'pins') render();
+    }
+  }
+
+  function openAdminsView() {
+    state.view = 'admins';
+    state.adminQuery = '';
+    window.scrollTo(0, 0);
+    render();
+  }
+
+  function openPinsView() {
+    state.view = 'pins';
+    window.scrollTo(0, 0);
+    render();
+    loadPins();
+  }
+
+  function askUnpinMessage(item) {
+    if (!item || typeof item.id !== 'number') return;
+    openConfirmModal({
+      title: '移除群置顶',
+      desc: '确定要把这条消息从群顶部移除吗？消息本身不会被删除。',
+      confirmLabel: '确认移除',
+      onConfirm: async function () {
+        var res = await apiCall({action: 'unpin_message', pinId: item.id});
+        if (Array.isArray(res.items)) state.pins = res.items;
+        else state.pins = state.pins.filter(function (p) { return p.id !== item.id; });
+        showToast(res.message || '已移除群置顶');
+      }
+    });
+  }
+
   async function loadInviteCandidates(query) {
     state.inviteLoading = true;
     refreshInviteHost();
@@ -2200,6 +2349,14 @@
       }, true));
     }
 
+    // 群置顶消息（仅普通群支持）
+    if (g.canViewPins) {
+      var pinsVal = document.createElement('span');
+      pinsVal.className = 'cell-val empty';
+      pinsVal.textContent = '查看';
+      grpInfo.appendChild(makeNavCell('群置顶消息', pinsVal, openPinsView, true));
+    }
+
     // 群备注（仅普通群支持）
     if (g.canEditRemark || g.remark) {
       var remVal = document.createElement('span');
@@ -2227,34 +2384,59 @@
     secInfo.appendChild(grpInfo);
     wrap.appendChild(secInfo);
 
+    function makeSwitchCell(titleText, checked, onToggle) {
+      var row = document.createElement('div');
+      row.className = 'cell';
+      var left = document.createElement('div');
+      left.className = 'cell-left';
+      var t = document.createElement('span');
+      t.className = 'cell-title';
+      t.textContent = titleText;
+      left.appendChild(t);
+      var sw = document.createElement('button');
+      sw.className = 'wx-switch';
+      sw.type = 'button';
+      sw.setAttribute('role', 'switch');
+      sw.setAttribute('aria-label', titleText);
+      sw.setAttribute('aria-checked', checked ? 'true' : 'false');
+      sw.disabled = state.busyToggle;
+      sw.addEventListener('click', function () { onToggle(!checked); });
+      row.appendChild(left);
+      row.appendChild(sw);
+      return row;
+    }
+
+    // 2.5 Group Management Card (仅群主可见：群管理员 / 群聊邀请确认)
+    if (g.canManageAdmins || (g.canManageJoinApproval && g.joinApproval !== null)) {
+      var secMgmt = document.createElement('section');
+      secMgmt.className = 'section';
+      var grpMgmt = document.createElement('div');
+      grpMgmt.className = 'card-group';
+      if (g.canManageAdmins) {
+        var admVal = document.createElement('span');
+        admVal.className = 'cell-val' + (g.adminCount ? '' : ' empty');
+        admVal.textContent = g.adminCount ? (g.adminCount + ' 人') : '未设置';
+        grpMgmt.appendChild(makeNavCell('群管理员', admVal, openAdminsView, true));
+      }
+      if (g.canManageJoinApproval && g.joinApproval !== null) {
+        grpMgmt.appendChild(makeSwitchCell('群聊邀请确认', !!g.joinApproval, toggleJoinApproval));
+      }
+      secMgmt.appendChild(grpMgmt);
+      if (g.canManageJoinApproval && g.joinApproval !== null) {
+        var jaFt = document.createElement('div');
+        jaFt.className = 'section-ft';
+        jaFt.textContent = '开启后，群成员需群主确认才能邀请朋友进群，扫描二维码进群将同时停用。';
+        secMgmt.appendChild(jaFt);
+      }
+      wrap.appendChild(secMgmt);
+    }
+
     // 3. Switches Card (消息免打扰 / 折叠该群聊 / 置顶聊天 / 保存到通讯录)
     if (g.muted !== null || (g.canFold && (g.muted || g.folded)) || (g.isInGroup && g.pinned !== null) || (g.isInGroup && g.savedToContacts !== null)) {
       var secSw = document.createElement('section');
       secSw.className = 'section';
       var grpSw = document.createElement('div');
       grpSw.className = 'card-group';
-
-      function makeSwitchCell(titleText, checked, onToggle) {
-        var row = document.createElement('div');
-        row.className = 'cell';
-        var left = document.createElement('div');
-        left.className = 'cell-left';
-        var t = document.createElement('span');
-        t.className = 'cell-title';
-        t.textContent = titleText;
-        left.appendChild(t);
-        var sw = document.createElement('button');
-        sw.className = 'wx-switch';
-        sw.type = 'button';
-        sw.setAttribute('role', 'switch');
-        sw.setAttribute('aria-label', titleText);
-        sw.setAttribute('aria-checked', checked ? 'true' : 'false');
-        sw.disabled = state.busyToggle;
-        sw.addEventListener('click', function () { onToggle(!checked); });
-        row.appendChild(left);
-        row.appendChild(sw);
-        return row;
-      }
 
       if (g.muted !== null) {
         grpSw.appendChild(makeSwitchCell('消息免打扰', !!g.muted, toggleMute));
@@ -3194,6 +3376,253 @@
     return frag;
   }
 
+  // Group Administrators Sub-view
+  function buildAdminMemberRow(m, isCurrentAdmin) {
+    var row = document.createElement('div');
+    row.className = 'person-row static';
+    row.appendChild(makeAvatarNode(m.avatarUrl, m.nameRendered || m.name, m.id, 'row-av', ''));
+
+    var info = document.createElement('div');
+    info.className = 'row-info';
+    var nl = document.createElement('div');
+    nl.className = 'row-name-line';
+    var nm = document.createElement('span');
+    nm.className = 'row-name';
+    nm.textContent = m.nameRendered || m.name || m.id;
+    nl.appendChild(nm);
+    if (isCurrentAdmin) {
+      var ab = document.createElement('span');
+      ab.className = 'mini-badge admin';
+      ab.textContent = '管理员';
+      nl.appendChild(ab);
+    }
+    info.appendChild(nl);
+    if (m.nickname && m.nickname !== (m.nameRendered || m.name)) {
+      var sub = document.createElement('div');
+      sub.className = 'row-sub';
+      sub.textContent = '昵称：' + m.nickname;
+      info.appendChild(sub);
+    }
+    row.appendChild(info);
+
+    var actBtn = document.createElement('button');
+    actBtn.className = isCurrentAdmin ? 'row-danger-btn' : 'row-at-btn';
+    actBtn.type = 'button';
+    var busyMe = state.busyAdminId === m.id;
+    actBtn.disabled = !!state.busyAdminId;
+    actBtn.textContent = busyMe ? '处理中…' : (isCurrentAdmin ? '取消管理员' : '设为管理员');
+    actBtn.addEventListener('click', function () {
+      toggleMemberAdmin(m, !isCurrentAdmin);
+    });
+    row.appendChild(actBtn);
+    return row;
+  }
+
+  function buildAdminsHost() {
+    var frag = document.createDocumentFragment();
+    var q = state.adminQuery.trim().toLowerCase();
+    var admins = state.members.filter(function (m) {
+      return m.role === 'admin' && !m.isSelf;
+    });
+    var regulars = state.members.filter(function (m) {
+      if (m.role === 'owner' || m.role === 'admin' || m.isSelf) return false;
+      if (!q) return true;
+      return (
+        (m.nameRendered || m.name || '').toLowerCase().indexOf(q) !== -1 ||
+        (m.nickname || '').toLowerCase().indexOf(q) !== -1 ||
+        (m.groupNickname || '').toLowerCase().indexOf(q) !== -1 ||
+        (m.id || '').toLowerCase().indexOf(q) !== -1
+      );
+    });
+
+    var admHd = document.createElement('div');
+    admHd.className = 'admin-sec-hd';
+    admHd.textContent = '当前管理员 (' + admins.length + ')';
+    frag.appendChild(admHd);
+
+    if (admins.length) {
+      var admBox = document.createElement('div');
+      admBox.className = 'person-list';
+      admBox.style.marginTop = '0';
+      admins.forEach(function (m) { admBox.appendChild(buildAdminMemberRow(m, true)); });
+      frag.appendChild(admBox);
+    } else {
+      var admEmpty = document.createElement('div');
+      admEmpty.className = 'list-hint';
+      admEmpty.style.padding = '12px 4px';
+      admEmpty.style.textAlign = 'left';
+      admEmpty.textContent = '暂未设置群管理员';
+      frag.appendChild(admEmpty);
+    }
+
+    var regHd = document.createElement('div');
+    regHd.className = 'admin-sec-hd';
+    regHd.textContent = '可设为管理员的群成员';
+    frag.appendChild(regHd);
+
+    if (regulars.length) {
+      var regBox = document.createElement('div');
+      regBox.className = 'person-list';
+      regBox.style.marginTop = '0';
+      regulars.forEach(function (m) { regBox.appendChild(buildAdminMemberRow(m, false)); });
+      frag.appendChild(regBox);
+    } else {
+      var regEmpty = document.createElement('div');
+      regEmpty.className = 'list-hint';
+      regEmpty.style.padding = '20px 0';
+      regEmpty.textContent = q ? '没有匹配的群成员' : '没有可添加的群成员';
+      frag.appendChild(regEmpty);
+    }
+
+    var note = document.createElement('div');
+    note.className = 'list-hint';
+    note.textContent = '群管理员可协助发布群公告、移出成员与管理群置顶消息（微信上限一般为 3 人）。';
+    frag.appendChild(note);
+    return frag;
+  }
+
+  function refreshAdminsHost() {
+    var host = document.getElementById('adminsListHost');
+    if (host) { host.textContent = ''; host.appendChild(buildAdminsHost()); }
+  }
+
+  function renderAdminsView() {
+    var frag = document.createDocumentFragment();
+    var refBtn = document.createElement('button');
+    refBtn.className = 'ghost-icon-btn' + (state.busyRefresh ? ' spinning' : '');
+    refBtn.type = 'button';
+    refBtn.setAttribute('aria-label', '刷新群资料');
+    refBtn.appendChild(makeRefreshSvg(16));
+    refBtn.addEventListener('click', refreshGroup);
+    frag.appendChild(makeSubbar('群管理员', refBtn, false));
+
+    var body = document.createElement('div');
+    body.className = 'list-body';
+    var sb = document.createElement('div');
+    sb.className = 'search-box';
+    sb.appendChild(makeSearchIcon());
+    var inp = document.createElement('input');
+    inp.className = 'search-input';
+    inp.type = 'search';
+    inp.placeholder = '搜索群成员';
+    inp.value = state.adminQuery;
+    var clr = document.createElement('button');
+    clr.className = 'search-clear';
+    clr.type = 'button';
+    clr.textContent = '×';
+    clr.hidden = !state.adminQuery;
+    clr.addEventListener('click', function () {
+      state.adminQuery = ''; inp.value = ''; clr.hidden = true; refreshAdminsHost(); inp.focus();
+    });
+    inp.addEventListener('input', function () {
+      state.adminQuery = inp.value; clr.hidden = !inp.value; refreshAdminsHost();
+    });
+    sb.appendChild(inp); sb.appendChild(clr);
+    body.appendChild(sb);
+
+    var host = document.createElement('div');
+    host.id = 'adminsListHost';
+    host.appendChild(buildAdminsHost());
+    body.appendChild(host);
+    frag.appendChild(body);
+    return frag;
+  }
+
+  // Group Pinned Messages Sub-view
+  function renderPinsView() {
+    var g = state.group;
+    var frag = document.createDocumentFragment();
+    var refBtn = document.createElement('button');
+    refBtn.className = 'ghost-icon-btn' + (state.pinsLoading ? ' spinning' : '');
+    refBtn.type = 'button';
+    refBtn.setAttribute('aria-label', '刷新群置顶消息');
+    refBtn.appendChild(makeRefreshSvg(16));
+    refBtn.addEventListener('click', loadPins);
+    frag.appendChild(makeSubbar('群置顶消息', refBtn, false));
+
+    var body = document.createElement('div');
+    body.className = 'list-body';
+
+    if (state.pinsLoading && !state.pinsLoaded) {
+      var ld = document.createElement('div');
+      ld.className = 'list-hint';
+      ld.style.padding = '36px 0';
+      ld.textContent = '正在加载群置顶消息…';
+      body.appendChild(ld);
+    } else if (state.pinsUnsupported) {
+      var uns = document.createElement('div');
+      uns.className = 'list-hint';
+      uns.style.padding = '36px 12px';
+      uns.textContent = '当前 agent-wechat 版本暂不支持群置顶消息，请升级到 v4.15.0 或更高版本。';
+      body.appendChild(uns);
+    } else if (state.pinsError) {
+      var errBox = document.createElement('div');
+      errBox.className = 'state-box';
+      errBox.textContent = state.pinsError;
+      var retry = document.createElement('button');
+      retry.className = 'primary-pill-btn';
+      retry.type = 'button';
+      retry.textContent = '重试';
+      retry.addEventListener('click', loadPins);
+      errBox.appendChild(document.createElement('br'));
+      errBox.appendChild(retry);
+      body.appendChild(errBox);
+    } else if (!state.pins.length) {
+      var emptyCard = document.createElement('div');
+      emptyCard.className = 'ann-card';
+      var em = document.createElement('div');
+      em.className = 'ann-empty';
+      em.textContent = '暂无群置顶消息';
+      emptyCard.appendChild(em);
+      body.appendChild(emptyCard);
+      var hint = document.createElement('div');
+      hint.className = 'list-hint';
+      hint.textContent = '在 Telegram 群内回复消息发送 /pinmsg 即可置顶到群顶部（最多 5 条）。';
+      body.appendChild(hint);
+    } else {
+      var card = document.createElement('div');
+      card.className = 'card-group';
+      state.pins.forEach(function (item) {
+        var row = document.createElement('div');
+        row.className = 'pin-item';
+        var sum = document.createElement('div');
+        sum.className = 'pin-summary';
+        sum.textContent = item.summary || '（无文字摘要）';
+        row.appendChild(sum);
+
+        var mRow = document.createElement('div');
+        mRow.className = 'pin-meta-row';
+        var parts = [];
+        if (item.senderName) parts.push('发送者：' + item.senderName);
+        if (item.pinnedByName) parts.push('置顶人：' + item.pinnedByName);
+        var meta = document.createElement('div');
+        meta.className = 'pin-meta';
+        meta.textContent = parts.join(' · ') || ('置顶 #' + item.id);
+        mRow.appendChild(meta);
+
+        if (g.canManagePins) {
+          var unBtn = document.createElement('button');
+          unBtn.className = 'row-danger-btn';
+          unBtn.type = 'button';
+          unBtn.textContent = '移除置顶';
+          unBtn.addEventListener('click', function () { askUnpinMessage(item); });
+          mRow.appendChild(unBtn);
+        }
+        row.appendChild(mRow);
+        card.appendChild(row);
+      });
+      body.appendChild(card);
+
+      var foot = document.createElement('div');
+      foot.className = 'list-hint';
+      foot.textContent = '共 ' + state.pins.length + ' / 5 条置顶 · 在 Telegram 群内回复消息发送 /pinmsg 可新增置顶。';
+      body.appendChild(foot);
+    }
+
+    frag.appendChild(body);
+    return frag;
+  }
+
   function buildGroupSkeleton() {
     var wrap = document.createElement('div');
     wrap.className = 'skel-wrap';
@@ -3254,6 +3683,8 @@
     else if (state.view === 'kick') mainEl.appendChild(renderKickView());
     else if (state.view === 'qr') mainEl.appendChild(renderQrView());
     else if (state.view === 'announcement') mainEl.appendChild(renderAnnouncementView());
+    else if (state.view === 'admins') mainEl.appendChild(renderAdminsView());
+    else if (state.view === 'pins') mainEl.appendChild(renderPinsView());
     else {
       if (backToPrev && !inTg) mainEl.appendChild(makeSubbar('群聊信息', null, true));
       mainEl.appendChild(renderMainView());
@@ -3270,10 +3701,13 @@
       else if (initialTab === 'qr' && state.group && state.group.canShowQr) state.view = 'qr';
       else if (initialTab === 'announcement') state.view = 'announcement';
       else if (initialTab === 'kick' && state.group && state.group.canKick) state.view = 'kick';
+      else if (initialTab === 'admins' && state.group && state.group.canManageAdmins) state.view = 'admins';
+      else if (initialTab === 'pins' && state.group && state.group.canViewPins) state.view = 'pins';
       else state.view = 'main';
       state.loading = false;
       state.error = '';
       render();
+      if (state.view === 'pins') loadPins();
     } else {
       state.loading = true;
       state.error = '';
@@ -3291,9 +3725,17 @@
           openInviteView();
           return;
         } else if (initialTab === 'kick' && state.group && state.group.canKick) state.view = 'kick';
-        else state.view = 'main';
+        else if (initialTab === 'admins' && state.group && state.group.canManageAdmins) state.view = 'admins';
+        else if (initialTab === 'pins' && state.group && state.group.canViewPins) {
+          state.loading = false;
+          openPinsView();
+          return;
+        } else state.view = 'main';
       } else if (initialTab === 'invite' && state.group && state.group.canInvite && state.view === 'main') {
         openInviteView();
+        return;
+      } else if (initialTab === 'pins' && state.group && state.group.canViewPins && state.view === 'main') {
+        openPinsView();
         return;
       }
       state.loading = false;
