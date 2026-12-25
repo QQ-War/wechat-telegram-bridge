@@ -76,6 +76,7 @@ class MomentsDaemon(FakeDaemon):
         likes: list[dict] | None = None,
         comments: list[dict] | None = None,
         liked_by_me: bool = False,
+        pinned: bool = False,
     ) -> dict:
         post = {
             "id": pid,
@@ -90,6 +91,7 @@ class MomentsDaemon(FakeDaemon):
             "likes": likes or [],
             "comments": comments or [],
             "likedByMe": liked_by_me,
+            "pinned": pinned,
         }
         self.posts.append(post)
         self.posts_by_id[pid] = post
@@ -112,6 +114,10 @@ class MomentsDaemon(FakeDaemon):
             author = params.get("author")
             if author:
                 items = [p for p in items if p["author"] == author]
+            if params.get("pinned") == "true":
+                if not author:
+                    return httpx.Response(400, json={"error": {"code": "invalid_moments_request"}})
+                items = [p for p in items if p.get("pinned") is True]
             before = params.get("before")
             if before:
                 ids = [p["id"] for p in items]
@@ -176,6 +182,25 @@ class MomentsDaemon(FakeDaemon):
                            "media": len(media_items), "remoteOutcome": "accepted", "code": None},
             }
             return httpx.Response(202, json={"id": op_id, "kind": "moment_post", "state": "queued"})
+
+        if len(rest) == 2 and rest[0] == "moments" and m == "PATCH":
+            pid = rest[1]
+            assert request.headers.get("idempotency-key") is None, "PATCH moment must not send Idempotency-Key"
+            body = json.loads(request.content) if request.content else {}
+            self.calls.append((m, f"moments/{pid}", body))
+            if self.http_error:
+                st, code = self.http_error
+                return httpx.Response(st, json={"error": {"code": code}})
+            unknown = set(body) - {"pinned"}
+            if unknown or not isinstance(body.get("pinned"), bool):
+                return httpx.Response(400, json={"error": {"code": "invalid_moments_request"}})
+            post = self.posts_by_id.get(pid)
+            if post is None:
+                return httpx.Response(404, json={"error": {"code": "moment_not_found"}})
+            if post.get("author") != "wxid_me":
+                return httpx.Response(403, json={"error": {"code": "moment_not_own"}})
+            post["pinned"] = body["pinned"]
+            return httpx.Response(200, json=dict(post))
 
         if len(rest) == 2 and rest[0] == "moments" and m == "DELETE":
             pid = rest[1]
@@ -2122,6 +2147,75 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
 
         html_src = load_text("moments.html")
         for needle in ("live-badge", "makeLiveBadge", "直播中", "直播已结束", "share.liveStatus"):
+            self.assertIn(needle, html_src)
+        self.assertNotIn("backdrop-filter", html_src)
+        self.assertNotIn(".src !== ", html_src)
+
+    async def test_v415_moment_pinning_album_and_rpc(self):
+        from bridge.web import load_text
+
+        self.daemon.add_post("20001", author="wxid_me", author_name="我", text="最新普通动态", created_at=3000)
+        self.daemon.add_post("20002", author="wxid_me", author_name="我", text="旧的置顶动态", created_at=1000, pinned=True)
+        self.daemon.add_post("20003", author="wxid_alice", author_name="Alice", text="好友置顶", created_at=1500, pinned=True)
+        self.daemon.add_post("20004", author="wxid_alice", author_name="Alice", text="好友最新", created_at=2500)
+
+        init_data = _make_init_data(self.bot_token, 999)
+        data_url = f"{self.base}/moments/feed/data"
+
+        # 1) Album first page places pinned posts first (deduplicated) and sets canPin only on own posts
+        async with self.http.post(data_url, json={"initData": init_data, "author": "wxid_me", "limit": 10}) as r:
+            self.assertEqual(r.status, 200)
+            album_me = await r.json()
+        self.assertEqual([p["id"] for p in album_me["items"]], ["20002", "20001"])
+        self.assertTrue(album_me["items"][0]["pinned"])
+        self.assertTrue(album_me["items"][0]["canPin"])
+        self.assertFalse(album_me["items"][1]["pinned"])
+        self.assertTrue(album_me["items"][1]["canPin"])
+
+        async with self.http.post(data_url, json={"initData": init_data, "author": "wxid_alice", "limit": 10}) as r:
+            self.assertEqual(r.status, 200)
+            album_alice = await r.json()
+        self.assertEqual([p["id"] for p in album_alice["items"]], ["20003", "20004"])
+        self.assertTrue(album_alice["items"][0]["pinned"])
+        self.assertFalse(album_alice["items"][0]["canPin"])
+
+        # 2) RPC set_pin pins & unpins own post via PATCH /moments/{id} (no Idempotency-Key)
+        async with self.http.post(
+            data_url, json={"initData": init_data, "action": "set_pin", "momentId": "20001", "pinned": True},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            pinned_res = await r.json()
+        self.assertTrue(pinned_res["ok"])
+        self.assertTrue(pinned_res["pinned"])
+        self.assertTrue(pinned_res["post"]["pinned"])
+
+        async with self.http.post(
+            data_url, json={"initData": init_data, "action": "set_pin", "momentId": "20001", "pinned": False},
+        ) as r:
+            self.assertEqual(r.status, 200)
+            unpinned_res = await r.json()
+        self.assertTrue(unpinned_res["ok"])
+        self.assertFalse(unpinned_res["pinned"])
+        self.assertFalse(unpinned_res["post"]["pinned"])
+
+        # 3) Invalid boolean rejected with 400
+        async with self.http.post(
+            data_url, json={"initData": init_data, "action": "set_pin", "momentId": "20001", "pinned": "yes"},
+        ) as r:
+            self.assertEqual(r.status, 400)
+
+        # 4) moments.html exposes official-style compact pinned group, apiFetch pinned forwarding, & toggle hooks
+        html_src = load_text("moments.html")
+        for needle in (
+            "album-pinned-group",
+            "album-pin-mosaic",
+            "album-pin-fold-btn",
+            "post-pin-badge",
+            "post-pin-btn",
+            "set_pin",
+            "body.pinned = opts.pinned",
+            "取消置顶",
+        ):
             self.assertIn(needle, html_src)
         self.assertNotIn("backdrop-filter", html_src)
         self.assertNotIn(".src !== ", html_src)

@@ -1209,6 +1209,7 @@ class MomentsWebMixin:
         )
         is_own_post = bool(self_id and author_id == self_id)
         can_delete_post = bool(is_own_post and not deleted)
+        is_pinned = False if deleted else bool(post.get("pinned"))
 
         return {
             "id": pid,
@@ -1225,9 +1226,11 @@ class MomentsWebMixin:
             "likes": [] if deleted else likes_out,
             "comments": [] if deleted else comments_out,
             "likedByMe": False if deleted else liked_by_me,
+            "pinned": is_pinned,
             "deleted": deleted,
             "isOwn": is_own_post,
             "canDelete": can_delete_post,
+            "canPin": can_delete_post,
         }
 
     async def _enrich_notice_for_web(
@@ -1783,6 +1786,44 @@ class MomentsWebMixin:
                     headers={"Cache-Control": "no-store"},
                 )
 
+            if action == "set_pin":
+                if not _MOMENT_ID_RE.fullmatch(moment_id):
+                    return web.json_response(
+                        {"error": "朋友圈动态 ID 无效"}, status=400, headers={"Cache-Control": "no-store"},
+                    )
+                pinned_flag = payload.get("pinned")
+                if not isinstance(pinned_flag, bool):
+                    return web.json_response(
+                        {"error": "置顶状态参数无效"}, status=400, headers={"Cache-Control": "no-store"},
+                    )
+                try:
+                    res = await self.bridge.wx.set_moment_pinned(moment_id, pinned_flag)
+                except WeChatError as e:
+                    if e.status in (404, 405) and e.code in ("request_failed", "method_not_allowed", "route_not_found"):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 版本不支持朋友圈置顶，请升级至 v4.15.0 及以上"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    raise
+                res_post = dict(res) if isinstance(res, dict) else {}
+                res_post.setdefault("id", moment_id)
+                res_post.setdefault("pinned", pinned_flag)
+                enriched = await self._enrich_moment_for_web(
+                    res_post, eid, ticket, seen_uids, seen_pids,
+                )
+                self._note_moments_allowed(eid, seen_uids, seen_pids)
+                return web.json_response(
+                    {
+                        "ticket": ticket,
+                        "ok": True,
+                        "id": str(res_post.get("id") or moment_id),
+                        "pinned": bool(enriched.get("pinned")),
+                        "post": enriched,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
             if action == "delete_post":
                 if not _MOMENT_ID_RE.fullmatch(moment_id):
                     return web.json_response(
@@ -1887,13 +1928,42 @@ class MomentsWebMixin:
                     headers={"Cache-Control": "no-store"},
                 )
 
-            page, profile = await asyncio.gather(
+            async def _fetch_album_pinned() -> list[dict]:
+                if not author or before:
+                    return []
+                try:
+                    p_page = await self.bridge.wx.moments(author=author, pinned=True, limit=20)
+                    return [p for p in (p_page.get("items") or []) if isinstance(p, dict)]
+                except WeChatError:
+                    return []
+
+            page, profile, pinned_raw = await asyncio.gather(
                 self.bridge.wx.moments(
                     author=author or None, before=before, limit=limit, refresh=refresh,
                 ),
                 _build_profile(author or self_id, "朋友圈"),
+                _fetch_album_pinned(),
             )
-            raw_items = page.get("items") or []
+            regular_items = page.get("items") or []
+            if pinned_raw:
+                merged: list[dict] = []
+                seen_ids: set[str] = set()
+                for p in pinned_raw:
+                    pid_s = str(p.get("id") or "")
+                    if not pid_s or pid_s in seen_ids:
+                        continue
+                    seen_ids.add(pid_s)
+                    merged.append({**p, "pinned": True})
+                for p in regular_items:
+                    pid_s = str(p.get("id") or "") if isinstance(p, dict) else ""
+                    if pid_s and pid_s in seen_ids:
+                        continue
+                    if pid_s:
+                        seen_ids.add(pid_s)
+                    merged.append(p)
+                raw_items = merged
+            else:
+                raw_items = regular_items
             name_cache = {}
             items = list(await asyncio.gather(*(
                 self._enrich_moment_for_web(

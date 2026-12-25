@@ -536,6 +536,12 @@
     font-size: 11px;
     flex: 0 0 auto;
   }
+  .fav-star-badge {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    color: #fa9d3b;
+  }
   .fav-date {
     flex: 0 0 auto;
     white-space: nowrap;
@@ -981,6 +987,24 @@
     display: flex;
     gap: 10px;
   }
+  .btn-star {
+    flex: 1 1 auto;
+    border: 0;
+    background: var(--card);
+    color: var(--fg);
+    font-size: 14.5px;
+    font-weight: 500;
+    padding: 12px 14px;
+    border-radius: 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+  .btn-star.is-starred { color: #d98218; }
+  .btn-star:active { background: var(--card-active); }
+  .btn-star:disabled { opacity: 0.55; cursor: default; }
   .btn-danger {
     flex: 1 1 auto;
     border: 0;
@@ -2021,6 +2045,8 @@
     eyes: '<path fill-rule="evenodd" d="M12 17.8c4.034 0 7.686-2.25 9.648-5.8C19.686 8.45 16.034 6.2 12 6.2S4.314 8.45 2.352 12c1.962 3.55 5.614 5.8 9.648 5.8M12 5c4.808 0 8.972 2.848 11 7c-2.028 4.152-6.192 7-11 7s-8.972-2.848-11-7c2.028-4.152 6.192-7 11-7m0 9.8a2.8 2.8 0 1 0 0-5.6a2.8 2.8 0 0 0 0 5.6m0 1.2a4 4 0 1 1 0-8a4 4 0 0 1 0 8"/>',
     pencil: '<path fill-rule="evenodd" d="M14 3v1.2H4.2v15.6h15.6V10H21v10a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm5.86-.254a.5.5 0 0 1 .706 0l.706.705a.5.5 0 0 1 0 .706l-9.51 9.51l-2.317 1.295a.3.3 0 0 1-.406-.41l1.312-2.296z"/>',
     tagFilled: '<path fill-rule="evenodd" d="M3.207 14.207a1 1 0 0 1 0-1.414l9.5-9.5A1 1 0 0 1 13.414 3H20a1 1 0 0 1 1 1v6.586a1 1 0 0 1-.293.707l-9.5 9.5a1 1 0 0 1-1.414 0zM16 10a2 2 0 1 0 0-4a2 2 0 0 0 0 4"/>',
+    star: '<path fill-rule="evenodd" d="m12 2.9l2.68 5.43l5.99.87l-4.33 4.22l1.02 5.96L12 16.56l-5.36 2.82l1.02-5.96L3.33 9.2l5.99-.87zm0 2.7l-1.95 3.95l-4.36.63l3.15 3.07l-.74 4.34L12 15.54l3.9 2.05l-.74-4.34l3.15-3.07l-4.36-.63z"/>',
+    starFilled: '<path d="m12 2.9l2.68 5.43l5.99.87l-4.33 4.22l1.02 5.96L12 16.56l-5.36 2.82l1.02-5.96L3.33 9.2l5.99-.87z"/>',
     delFilled: '<path fill-rule="evenodd" d="m18.412 6.5l-.801 13.617A2 2 0 0 1 15.614 22H8.386a2 2 0 0 1-1.997-1.883L5.59 6.5H3.5v-1A.5.5 0 0 1 4 5h16a.5.5 0 0 1 .5.5v1zM10 2.5h4a.5.5 0 0 1 .5.5v1h-5V3a.5.5 0 0 1 .5-.5M9 9l.5 9H11l-.4-9zm4.5 0l-.5 9h1.5l.5-9z"/>',
     copyFilled: '<path fill-rule="evenodd" d="M13.6 3.299V8c0 .22.18.4.4.4h4.703zM5.996 2h8.002L20 8v13.001a.996.996 0 0 1-.996.999H5.996A1 1 0 0 1 5 21.001V3c0-.554.446-1 .996-1"/>'
   };
@@ -2085,6 +2111,7 @@
   }
 
   var BASE_CATS = [
+    {id: 'starred', label: '星标'},
     {id: 'mini_program', label: '小程序'},
     {id: 'media', label: '图片与视频'},
     {id: 'link', label: '链接'},
@@ -2557,6 +2584,7 @@
     state.items.forEach(function (x) {
       var cid = favCatId(x && x.type);
       if (cid) map[cid] = true;
+      if (x && x.starred === true) map.starred = true;
     });
     state.availableTypes = map;
   }
@@ -2838,6 +2866,13 @@
       }
     }
 
+    if (item.starred === true) {
+      var sb = document.createElement('span');
+      sb.className = 'fav-star-badge';
+      sb.setAttribute('aria-label', '星标收藏');
+      sb.appendChild(makeIconSpan('starFilled', 13));
+      fleft.appendChild(sb);
+    }
     (item.tags || []).slice(0, 2).forEach(function (tg) {
       if (!tg || !tg.name) return;
       var tspan = document.createElement('span');
@@ -2932,6 +2967,9 @@
     if (copyable) {
       addAction('copyFilled', '复制', function () { copyTextToClipboard(copyable); });
     }
+    addAction(item.starred === true ? 'starFilled' : 'star', item.starred === true ? '取消星标' : '标星', function () {
+      onToggleFavStar(item, 'list');
+    });
     addAction('tagFilled', '编辑标签', function () {
       state.savedScroll = window.scrollY;
       openTagEditor([item], 'list');
@@ -3691,6 +3729,13 @@
 
     var acts = document.createElement('div');
     acts.className = 'detail-actions';
+    var starBtn = document.createElement('button');
+    starBtn.type = 'button';
+    starBtn.className = 'btn-star' + (fav.starred === true ? ' is-starred' : '');
+    starBtn.appendChild(makeIconSpan(fav.starred === true ? 'starFilled' : 'star', 17));
+    starBtn.appendChild(document.createTextNode(fav.starred === true ? '取消星标' : '标星收藏'));
+    starBtn.addEventListener('click', function () { onToggleFavStar(fav, 'detail', starBtn); });
+    acts.appendChild(starBtn);
     var delBtn = document.createElement('button');
     delBtn.type = 'button';
     delBtn.className = 'btn-danger';
@@ -5056,6 +5101,46 @@
     modalMask.hidden = false;
   }
 
+  var starBusyIds = {};
+
+  async function onToggleFavStar(item, fromView, btnEl) {
+    if (!item || !item.id || starBusyIds[item.id]) return;
+    var wantStar = item.starred !== true;
+    starBusyIds[item.id] = true;
+    if (btnEl) btnEl.disabled = true;
+    try {
+      var res = await apiCall({action: 'set_starred', favId: item.id, starred: wantStar});
+      var newStarred = typeof res.starred === 'boolean' ? res.starred : wantStar;
+      var updated = res.item || Object.assign({}, item, {starred: newStarred});
+      if (state.detailItem && state.detailItem.id === item.id) {
+        state.detailItem = Object.assign({}, state.detailItem, updated, {starred: newStarred});
+      }
+      if (state.cat === 'starred' && !newStarred) {
+        state.items = state.items.filter(function (x) { return x.id !== item.id; });
+      } else {
+        state.items = state.items.map(function (x) {
+          return x.id === item.id ? Object.assign({}, x, {starred: newStarred}) : x;
+        });
+      }
+      if (newStarred) {
+        state.availableTypes.starred = true;
+      } else if (!state.nextCursor && !state.cat && state.tagId == null && !state.search) {
+        syncAvailableTypesFromItems();
+      }
+      if (fromView === 'detail' && state.view === 'detail') {
+        renderDetailView();
+      } else if (state.view === 'list') {
+        renderListView();
+      }
+      showToast(res.message || (newStarred ? '已标星收藏' : '已取消星标'));
+    } catch (e) {
+      showToast((e && e.message) || (wantStar ? '标星失败' : '取消星标失败'));
+    } finally {
+      delete starBusyIds[item.id];
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
   // --- Data loaders ---
   async function loadList(opts) {
     var isReset = !!(opts && opts.reset);
@@ -5113,6 +5198,7 @@
           scanItems.forEach(function (x) {
             var cid = favCatId(x && x.type);
             if (cid) state.availableTypes[cid] = true;
+            if (x && x.starred === true) state.availableTypes.starred = true;
           });
         }
         state.nextCursor = data.nextCursor || null;

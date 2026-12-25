@@ -1580,6 +1580,16 @@ class WeChatClient:
         )
         return res if isinstance(res, dict) else {}
 
+    async def set_favorite_starred(self, fav_id: int | str, starred: bool) -> dict:
+        """Star or unstar one favorite on WeChat (`admin` scope, synchronous 200, >= 4.15.0)."""
+        res = await self._req(
+            "PATCH",
+            self._a(f"favorites/{_id(str(fav_id))}"),
+            json={"starred": bool(starred)},
+            timeout=_SEND_TIMEOUT,
+        )
+        return res if isinstance(res, dict) else {}
+
     async def delete_favorite(self, fav_id: int | str) -> dict:
         """Delete a favorite on WeChat (`admin` scope, synchronous 200)."""
         res = await self._req("DELETE", self._a(f"favorites/{_id(str(fav_id))}"), timeout=_SEND_TIMEOUT)
@@ -1612,8 +1622,9 @@ class WeChatClient:
         before: str | None = None,
         limit: int = 20,
         refresh: bool = False,
+        pinned: bool = False,
     ) -> dict:
-        """List the Moments feed or one author's album, newest first (`read` scope)."""
+        """List the Moments feed or one author's album (or pinned posts, >= 4.15.0), newest first (`read` scope)."""
         params: dict[str, Any] = {"limit": max(1, min(100, int(limit)))}
         if author:
             params["author"] = author
@@ -1621,6 +1632,8 @@ class WeChatClient:
             params["before"] = before
         if refresh:
             params["refresh"] = "true"
+        if pinned:
+            params["pinned"] = "true"
         data = await self._req("GET", self._a("moments"), params=params, timeout=_SEND_TIMEOUT)
         if not isinstance(data, dict):
             return {"items": [], "next": None, "notice": None}
@@ -1826,6 +1839,16 @@ class WeChatClient:
         """Delete one of this account's own Moments posts (`send` scope, >= 4.3.0, takes no Idempotency-Key)."""
         data = await self._req(
             "DELETE", self._a(f"moments/{_id(str(moment_id))}"), timeout=_SEND_TIMEOUT,
+        )
+        return data if isinstance(data, dict) else {}
+
+    async def set_moment_pinned(self, moment_id: str, pinned: bool) -> dict:
+        """Pin or unpin one of this account's own Moments posts (`send` scope, >= 4.15.0, takes no Idempotency-Key)."""
+        data = await self._req(
+            "PATCH",
+            self._a(f"moments/{_id(str(moment_id))}"),
+            json={"pinned": bool(pinned)},
+            timeout=_SEND_TIMEOUT,
         )
         return data if isinstance(data, dict) else {}
 

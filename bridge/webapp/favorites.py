@@ -58,6 +58,7 @@ _FAV_ENTRY_RE = re.compile(r"^[A-Za-z0-9_-]{1,60}$")
 _FAV_TYPE_RE = re.compile(r"^[a-z_]{1,24}$")
 _FAV_DATA_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 _FAV_CAT_ORDER = (
+    "starred",
     "mini_program",
     "media",
     "link",
@@ -740,6 +741,7 @@ class FavoritesWebMixin:
             "dateText": _format_fav_cn_date(ts),
             "fullDateText": _format_fav_cn_date(item.get("createdAt") or ts, include_time=True),
             "tags": tags,
+            "starred": item.get("starred") if isinstance(item.get("starred"), bool) else None,
             "status": str(item.get("status") or "complete"),
             "fileExt": file_ext,
             "thumbUrl": thumb_url,
@@ -1239,6 +1241,50 @@ class FavoritesWebMixin:
                     headers={"Cache-Control": "no-store"},
                 )
 
+            if action == "set_starred":
+                try:
+                    fid = int(payload.get("favId"))
+                except (TypeError, ValueError):
+                    return web.json_response({"error": "收藏 ID 无效"}, status=400, headers={"Cache-Control": "no-store"})
+                starred_flag = payload.get("starred")
+                if fid <= 0 or not isinstance(starred_flag, bool):
+                    return web.json_response({"error": "星标状态参数无效"}, status=400, headers={"Cache-Control": "no-store"})
+                try:
+                    res = await self.bridge.wx.set_favorite_starred(fid, starred_flag)
+                except WeChatError as e:
+                    if e.status == 400 and e.code in ("invalid_request", "invalid_favorite_tag"):
+                        return web.json_response(
+                            {"error": "当前 agent-wechat 版本不支持收藏标星，请升级至 v4.15.0 及以上"},
+                            status=400,
+                            headers={"Cache-Control": "no-store"},
+                        )
+                    raise
+                new_starred = res["starred"] if isinstance(res.get("starred"), bool) else starred_flag
+                self._fav_avail_types_cache = None
+                try:
+                    fav = dict(await self.bridge.wx.favorite(fid))
+                except WeChatError:
+                    fav = {"id": fid}
+                # Reflect accepted star state immediately (profile sync may follow asynchronously).
+                fav["starred"] = new_starred
+                enriched = await self._enrich_fav_item(
+                    fav,
+                    detail=True,
+                    eid=eid,
+                    ticket=ticket,
+                )
+                enriched["canShareToMoments"] = bool(enriched.get("link") and enriched["link"].get("url"))
+                return web.json_response(
+                    {
+                        "ticket": ticket,
+                        "ok": True,
+                        "starred": new_starred,
+                        "item": enriched,
+                        "message": "已标星收藏" if new_starred else "已取消星标",
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
+
             if action == "edit_tags":
                 try:
                     fid = int(payload.get("favId"))
@@ -1487,6 +1533,9 @@ class FavoritesWebMixin:
             if ftype == "media":
                 page = await self.bridge.wx.favorites(limit=100, cursor=cursor, tag=tag_int)
                 raw_items = [it for it in (page.get("items") or []) if it.get("type") in ("image", "video", "sight")]
+            elif ftype == "starred":
+                page = await self.bridge.wx.favorites(limit=200, cursor=cursor, tag=tag_int)
+                raw_items = [it for it in (page.get("items") or []) if it.get("starred") is True]
             else:
                 page = await self.bridge.wx.favorites(
                     limit=limit, cursor=cursor, tag=tag_int, fav_type=ftype or None,
@@ -1543,6 +1592,8 @@ class FavoritesWebMixin:
                 else:
                     scan_items = scanned_items if scanned_items is not None else raw_items
                     avail_set = {cid for it in scan_items if (cid := _fav_cat_id(it.get("type")))}
+                    if any(it.get("starred") is True for it in scan_items):
+                        avail_set.add("starred")
                     avail_types = [c for c in _FAV_CAT_ORDER if c in avail_set]
                     if not need_scan or scanned_items is not None:
                         self._fav_avail_types_cache = (owner_ident, list(avail_types), time.monotonic())
