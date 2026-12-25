@@ -4996,8 +4996,14 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     @staticmethod
     def _recall_expired_msg(key_prefix: str) -> str:
         if key_prefix == "recall-del":
-            return "已超过微信 2 分钟撤回时限，微信端未撤回（仅从 Telegram 删除）"
-        return "已超过微信 2 分钟撤回时限，无法从微信撤回"
+            return "已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），微信端未撤回（仅从 Telegram 删除）"
+        return "已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），无法从微信撤回"
+
+    @staticmethod
+    def _recall_not_eligible_msg(key_prefix: str) -> str:
+        if key_prefix == "recall-del":
+            return "该类消息或会话不支持微信撤回，微信端未撤回（仅从 Telegram 删除）"
+        return "该类消息或会话不支持微信撤回"
 
     async def _resolve_wx_msg_id(self, chat_id: int, tg_msg: int, thread_id: str, wx_msg: str | None,
                                    wx_server: str | None) -> str | None:
@@ -5044,6 +5050,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             self.tg_recalls.discard(tag)
             if e.code == "recall_window_expired":
                 return False, self._recall_expired_msg(key_prefix)
+            if e.code == "not_eligible":
+                return False, self._recall_not_eligible_msg(key_prefix)
             return False, f"微信拒绝撤回（{e.code}）"
         state = op.get("state")
         if state in ("succeeded", "completed"):
@@ -5054,6 +5062,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             code = err.get("code") if isinstance(err, dict) else None
             if code == "recall_window_expired":
                 return False, self._recall_expired_msg(key_prefix)
+            if code == "not_eligible":
+                return False, self._recall_not_eligible_msg(key_prefix)
             return False, f"微信撤回失败（{code or state}）"
         if state == "needs_review":
             return False, "撤回结果未确认（needs_review），请在手机微信确认"

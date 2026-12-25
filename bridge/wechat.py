@@ -1976,7 +1976,7 @@ class WeChatClient:
 
     async def mark_read(self, thread_id: str) -> None:
         t = await self.thread(thread_id)
-        if t.get("unreadCount"):
+        if t.get("unreadCount") or t.get("markedUnread") or t.get("badgeCount"):
             await self._req("POST", self._a(f"threads/{_id(thread_id)}/read-state"),
                             json={"expectedVersion": t["readStateVersion"]})
 

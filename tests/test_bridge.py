@@ -197,6 +197,29 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.b.bot.sent), n_sent, "echo of our own send must not be forwarded")
         self.assertEqual(self.b.store.wx_for_tg(chat, 9001), ("echo", "902"))
 
+    async def test_mark_read_clears_marked_unread_and_badge_count(self):
+        # agent-wechat v4.15.0 (#1410): manually marked-unread chats can have unreadCount == 0
+        # while markedUnread == True and/or badgeCount > 0.
+        self.daemon.add_thread("wxid_clean", "Clean")
+        self.daemon.threads["wxid_clean"]["unreadCount"] = 0
+        await self.b.wx.mark_read("wxid_clean")
+        self.assertEqual(self.daemon.marked_read, [])
+
+        self.daemon.threads["wxid_clean"]["markedUnread"] = False
+        self.daemon.threads["wxid_clean"]["badgeCount"] = 0
+        await self.b.wx.mark_read("wxid_clean")
+        self.assertEqual(self.daemon.marked_read, [])
+
+        self.daemon.add_thread("wxid_marked", "Marked")
+        self.daemon.threads["wxid_marked"].update({"unreadCount": 0, "markedUnread": True, "badgeCount": 1})
+        await self.b.wx.mark_read("wxid_marked")
+        self.assertEqual(self.daemon.marked_read, ["wxid_marked"])
+
+        self.daemon.add_thread("wxid_badge", "Badge")
+        self.daemon.threads["wxid_badge"].update({"unreadCount": 0, "markedUnread": False, "badgeCount": 2})
+        await self.b.wx.mark_read("wxid_badge")
+        self.assertEqual(self.daemon.marked_read, ["wxid_marked", "wxid_badge"])
+
     async def test_wechat_quote_of_tg_sent_messages_basic_group(self):
         self.daemon.add_thread("wxid_bob", "Bob")
         self.daemon.add_message("m0", "wxid_bob", "hi", server="700")
@@ -1421,19 +1444,34 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.daemon.recall_error = (409, "recall_window_expired")
         deleted_before = list(self.b.user.deleted)
         await self.b.on_tg_message(tg_event(chat, 21, "/recall", reply_to=20))
-        self.assertIn("已超过微信 2 分钟撤回时限，无法从微信撤回", self.b.bot.sent[-1].text)
+        self.assertIn("已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），无法从微信撤回", self.b.bot.sent[-1].text)
         self.assertEqual(self.b.user.deleted, deleted_before)
         await self.b.on_tg_delete(SimpleNamespace(chat_id=chat, deleted_ids=[20]))
         err_msg = self.b.bot.sent[-1]
-        self.assertIn("已超过微信 2 分钟撤回时限，微信端未撤回（仅从 Telegram 删除）", err_msg.text)
+        self.assertIn("已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），微信端未撤回（仅从 Telegram 删除）", err_msg.text)
         await asyncio.sleep(0.05)
         self.assertNotIn(err_msg.id, self.b.bot.deleted)
 
-        # Async operation recall_window_expired and unconfirmed states must NOT report success or delete messages
+        # Ineligible recall (v4.15.0 #1412: calls, transfers, red packets, OA/filehelper) reports friendly message
+        self.daemon.recall_error = (409, "not_eligible")
+        await self.b.on_tg_message(tg_event(chat, 27, "/recall", reply_to=20))
+        self.assertIn("该类消息或会话不支持微信撤回", self.b.bot.sent[-1].text)
+        self.assertNotIn("not_eligible", self.b.bot.sent[-1].text)
+        self.assertEqual(self.b.user.deleted, deleted_before)
+        await self.b.on_tg_delete(SimpleNamespace(chat_id=chat, deleted_ids=[20]))
+        self.assertIn("该类消息或会话不支持微信撤回，微信端未撤回（仅从 Telegram 删除）", self.b.bot.sent[-1].text)
+
+        # Async operation recall_window_expired / not_eligible / unconfirmed states must NOT report success or delete messages
         self.daemon.recall_error = None
         self.daemon.recall_op = {"id": "rcop", "state": "failed", "error": {"code": "recall_window_expired"}}
         await self.b.on_tg_message(tg_event(chat, 24, "/recall", reply_to=22))
-        self.assertIn("已超过微信 2 分钟撤回时限，无法从微信撤回", self.b.bot.sent[-1].text)
+        self.assertIn("已超过微信撤回时限（普通消息 2 分钟、文件 3 小时），无法从微信撤回", self.b.bot.sent[-1].text)
+        self.assertEqual(self.b.user.deleted, deleted_before)
+
+        self.daemon.recall_op = {"id": "rcop", "state": "failed", "error": {"code": "not_eligible"}}
+        await self.b.on_tg_message(tg_event(chat, 28, "/recall", reply_to=22))
+        self.assertIn("该类消息或会话不支持微信撤回", self.b.bot.sent[-1].text)
+        self.assertNotIn("not_eligible", self.b.bot.sent[-1].text)
         self.assertEqual(self.b.user.deleted, deleted_before)
 
         self.daemon.recall_op = {"id": "rcop", "state": "running"}

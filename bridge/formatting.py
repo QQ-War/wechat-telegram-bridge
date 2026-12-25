@@ -246,7 +246,7 @@ HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
     "• <code>/group</code> — 群资料与管理面板（免打扰、二维码、邀人/踢人、退群等）\n"
     "• <code>/announce</code> 内容 — 发布或清空群公告（<code>-</code> 清空，仅群主/管理员）\n"
@@ -281,7 +281,7 @@ GROUP_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
     "• <code>/group</code> — 群资料与管理（免打扰、二维码、邀人/踢人、退群等）\n"
     "• <code>/announce</code> 内容 — 发布或清空群公告（<code>-</code> 清空，仅群主/管理员）\n"
@@ -330,7 +330,7 @@ TOPIC_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
     "• <code>/group</code> — 群资料与管理面板（免打扰、二维码、邀人/踢人、退群等）\n"
     "• <code>/announce</code> 内容 — 发布或清空群公告（<code>-</code> 清空，仅群主/管理员）\n"
@@ -365,7 +365,7 @@ TOPIC_GROUP_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>微信群与会话设置</b>\n"
     "• <code>/group</code> — 群资料与管理（免打扰、二维码、邀人/踢人、退群等）\n"
     "• <code>/announce</code> 内容 — 发布或清空群公告（<code>-</code> 清空，仅群主/管理员）\n"
@@ -411,7 +411,7 @@ WEBAPP_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与同步</b>\n"
     "• <code>/rename</code>（<code>/title</code>）· <code>/avatar</code> — 同步微信名称 / 头像到群\n"
     "• <code>/link</code> [关键词] · <code>/unlink</code> — 绑定、改绑或解绑会话\n"
@@ -436,7 +436,7 @@ WEBAPP_GROUP_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与同步</b>\n"
     "• <code>/rename</code>（<code>/title</code>）· <code>/avatar</code> — 同步微信名称 / 头像到群\n"
     "• <code>/link</code> [关键词] · <code>/unlink</code> — 改绑或解除当前群与微信的绑定\n"
@@ -473,7 +473,7 @@ WEBAPP_TOPIC_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与话题群设置</b>\n"
     "• <code>/rename</code>（<code>/title</code>）· <code>/avatar</code> — 同步微信名称（独立群支持同步头像）\n"
     "• <code>/link</code> [关键词] · <code>/unlink</code> — 绑定、改绑或解绑（独立群解绑后回到话题群）\n"
@@ -499,7 +499,7 @@ WEBAPP_TOPIC_GROUP_HELP = (
     "• <code>/jielong</code> 标题 | 第一条 — 发起或参与微信群接龙\n"
     "• <code>/fav</code> — 回复消息收藏（或 <code>/fav add 文字</code> 新建）\n"
     "• <code>/transfers</code> [in | out | all] — 查看当前会话待处理转账\n"
-    "• <code>/recall</code> — 回复自己发的消息撤回（2 分钟内）\n\n"
+    "• <code>/recall</code> — 回复自己发的消息撤回（普通消息 2 分钟、文件 3 小时）\n\n"
     "<b>绑定与话题群设置</b>\n"
     "• <code>/rename</code>（<code>/title</code>）— 同步最新微信名称为话题标题\n"
     "• <code>/link</code> [关键词] · <code>/unlink</code> — 绑定、改绑或解绑微信会话\n"
@@ -1494,6 +1494,11 @@ MEDIA_REASONS = {
     "quote_partial_text_ambiguous": "部分引用文本在原消息中出现多次，无法唯一定位",
     "quote_partial_text_not_found": "原消息中未找到该部分引用文本",
     "quote_partial_text_unsupported": "当前被引用消息或回复类型不支持部分文本引用",
+    # agent-wechat v4.15.0: recall eligibility/window, article blocked & idempotency expiry (#1407, #1412, #1426)
+    "recall_window_expired": "已超过微信撤回时限（普通消息 2 分钟、文件 3 小时）",
+    "not_eligible": "该类消息或会话不支持微信撤回",
+    "idempotency_key_expired": "操作幂等键已过期，请重新操作",
+    "article_blocked": "微信拦截了该文章页面，无法打开",
 }
 
 WX_TYPE_NAMES = {

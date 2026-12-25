@@ -2118,6 +2118,18 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("group_qr_code_unavailable", GROUP_ERRORS)
         self.assertNotEqual(group_error("group_qr_code_unavailable"), "group_qr_code_unavailable")
 
+    def test_v415_error_code_translations(self):
+        from bridge.formatting import MEDIA_REASONS
+
+        for code in (
+            "recall_window_expired",
+            "not_eligible",
+            "idempotency_key_expired",
+            "article_blocked",
+        ):
+            self.assertIn(code, MEDIA_REASONS)
+            self.assertNotEqual(MEDIA_REASONS[code], code)
+
 
 
 
