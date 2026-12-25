@@ -4,9 +4,8 @@
 # 环境变量（.env）会覆盖这里的同名设置：TG_API_ID、TG_API_HASH、TG_BOT_TOKEN、TG_PROXY、TG_BOT_API_URL、
 # WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
 # BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、CALL_HEVC_RECEIVE、
-# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_VIDEO_QUALITY、VOIP_DYNAMIC_NAME、VOIP_RESTORE_NAME、ARTICLE_PROXY、CF_ACCOUNT_ID、CF_API_TOKEN、VOICE_STT_MODEL、
-# VOICE_STT_LANGUAGE、VOICE_STT_PROMPT、VOICE_STT_PROXY、EMOJI_TO_WECHAT、MOMENT_NOTIFICATIONS、TYPING_INDICATOR、
-# AUTO_RELOGIN、TG_TRANSFER_WORKERS、TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
+# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_VIDEO_QUALITY、VOIP_DYNAMIC_NAME、VOIP_RESTORE_NAME、ARTICLE_PROXY、EMOJI_TO_WECHAT、
+# MOMENT_NOTIFICATIONS、TYPING_INDICATOR、AUTO_RELOGIN、TG_TRANSFER_WORKERS、TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
 
 [wechat]
 # agent-wechat 守护进程（wx serve）的地址。用本项目的 compose.yaml 部署时不用填
@@ -103,19 +102,6 @@ links_in_app = true
 # 可选：仅用于抓取小红书笔记 / 解析抖音与 B 站短链的独立代理（环境变量 ARTICLE_PROXY），与 [telegram].proxy 相互独立
 # 支持 http://、https://、socks5://、socks5h://；留空则直连
 # article_proxy = ""
-# 可选：微信语音转文字（Cloudflare Workers AI，每天免费 10,000 neurons，按需点击按钮转写）
-# 同时填写 cf_account_id 和 cf_api_token（环境变量 CF_ACCOUNT_ID / CF_API_TOKEN，需 Workers AI: Read 权限）后启用；
-# 启用后每条微信语音消息下方自动附加「📝 转文字」按钮，结果直接写入语音下方说明文字（超 1024 字自动改为回复消息）
-# cf_account_id = ""
-# cf_api_token = ""
-# Workers AI 语音识别模型（环境变量 VOICE_STT_MODEL）
-# voice_stt_model = "@cf/openai/whisper-large-v3-turbo"
-# 可选：固定识别语言（如 "zh" / "en"），留空为自动检测以兼容中英混说（环境变量 VOICE_STT_LANGUAGE）
-# voice_stt_language = ""
-# 可选：转写提示词（默认引导输出规范简体中文与标点，设为空串 "" 可关闭；环境变量 VOICE_STT_PROMPT）
-# voice_stt_prompt = "以下是普通话简体中文语音转写，请使用规范简体中文和标点。"
-# 可选：调用 Cloudflare Workers AI 的独立代理（环境变量 VOICE_STT_PROXY），支持 http://、https://、socks5://、socks5h://；留空直连
-# voice_stt_proxy = ""
 # 把收到的微信好友请求推送到与机器人的私聊，可一键通过（需 agent-wechat >= 2.7.0）
 friend_requests = true
 # 把朋友圈实时互动通知（点赞、评论、回复、@提醒）推送到与机器人的私聊（环境变量 MOMENT_NOTIFICATIONS，需 agent-wechat >= 4.4.0）

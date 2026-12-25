@@ -122,14 +122,6 @@ services:
       CALL_WEB_LISTEN: ${CALL_WEB_LISTEN:-}
       CALL_WEB_APP: ${CALL_WEB_APP:-}
       ARTICLE_PROXY: ${ARTICLE_PROXY:-}
-      # optional: on-demand WeChat voice-to-text button via Cloudflare Workers AI
-      # (default model @cf/openai/whisper-large-v3-turbo; set both CF_ACCOUNT_ID and CF_API_TOKEN).
-      CF_ACCOUNT_ID: ${CF_ACCOUNT_ID:-}
-      CF_API_TOKEN: ${CF_API_TOKEN:-}
-      VOICE_STT_MODEL: ${VOICE_STT_MODEL:-}
-      VOICE_STT_LANGUAGE: ${VOICE_STT_LANGUAGE:-}
-      VOICE_STT_PROMPT: ${VOICE_STT_PROMPT:-}
-      VOICE_STT_PROXY: ${VOICE_STT_PROXY:-}
       EMOJI_TO_WECHAT: ${EMOJI_TO_WECHAT:-}
       MOMENT_NOTIFICATIONS: ${MOMENT_NOTIFICATIONS:-}
       TYPING_INDICATOR: ${TYPING_INDICATOR:-}

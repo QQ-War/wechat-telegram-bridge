@@ -130,7 +130,6 @@ from .moments import MomentsMixin
 from .outbox import OutboxMixin, SessionDeferredError, is_event_queueable, is_transient_tg_error
 from .red_packets import SETTLED_RED_PACKET_STATUSES, RedPacketsMixin
 from .store import Store
-from .stt import CloudflareWhisperClient, STTError
 from .transfers import TransfersMixin
 from .typing import TypingMixin
 from .voip import VoipMixin
@@ -586,16 +585,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             _webapp().WebApp(self, b.web_app_url, b.web_app_listen, b.web_app_name)
             if b.web_app_url else None)
         self._xhs_fetcher = None
-        self.stt: CloudflareWhisperClient | None = (
-            CloudflareWhisperClient(
-                b.cf_account_id,
-                b.cf_api_token,
-                model=b.voice_stt_model,
-                language=b.voice_stt_language,
-                prompt=b.voice_stt_prompt,
-                proxy=b.voice_stt_proxy,
-            )
-            if b.voice_stt_enabled else None)
         self._transcribing_voices: set[tuple[int, int]] = set()
         self._transfer_busy: set[str] = set()
         self._red_packet_busy: set[str] = set()
@@ -1069,8 +1058,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if self._xhs_fetcher is not None:
             await self._xhs_fetcher.close()
             self._xhs_fetcher = None
-        if self.stt is not None:
-            await self.stt.close()
         if self._calls_sock is not None:
             await self._calls_sock.close()
             self._calls_sock = None
@@ -2554,9 +2541,16 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         while len(self._failed_voice_msgs) > 500:
             self._failed_voice_msgs.pop(next(iter(self._failed_voice_msgs)))
 
-    def _voice_stt_buttons(self) -> list | None:
-        if self.stt is None:
-            return None
+    @staticmethod
+    def _saved_voice_transcript(msg: dict) -> str:
+        tr = msg.get("transcript")
+        if not isinstance(tr, dict):
+            return ""
+        if str(tr.get("status") or "").strip().lower() != "done":
+            return ""
+        return str(tr.get("text") or "").strip()
+
+    def _voice_stt_buttons(self) -> list:
         return [[Button.inline("📝 转文字", b"vtt:run")]]
 
     async def _edit_voice_buttons(self, chat_id: int, msg_id: int, buttons) -> None:
@@ -2572,25 +2566,14 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return await self.bot.edit_caption(chat_id, msg_id, caption_html, parse_mode="html", buttons=buttons)
         return await self.bot.edit_message(chat_id, msg_id, caption_html, parse_mode="html", buttons=buttons)
 
-    async def _download_voice_callback_audio(self, msg) -> bytes | None:
-        if msg is None:
-            return None
-        if hasattr(msg, "download_media"):
-            data = await msg.download_media(bytes)
-            if isinstance(data, (bytes, bytearray)) and data:
-                return bytes(data)
-        if hasattr(self.bot, "download_media"):
-            data = await self.bot.download_media(msg, bytes)
-            if isinstance(data, (bytes, bytearray)) and data:
-                return bytes(data)
-        return None
-
-    async def _send_voice_transcript_reply(self, chat_id: int, msg_id: int, transcript: str) -> None:
+    async def _send_voice_transcript_reply(self, chat_id: int, msg_id: int, transcript: str) -> list:
         reply_html = f"📝 <b>语音转文字：</b>\n{_esc(transcript)}"
+        sent: list = []
         for part in _chunks(reply_html):
-            await self.bot.send_message(
+            sent.append(await self.bot.send_message(
                 chat_id, part, parse_mode="html", reply_to=msg_id, silent=True, link_preview=False,
-            )
+            ))
+        return sent
 
     async def _on_voice_transcribe_callback(self, event, action: str) -> None:
         if event.sender_id != self.owner_id:
@@ -2598,9 +2581,6 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         if action == "busy":
             await event.answer("正在转写中，请稍候…")
-            return
-        if self.stt is None:
-            await event.answer("未配置语音转文字（需设置 CF_ACCOUNT_ID 和 CF_API_TOKEN）", alert=True)
             return
         chat_id = event.chat_id
         msg_id = _callback_msg_id(event)
@@ -2610,6 +2590,16 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         key = (int(chat_id), int(msg_id))
         if key in self._transcribing_voices:
             await event.answer("正在转写中，请稍候…")
+            return
+        entry = self.store.wx_entry_for_tg(chat_id, msg_id, side="bot")
+        if not entry:
+            entry = self.store.wx_entry_for_tg(chat_id, msg_id, side="user")
+        wx_msg_id: str | None = None
+        if entry:
+            wx_thread, wx_msg, wx_server = entry
+            wx_msg_id = await self._resolve_wx_msg_id(chat_id, msg_id, wx_thread, wx_msg, wx_server)
+        if not wx_msg_id:
+            await event.answer("找不到该语音对应的微信消息，无法转文字", alert=True)
             return
         self._transcribing_voices.add(key)
         started = time.monotonic()
@@ -2633,42 +2623,34 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
 
         try:
             await self._edit_voice_buttons(chat_id, msg_id, busy_btn)
-            msg = await event.get_message() if hasattr(event, "get_message") else None
-            if msg is None:
-                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
-                await _notify("无法读取该语音消息，可能已被删除", alert=True)
-                return
             try:
-                audio = await self._download_voice_callback_audio(msg)
-            except BotApiFileTooBigError:
+                res = await self.wx.transcribe_voice(wx_msg_id)
+            except WeChatError as e:
                 await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
-                await _notify("语音文件超过 Bot API 下载限制", alert=True)
+                if e.status == 404 and e.code in ("request_failed", "route_not_found"):
+                    err_text = "当前 agent-wechat 版本不支持原生语音转文字，请升级至 v4.15.0 及以上"
+                else:
+                    err_text = MEDIA_REASONS.get(e.code, f"微信语音转文字失败（{e.code}）")
+                await _notify(f"⚠️ {err_text}", alert=True, fallback_chat=True)
                 return
-            except Exception as e:
-                log.info("Could not download voice audio %s/%s for STT: %s", chat_id, msg_id, e)
+            except httpx.TimeoutException:
                 await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
-                await _notify("下载语音文件失败，请稍后重试", alert=True)
-                return
-            if not audio:
-                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
-                await _notify("无法下载该语音音频", alert=True)
-                return
-            try:
-                transcript = (await self.stt.transcribe(audio)).strip()
-            except STTError as e:
-                await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
-                await _notify(f"⚠️ {e}", alert=True, fallback_chat=True)
+                await _notify("⚠️ 微信语音转文字超时，请稍后重试", alert=True, fallback_chat=True)
                 return
             except Exception:
                 log.exception("Unexpected error during voice transcription for %s/%s", chat_id, msg_id)
                 await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
                 await _notify("⚠️ 语音转文字失败，请稍后重试", alert=True, fallback_chat=True)
                 return
-            if not transcript:
+
+            status = str((res or {}).get("status") or "").strip().lower()
+            transcript = str((res or {}).get("text") or "").strip()
+            if status == "failed" or not transcript:
                 await self._edit_voice_buttons(chat_id, msg_id, ready_btn)
                 await _notify("未识别到有效语音内容")
                 return
 
+            msg = await event.get_message() if hasattr(event, "get_message") else None
             orig_plain = getattr(msg, "message", "") or ""
             orig_entities = getattr(msg, "entities", None)
             orig_html = tghtml.HTML.unparse(orig_plain, orig_entities).rstrip("\n") if orig_plain else ""
@@ -3679,9 +3661,24 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     f = send_media.tg_file()
                     send_size = send_media.size
                     is_voice = t == VOICE and send_media.mime in ("audio/ogg", "audio/opus")
+                    saved_voice_transcript = (
+                        self._saved_voice_transcript(msg)
+                        if (t == VOICE and send_media.mime.startswith("audio/")) else ""
+                    )
+                    deferred_voice_transcript = ""
+                    if saved_voice_transcript:
+                        transcript_block = f"<blockquote>📝 {_esc(saved_voice_transcript)}</blockquote>"
+                        base_cap = caption.rstrip("\n")
+                        cand_cap = f"{base_cap}\n{transcript_block}" if base_cap else transcript_block
+                        plain_cand, _ = tghtml.HTML.parse(cand_cap)
+                        if tghtml.utf16_len(plain_cand) <= TG_VOICE_CAPTION_MAX:
+                            caption = cand_cap
+                        else:
+                            deferred_voice_transcript = saved_voice_transcript
                     voice_buttons = (
                         self._voice_stt_buttons()
-                        if (t == VOICE and send_media.mime.startswith("audio/")) else None
+                        if (t == VOICE and send_media.mime.startswith("audio/") and not saved_voice_transcript)
+                        else None
                     )
                     is_video = (
                         t == VIDEO
@@ -3853,6 +3850,10 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     if first_media is not None:
                         out.append(first_media)
                         cont_reply = getattr(first_media, "id", None) or top
+                        if deferred_voice_transcript and getattr(first_media, "id", None) is not None:
+                            out.extend(await self._send_voice_transcript_reply(
+                                chat_id, first_media.id, deferred_voice_transcript,
+                            ))
                         rest_caps = cap_parts[1:]
                         for idx, extra in enumerate(rest_caps):
                             extra_btns = (

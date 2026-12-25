@@ -187,6 +187,11 @@ class FakeDaemon:
         self.typing_calls: list[tuple[str, dict]] = []
         self.typing_error: tuple[int, str] | None = None
         self.typing_status_override: dict[str, tuple[bool, str]] = {}
+        # native WeChat voice transcription (agent-wechat >= 4.15.0)
+        self.transcript_calls: list[str] = []
+        self.transcript_results: dict[str, dict] = {}
+        self.transcript_default: dict = {"provider": "wechat", "status": "done", "text": "你好，明天见。"}
+        self.transcript_error: tuple[int, str | None] | None = None
 
     def add_thread(self, tid, name, kind="direct"):
         self.threads[tid] = {"id": tid, "accountId": ACC, "peerId": tid, "kind": kind, "displayName": name,
@@ -484,6 +489,21 @@ class FakeDaemon:
             body = json.loads(request.content)
             self.recalls.append((rest[1], body, request.headers["idempotency-key"]))
             return httpx.Response(202, json={"id": "rcop", "state": "queued"})
+        if rest[0] == "messages" and len(rest) == 3 and rest[2] == "transcript" and m == "POST":
+            mid = rest[1]
+            self.transcript_calls.append(mid)
+            if self.transcript_error:
+                st, code = self.transcript_error
+                if code is None:
+                    return httpx.Response(st)
+                return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            msg = self.messages.get(mid)
+            if msg is None:
+                return httpx.Response(404, json={"error": {"code": "message_not_found", "retryable": False}})
+            if msg.get("type") != 34:
+                return httpx.Response(400, json={"error": {"code": "voice_message_required", "retryable": False}})
+            res = dict(self.transcript_results.get(mid, self.transcript_default))
+            return httpx.Response(200, json=res)
         if rest[:2] == ["operations", "rcop"]:
             return httpx.Response(200, json=self.recall_op)
         if rest[0] == "messages" and len(rest) == 5 and rest[2] == "items" and rest[4] == "media" and m == "GET":

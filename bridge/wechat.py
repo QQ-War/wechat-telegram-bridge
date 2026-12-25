@@ -2358,6 +2358,18 @@ class WeChatClient:
             op = await self._wait(op, lambda o: f"operations/{_id(o['id'])}", done, self._recall_timeout)
         return op if isinstance(op, dict) else {}
 
+    async def transcribe_voice(self, message_id: str, *, timeout: float = 90.0) -> dict:
+        """Transcribe a voice message using WeChat's built-in transcription (agent-wechat >= 4.15.0).
+
+        Takes no Idempotency-Key: repeating the request returns the saved transcript without contacting WeChat.
+        """
+        res = await self._req(
+            "POST",
+            self._a(f"messages/{_id(message_id)}/transcript"),
+            timeout=timeout,
+        )
+        return res if isinstance(res, dict) else {}
+
     async def _wait(self, item: dict, path, done: set[str], timeout: float, *,
                     initial_delay: float | None = None, max_delay: float = 2.0) -> dict:
         loop = asyncio.get_running_loop()

@@ -1494,11 +1494,16 @@ MEDIA_REASONS = {
     "quote_partial_text_ambiguous": "部分引用文本在原消息中出现多次，无法唯一定位",
     "quote_partial_text_not_found": "原消息中未找到该部分引用文本",
     "quote_partial_text_unsupported": "当前被引用消息或回复类型不支持部分文本引用",
-    # agent-wechat v4.15.0: recall eligibility/window, article blocked & idempotency expiry (#1407, #1412, #1426)
+    # agent-wechat v4.15.0: recall eligibility/window, article blocked, idempotency expiry & native voice transcription
     "recall_window_expired": "已超过微信撤回时限（普通消息 2 分钟、文件 3 小时）",
     "not_eligible": "该类消息或会话不支持微信撤回",
     "idempotency_key_expired": "操作幂等键已过期，请重新操作",
     "article_blocked": "微信拦截了该文章页面，无法打开",
+    "voice_audio_unavailable": "语音音频暂不可用，无法转文字",
+    "voice_message_required": "该消息不是语音消息，无法转文字",
+    "voice_transcription_failed": "微信语音转文字失败，请稍后重试",
+    "voice_transcription_timeout": "微信语音转文字超时，请稍后重试",
+    "message_not_found": "找不到对应的微信消息",
 }
 
 WX_TYPE_NAMES = {

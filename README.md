@@ -192,7 +192,7 @@ flowchart LR
 | :--- | :--- |
 | **原图、视频、媒体组与大文件** | 双向默认收发原图并原生对齐**多图/多视频合集**（需 `agent-wechat >= 4.8.0`，旧版自动降级逐条收发）：Telegram 相册自动按序批量发送至微信（≥ 3 项合并为一组，支持部分失败一键原组重试与附言引用），微信媒体组自动按序合并为 Telegram 混合图/视频相册（超 10 项自动分批）且保留单条撤回/引用映射；Telegram「作为文件发送」的静态图片（≤ 25 MB）自动按微信原图送达。微信侧超出 `1 MiB` 自动落盘临时文件并支持 HTTP `Range` 断点续传，发完即删不撑爆内存。 |
 | **原生表情包互通** | 微信静态与 WXGF（v0–v5）动图表情自动转为透明通道 Telegram 贴纸（`.webp` / `.webm`）；Telegram 静态/动态贴纸（`.tgs` / `.webm`）与 GIF 自动转为微信原生表情并内置缓存。 |
-| **语音条 & 按需转文字** | 内置 `ffmpeg` 双向转码原生语音条（OGG/Opus）；配置 Cloudflare Workers AI（每日免费 10,000 neurons，默认 `whisper-large-v3-turbo`）后，每条语音下方自动附带「**📝 转文字**」按钮。 |
+| **语音条 & 原生转文字** | 内置 `ffmpeg` 双向转码原生语音条（OGG/Opus）；每条微信语音下方默认附带「**📝 转文字**」按钮，免额外配置直接调用微信原生转文字并复用本地转写缓存（需 `agent-wechat >= 4.15.0`），若微信端已转写则直接展示。 |
 | **聊天交互对齐** | 双向引用回复（支持整条与划词部分文本引用，后者需 `agent-wechat >= 4.14.0`）；群内 `@成员` / `@所有人` 触发真实微信强提醒（收到 `@` 自动加 `🔔@我` 标记）；MTProto 模式下自动将 Telegram「正在输入 / 录制语音」状态同步到微信 1:1 私聊（`TYPING_INDICATOR`，需 `agent-wechat >= 4.8.0`）；原生转发逐条/合并直达；手机端发出的消息静音同步，Telegram 回复自动标已读；`//` 开头仅留 Telegram 内部备注。 |
 | **微信特色消息** | 支持视频号（含视频下载）与直播、各类名片（陌生人名片一键加好友）、仿微信「收款前 / 收款后」原地变暗转账卡片（发出靠右、收入「💰 收款 / ↩️ 退还」二次确认）、仿微信「领取前 / 领取后」原地变暗红包卡片与一键「🧧 拆红包」（金额直接上卡）及红金 Mini App / 纯 Bot 领取详情分页（需 `agent-wechat >= 4.7.0`）、群收款状态卡、群接龙发起与一键参与、拍一拍（含撤回同步）、地理位置原生 Venue 卡片与 `/oaforum` 公众号专用话题群。 |
 
@@ -423,7 +423,6 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | **Mini App 与隧道** | `WEB_APP_URL` | 空 | Mini App 服务的公网 HTTPS 地址（向下兼容旧名 `CALL_WEB_URL`） |
 | | `WEB_APP_NAME` | 空 | `@BotFather` `/newapp` 注册的 Mini App 短名称（兼容 `CALL_WEB_APP`） |
 | | `COMPOSE_PROFILES` / `CF_TUNNEL_TOKEN` | 空 | 设为 `cloudflare` 并填隧道 Token 即自动拉起内置 `cloudflared` |
-| **语音转文字** | `CF_ACCOUNT_ID` / `CF_API_TOKEN` | 空 | 同时填写即启用语音消息下方「📝 转文字」按钮（需 `Workers AI: Read` 权限，免费额度每日 10,000 neurons） |
 | **增强选项** | `TG_OA_FORUM_CHAT` | `0` | 公众号/服务号专用话题群 ID（也可在话题群发 `/oaforum` 指定） |
 | | `TYPING_INDICATOR` | `true` | MTProto 模式下将 Telegram「正在输入 / 录制语音」状态同步到微信 1:1 私聊（需 `agent-wechat >= 4.8.0`，隐私敏感可设为 `false`） |
 | | `MOMENT_NOTIFICATIONS` | `true` | 将朋友圈实时互动通知（点赞、评论、回复、@提醒）推送到机器人私聊（需 `agent-wechat >= 4.4.0`） |
@@ -449,10 +448,6 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `VOIP_DYNAMIC_NAME` | `true` | 呼叫前动态将话务小号显示名称设为当前微信来电人/群名（内置防 FloodWait 限流） |
 | `VOIP_RESTORE_NAME` | `true` | 通话结束后自动将话务小号显示名称恢复为原昵称（若距上次改名不足 20 秒冷却期则空闲后延迟恢复） |
 | `ARTICLE_PROXY` | 空 | 仅用于小红书抓取及抖音/B 站短链解析的独立代理（与 `TG_PROXY` 独立） |
-| `VOICE_STT_MODEL` | `@cf/openai/whisper-large-v3-turbo` | Cloudflare Workers AI 语音转文字模型名 |
-| `VOICE_STT_LANGUAGE` | 空 | 可选固定识别语言（如 `zh`/`en`），留空自动检测兼顾中英混说 |
-| `VOICE_STT_PROMPT` | 简体中文引导词 | Whisper `initial_prompt` 提示词（默认引导规范简体中文与标点） |
-| `VOICE_STT_PROXY` | 空 | 仅用于请求 Cloudflare Workers AI 的独立代理（与 `TG_PROXY` 独立） |
 | `AGENT_WECHAT_VERSION` | `latest` | 上游 `agent-wechat` 镜像版本标签（如固定为 `v4.15.0`） |
 | `AGENT_WECHAT_COMPUTER_NAME` | `ubuntu-desktop` | 自定义上报给微信的已登录设备名称（限 1–100 UTF-8 字节、不能含控制字符，用于登录与会话续期，需 `agent-wechat >= 4.14.0`；改完执行 `docker compose up -d agent-wechat` 生效） |
 
@@ -477,8 +472,6 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `xhs_reader` / `douyin_reader` / `bilibili_reader` | `true` | 是否在 Mini App 内置阅读器 / 官方嵌入播放器中打开对应平台卡片 |
 | `links_in_app` | `true` | 其余网页卡片（含公众号）在 Mini App 内原地打开并附「🔗 原链接」 |
 | `article_proxy` | `""` | 小红书抓取与短链解析独立代理（支持 `http`/`https`/`socks5`/`socks5h`） |
-| `cf_account_id` / `cf_api_token` | `""` | Cloudflare Workers AI 语音转文字凭证 |
-| `voice_stt_model` / `voice_stt_language` / `voice_stt_prompt` / `voice_stt_proxy` | 见上表 | 语音转文字模型、语言、提示词与独立代理 |
 | `friend_requests` | `true` | 是否将新的微信好友请求推送到机器人私聊 |
 | `moment_notifications` | `true` | 是否将朋友圈实时互动通知推送到机器人私聊（环境变量 `MOMENT_NOTIFICATIONS`，需 `agent-wechat >= 4.4.0`） |
 | `typing_indicator` | `true` | 是否在 MTProto 模式下将输入/录制语音状态同步到微信 1:1 私聊（环境变量 `TYPING_INDICATOR`，需 `agent-wechat >= 4.8.0`） |
@@ -587,7 +580,6 @@ python -m unittest discover -s tests -v   # 运行离线单元测试套件
 │   ├── transfers.py       # 待处理微信转账列表与二次确认收款/退还
 │   ├── stickers.py        # 贴纸与微信原生表情（含 WXGF v0–v5 动图）双向转换
 │   ├── emojis.py          # 微信小黄脸（简/繁/英/斜杠/PUA）与 Unicode Emoji 互转
-│   ├── stt.py             # Cloudflare Workers AI 微信语音转文字客户端
 │   ├── article.py         # Mini App 阅读器公共会话、缓存与跳转渲染
 │   ├── xhs.py / douyin.py / bilibili.py / embed.py  # 各平台预抓与嵌入播放器
 │   ├── formatting.py      # 正文格式化、帮助文案、命令菜单与 @提及解析

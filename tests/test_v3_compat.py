@@ -2126,6 +2126,11 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
             "not_eligible",
             "idempotency_key_expired",
             "article_blocked",
+            "voice_audio_unavailable",
+            "voice_message_required",
+            "voice_transcription_failed",
+            "voice_transcription_timeout",
+            "message_not_found",
         ):
             self.assertIn(code, MEDIA_REASONS)
             self.assertNotEqual(MEDIA_REASONS[code], code)

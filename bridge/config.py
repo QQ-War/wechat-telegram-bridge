@@ -1,11 +1,14 @@
 """Settings: environment variables (.env in Docker) plus an optional config.toml for advanced options."""
 from __future__ import annotations
 
+import logging
 import math
 import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -127,13 +130,6 @@ class BridgeConfig:
     # Optional proxy used only for reader fetches (Xiaohongshu notes, Douyin / Bilibili short links); independent of
     # telegram.proxy.
     article_proxy: str = ""
-    # Optional on-demand voice-to-text transcription via Cloudflare Workers AI (both account_id and api_token needed).
-    cf_account_id: str = ""
-    cf_api_token: str = ""
-    voice_stt_model: str = "@cf/openai/whisper-large-v3-turbo"
-    voice_stt_language: str = ""  # empty = auto-detect (supports mixed Chinese/English)
-    voice_stt_prompt: str = "以下是普通话简体中文语音转写，请使用规范简体中文和标点。"
-    voice_stt_proxy: str = ""  # optional independent proxy for Cloudflare Workers AI; empty = direct
     friend_requests: bool = True  # push incoming WeChat friend requests to the bot chat
     moment_notifications: bool = True  # push real-time Moments likes/comments/replies/mentions (agent-wechat >= 4.4.0)
     group_system_notices: bool = True  # send silent Telegram notices on group member join/leave/rename (group.updated)
@@ -267,20 +263,6 @@ class BridgeConfig:
                 f"[bridge] article_proxy must start with http://, https://, socks5:// or socks5h://, "
                 f"not {self.article_proxy!r}"
             )
-        self.cf_account_id = str(self.cf_account_id or "").strip()
-        if self.cf_account_id and ("/" in self.cf_account_id or any(c.isspace() for c in self.cf_account_id)):
-            raise ValueError(f"[bridge] cf_account_id must not contain '/' or whitespace, not {self.cf_account_id!r}")
-        self.cf_api_token = str(self.cf_api_token or "").strip()
-        self.voice_stt_model = str(self.voice_stt_model or "").strip() or "@cf/openai/whisper-large-v3-turbo"
-        self.voice_stt_language = str(self.voice_stt_language or "").strip()
-        self.voice_stt_prompt = str(self.voice_stt_prompt or "").strip()
-        self.voice_stt_proxy = str(self.voice_stt_proxy or "").strip()
-        if self.voice_stt_proxy and not self.voice_stt_proxy.lower().startswith(
-                ("http://", "https://", "socks5://", "socks5h://")):
-            raise ValueError(
-                f"[bridge] voice_stt_proxy must start with http://, https://, socks5:// or socks5h://, "
-                f"not {self.voice_stt_proxy!r}"
-            )
         for name in (
             "auto_relogin_delay_min",
             "auto_relogin_delay_max",
@@ -350,10 +332,6 @@ class BridgeConfig:
             raise ValueError(f"[bridge] tg_retry_max_items must be >= 0, not {retry_items!r}")
         self.tg_retry_max_items = retry_items
 
-    @property
-    def voice_stt_enabled(self) -> bool:
-        return bool(self.cf_account_id and self.cf_api_token)
-
 
 @dataclass
 class Config:
@@ -402,12 +380,6 @@ ENV = {
     "VOIP_RESTORE_NAME": ("bridge", "voip_restore_name"),
     "ARTICLE_PROXY": ("bridge", "article_proxy"),
     "XHS_DIRECT_MEDIA": ("bridge", "xhs_direct_media"),
-    "CF_ACCOUNT_ID": ("bridge", "cf_account_id"),
-    "CF_API_TOKEN": ("bridge", "cf_api_token"),
-    "VOICE_STT_MODEL": ("bridge", "voice_stt_model"),
-    "VOICE_STT_LANGUAGE": ("bridge", "voice_stt_language"),
-    "VOICE_STT_PROMPT": ("bridge", "voice_stt_prompt"),
-    "VOICE_STT_PROXY": ("bridge", "voice_stt_proxy"),
     "EMOJI_TO_WECHAT": ("bridge", "emoji_to_wechat"),
     "MOMENT_NOTIFICATIONS": ("bridge", "moment_notifications"),
     "GROUP_SYSTEM_NOTICES": ("bridge", "group_system_notices"),
@@ -437,6 +409,14 @@ _LEGACY_BRIDGE_KEYS = {
     "call_web_listen": "web_app_listen",
     "call_web_app": "web_app_name",
 }
+_DEPRECATED_BRIDGE_KEYS = frozenset({
+    "cf_account_id",
+    "cf_api_token",
+    "voice_stt_model",
+    "voice_stt_language",
+    "voice_stt_prompt",
+    "voice_stt_proxy",
+})
 
 
 def _parse_bool(var: str, value: str) -> bool:
@@ -471,6 +451,15 @@ def load_config(path: str | Path, environ: dict | None = None) -> Config:
                 old_val = braw.pop(old_key)
                 if new_key not in braw or not str(braw.get(new_key) or "").strip():
                     braw[new_key] = old_val
+        ignored = sorted(k for k in _DEPRECATED_BRIDGE_KEYS if k in braw)
+        if ignored:
+            for k in ignored:
+                braw.pop(k, None)
+            log.warning(
+                "Ignoring deprecated Cloudflare STT config keys in [bridge] (%s); "
+                "voice transcription now uses WeChat native transcription.",
+                ", ".join(ignored),
+            )
     for var, (section, key) in ENV.items():
         value = environ.get(var, "").strip()
         if value:
@@ -507,11 +496,5 @@ def load_config(path: str | Path, environ: dict | None = None) -> Config:
         raise ValueError(
             f"Missing settings: {which} (set both TG_API_ID and TG_API_HASH for MTProto, "
             "or leave both empty to run with TG_BOT_TOKEN alone)"
-        )
-    if bool(cfg.bridge.cf_account_id) != bool(cfg.bridge.cf_api_token):
-        which = "CF_API_TOKEN" if cfg.bridge.cf_account_id else "CF_ACCOUNT_ID"
-        raise ValueError(
-            f"Missing settings: {which} (set both CF_ACCOUNT_ID and CF_API_TOKEN to enable voice transcription, "
-            "or leave both empty to disable it)"
         )
     return cfg
