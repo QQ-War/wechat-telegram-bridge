@@ -442,7 +442,7 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 | `TG_FORUM_CHAT` | `0` | `topics` 模式话题群 ID（`-100...`），留空可在群内发 `/forum` 指定 |
 | `BRIDGE_OFFICIAL_ACCOUNTS` | `true` | 是否桥接微信公众号/服务号推送 |
 | `WEB_APP_LISTEN` | `127.0.0.1:8780` | Mini App 网页服务本机监听地址（兼容 `CALL_WEB_LISTEN`） |
-| `CALL_HEVC_RECEIVE` | `false` | 微信视频通话中开放 H.265/HEVC 直通接收（支持 WebCodecs HEVC 解码的非 iOS/Safari 浏览器可免转码直通最高 1080p，降低 VPS CPU 占用） |
+| `CALL_HEVC_RECEIVE` | `false` | 网页版/Mini App 微信视频通话中开放 H.265/HEVC 直通接收（仅作用于网页版 WebCodecs 硬件解码直通，不影响原生 VoIP） |
 | `VOIP_CALLS` | `true` | 是否在已登录 `/voip` 话务小号时启用原生 Telegram P2P VoIP 呼叫 |
 | `VOIP_VIDEO_CODEC` | `h264` | 原生 1v1 / 群视频编码（`h264` 无 `libx264` 时自动回退 `jpeg`；或 `jpeg` / `off`） |
 | `VOIP_VIDEO_QUALITY` | `720p` | 1v1 原生 H.264 视频分辨率档位（`480p` @15fps / `720p` @20fps 默认 / `1080p` @24fps 高清，需 CPU 充裕且 `agent-wechat >= 4.12.1`；群视频遵循微信会议上限自动协商 `640×480` @15fps 并支持 1～4 人自适应宫格同屏） |

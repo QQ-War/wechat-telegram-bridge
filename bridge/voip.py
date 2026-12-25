@@ -1857,11 +1857,10 @@ class VoipMixin:
                     _VOIP_H264_QUALITY_TIERS["720p"],
                 )
             send_codecs = ["h264", "jpeg"]
-            rx_codecs = (
-                ["h265", "h264", "jpeg"]
-                if getattr(self.cfg.bridge, "call_hevc_receive", False)
-                else ["h264", "jpeg"]
-            )
+            # Native VoIP always software-decodes incoming frames into raw I420 for ntgcalls, so keep
+            # CALL_HEVC_RECEIVE isolated to Mini App WebCodecs passthrough and avoid triggering a
+            # lossy H.264 -> libx265(ultrafast) server re-encode when the WeChat peer sends H.264.
+            rx_codecs = ["h264", "jpeg"]
             raw_w = _clamp(hc.get("maxWidth"), 64, 1920, long_cap)
             raw_h = _clamp(hc.get("maxHeight"), 64, 1920, short_cap)
             if raw_w >= raw_h:

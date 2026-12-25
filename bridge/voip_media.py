@@ -119,11 +119,11 @@ def _decode_jpeg_to_i420(payload: bytes, max_w: int, max_h: int) -> tuple[bytes,
         scaled_w = max(2, min(box_w, int(round(src_w * scale / 2.0)) * 2))
         scaled_h = max(2, min(box_h, int(round(src_h * scale / 2.0)) * 2))
         if (scaled_w, scaled_h) != (src_w, src_h):
-            ycbcr = ycbcr.resize((scaled_w, scaled_h), Image.Resampling.BILINEAR)
+            ycbcr = ycbcr.resize((scaled_w, scaled_h), Image.Resampling.LANCZOS)
         y_ch, cb_ch, cr_ch = ycbcr.split()
         half = (scaled_w // 2, scaled_h // 2)
-        u_plane = cb_ch.resize(half, Image.Resampling.BILINEAR).tobytes()
-        v_plane = cr_ch.resize(half, Image.Resampling.BILINEAR).tobytes()
+        u_plane = cb_ch.resize(half, Image.Resampling.LANCZOS).tobytes()
+        v_plane = cr_ch.resize(half, Image.Resampling.LANCZOS).tobytes()
         return y_ch.tobytes() + u_plane + v_plane, scaled_w, scaled_h
 
 
@@ -138,7 +138,7 @@ def _scale_i420_planar(raw: bytes, src_w: int, src_h: int, dst_w: int, dst_h: in
     uv_sz = c_sw * c_sh
     c_dw, c_dh = dst_w // 2, dst_h // 2
     mv = memoryview(raw)
-    filt = Image.Resampling.BILINEAR
+    filt = Image.Resampling.LANCZOS
     y_out = Image.frombuffer("L", (src_w, src_h), mv[:y_sz], "raw", "L", 0, 1).resize((dst_w, dst_h), filt).tobytes()
     u_out = (
         Image.frombuffer("L", (c_sw, c_sh), mv[y_sz : y_sz + uv_sz], "raw", "L", 0, 1)
@@ -202,7 +202,7 @@ def _prepare_i420_tile_planes(
     fit_w = max(2, min(avail_w, int(round(up_w * scale / 2.0)) * 2))
     fit_h = max(2, min(avail_h, int(round(up_h * scale / 2.0)) * 2))
     if (fit_w, fit_h) != (up_w, up_h):
-        filt = Image.Resampling.BILINEAR
+        filt = Image.Resampling.LANCZOS
         half_fit = (fit_w // 2, fit_h // 2)
         y_im = y_im.resize((fit_w, fit_h), filt)
         u_im = u_im.resize(half_fit, filt)
@@ -237,8 +237,8 @@ def composite_i420_grid(
 
     selected = tiles[:VOIP_CONF_MAX_VIDEO_TILES]
     n = len(selected)
-    short_lim = min(640, max(128, min(int(max_width), int(max_height))))
-    long_lim = min(960, max(128, max(int(max_width), int(max_height))))
+    short_lim = min(960, max(128, min(int(max_width), int(max_height))))
+    long_lim = min(1440, max(128, max(int(max_width), int(max_height))))
     canvas_w = max(64, short_lim & ~3)
 
     if n == 2:
@@ -1401,9 +1401,12 @@ class FFmpegVideoDecoder:
         if demuxer is None:
             return None
         if pad_canvas:
-            vf = f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+            vf = (
+                f"scale={w}:{h}:flags=lanczos:force_original_aspect_ratio=decrease,"
+                f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,format=yuv420p"
+            )
         else:
-            vf = f"scale={w}:{h},format=yuv420p"
+            vf = f"scale={w}:{h}:flags=lanczos,format=yuv420p"
         proc = await asyncio.create_subprocess_exec(
             self.ffmpeg_path,
             "-hide_banner", "-loglevel", "error",
@@ -1759,7 +1762,7 @@ class FFmpegVideoEncoder:
 
         enc_w, enc_h = fit_even_dims(post_w, post_h, self.max_width, self.max_height)
         if (enc_w, enc_h) != (post_w, post_h):
-            filters.append(f"scale={enc_w}:{enc_h}")
+            filters.append(f"scale={enc_w}:{enc_h}:flags=lanczos")
 
         cmd = [
             self.ffmpeg_path,
@@ -1781,12 +1784,12 @@ class FFmpegVideoEncoder:
             cmd.extend([
                 "-c:v", "libx264",
                 "-threads", "1",
-                "-preset", "ultrafast",
+                "-preset", "veryfast",
                 "-tune", "zerolatency",
-                "-profile:v", "baseline",
+                "-profile:v", "high",
+                "-crf", "20",
                 "-g", str(gop),
                 "-keyint_min", str(self.max_fps),
-                "-b:v", f"{kbps}k",
                 "-maxrate", f"{kbps}k",
                 "-bufsize", f"{kbps}k",
                 "-x264-params", "sliced-threads=0:aud=1:repeat-headers=1:bframes=0",
@@ -1798,7 +1801,7 @@ class FFmpegVideoEncoder:
             cmd.extend([
                 "-c:v", "mjpeg",
                 "-threads", "1",
-                "-q:v", "7",
+                "-q:v", "4",
                 "-flush_packets", "1",
                 "-f", "image2pipe",
                 "pipe:1",

@@ -65,7 +65,7 @@ max_media_mb = 512
 # tg_transfer_workers = 0
 # 实时转发微信语音/视频来电通知，并提供一键拒接按钮（需 agent-wechat >= 3.0.0）
 call_notifications = true
-# 可选：在微信视频通话中启用 H.265/HEVC 直通接收（环境变量 CALL_HEVC_RECEIVE，默认关闭）
+# 可选：在网页版/Mini App 微信视频通话中启用 H.265/HEVC 直通接收（环境变量 CALL_HEVC_RECEIVE，默认关闭；仅作用于网页版 WebCodecs 硬件解码，不影响原生 VoIP）
 #   开启后，支持 WebCodecs HEVC 硬件解码的浏览器（非 iOS/Safari）可直接接收微信 HEVC 视频流免服务端转码
 call_hevc_receive = false
 # 原生 Telegram P2P VoIP 话务桥接（需配置 api_id / api_hash，并在机器人私聊发送 /voip 登录第二个 Telegram 话务小号）：

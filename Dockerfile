@@ -118,11 +118,11 @@ RUN set -eux; \
         head -c 6144 /dev/zero | env LD_LIBRARY_PATH=/stage/usr/local/lib/ffmpeg \
             /stage/usr/local/bin/ffmpeg -loglevel error \
             -f rawvideo -pix_fmt yuv420p -s 64x64 -r 15 -i pipe:0 \
-            -c:v libx264 -preset ultrafast -tune zerolatency -f h264 pipe:1 | \
+            -c:v libx264 -preset veryfast -tune zerolatency -profile:v high -crf 20 -maxrate 600k -bufsize 600k -f h264 pipe:1 | \
             env LD_LIBRARY_PATH=/stage/usr/local/lib/ffmpeg \
             /stage/usr/local/bin/ffmpeg -loglevel error \
             -f h264 -i pipe:0 \
-            -vf "scale=48:64:force_original_aspect_ratio=decrease,pad=48:64:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
+            -vf "scale=48:64:flags=lanczos:force_original_aspect_ratio=decrease,pad=48:64:(ow-iw)/2:(oh-ih)/2,format=yuv420p" \
             -f rawvideo -pix_fmt yuv420p - >/dev/null; \
         rm -f /tmp/smoke.webm /tmp/smoke.gif; \
     fi

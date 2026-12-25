@@ -6107,6 +6107,171 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 bridge_ntg = None
                 await asyncio.to_thread(ntg_ref.clear)
 
+    async def test_voip_hevc_isolation_high_profile_psnr_and_hd_mosaic_resolution(self):
+        """Native VoIP ignores CALL_HEVC_RECEIVE, encodes High-Profile Capped-CRF H.264 with higher PSNR & lower idle bitrate, and preserves HD mosaic resolution."""
+        import math
+        from PIL import Image, ImageDraw
+
+        # 1) CALL_HEVC_RECEIVE=true (Mini App WebCodecs setting) must NOT inject "h265" into Native VoIP call.ready
+        self.b.cfg.bridge.call_hevc_receive = True
+        self.b.cfg.bridge.voip_video_codec = "h264"
+        self.b.cfg.bridge.voip_video_quality = "720p"
+        self.b._calls_caps["directVideo"] = True
+        self.b._calls_video_caps = {"maxWidth": 1920, "maxHeight": 1080, "maxFps": 24}
+
+        if ffmpeg_supports_libx264():
+            ready_cmds: list[dict] = []
+
+            async def on_cmd(cmd: dict):
+                if cmd.get("type") == "call.ready" and cmd.get("ready") is True:
+                    ready_cmds.append(cmd)
+                if cmd.get("type") == "call.answer":
+                    return {"type": "command.result", "status": "accepted", "ownerToken": "tok-hevc-iso"}
+                return {"type": "command.result", "status": "accepted"}
+
+            self.sock.on_command = on_cmd
+            self.b.store.link("wxid_alice", -791, "Alice")
+            await self.b.handle_call_event(
+                {
+                    "type": "call.offered",
+                    "offer": {
+                        "callId": "voip-hevc-iso-1",
+                        "revision": 1,
+                        "kind": "direct",
+                        "callType": "video",
+                        "callerId": "wxid_alice",
+                    },
+                }
+            )
+            await self._wait_until(lambda: (self.b._active_voip_call or {}).get("tg_call_id") is not None)
+            req_call = [r for r in self.voip_client.requests if type(r).__name__ == "RequestCallRequest"][-1]
+            await self.voip_client.fire_raw(
+                types.UpdatePhoneCall(
+                    phone_call=types.PhoneCallAccepted(
+                        id=self.b._active_voip_call["tg_call_id"],
+                        access_hash=888000999,
+                        date=1700000000,
+                        admin_id=777,
+                        participant_id=999,
+                        g_b=b"\xab" * 256,
+                        protocol=req_call.protocol,
+                    )
+                )
+            )
+            await self.b._teardown_active_voip_call(discard_tg=False)
+            self.assertGreaterEqual(len(ready_cmds), 1)
+            self.assertEqual(ready_cmds[-1]["video"]["receiveCodecs"], ["h264", "jpeg"])
+
+        # 2) HD conference 2x2 mosaic preserves 720p (720x808) and 1080p (960x1080) tile detail instead of clamping to 640x720
+        tile_buf = (b"\xd0" * (480 * 640)) + (b"\x80" * (480 * 640 // 2))
+        four_tiles = [(tile_buf, 480, 640, 0) for _ in range(4)]
+        _, w720, h720, r720 = composite_i420_grid(four_tiles, max_width=720, max_height=1280)
+        self.assertEqual((w720, h720, r720), (720, 808, 0))
+        _, w1080, h1080, r1080 = composite_i420_grid(four_tiles, max_width=1080, max_height=1920)
+        self.assertEqual((w1080, h1080, r1080), (960, 1080, 0))
+
+        # 3) Real FFmpegVideoEncoder -> FFmpegVideoDecoder: High-Profile (profile_idc=100) H.264 achieves >= 35 dB PSNR
+        # on high-motion 720p detail while keeping low-motion talking-head bitrate < 650 kbps
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg or not ffmpeg_supports_libx264(ffmpeg):
+            return
+
+        w, h, fps, n_frames = 720, 1280, 20, 18
+        bg = Image.effect_mandelbrot((w, h), (-2.0, -1.5, 1.0, 1.5), 24)
+        uv_planes = (b"\x7c" * (w * h // 4)) + (b"\x86" * (w * h // 4))
+
+        def _build_frames(high_motion: bool) -> list[bytes]:
+            seq: list[bytes] = []
+            for idx in range(n_frames):
+                im = bg.rotate(idx * 7) if high_motion else bg.copy()
+                dr = ImageDraw.Draw(im)
+                cx = (w // 4) + (idx * (24 if high_motion else 5)) % (w // 3)
+                cy = (h // 4) + (idx * (18 if high_motion else 3)) % (h // 4)
+                dr.rectangle([cx, cy, cx + w // 3, cy + h // 4], fill=215, outline=30, width=3)
+                for k in range(0, h // 4, 10):
+                    dr.line([cx + 8, cy + k, cx + w // 3 - 8, cy + k], fill=55, width=2)
+                seq.append(im.tobytes() + uv_planes)
+            return seq
+
+        async def _run_encode_decode(src_seq: list[bytes]) -> tuple[list[bytes], list[bytes]]:
+            aus: list[bytes] = []
+            dec_out: list[bytes] = []
+            enc = FFmpegVideoEncoder(
+                codec="h264",
+                max_width=h,
+                max_height=w,
+                max_fps=fps,
+                on_packet=lambda _k, _fl, au: self._append_async(aus, au),
+                ffmpeg_path=ffmpeg,
+            )
+            dec = FFmpegVideoDecoder(
+                out_width=w,
+                out_height=h,
+                on_frame=lambda raw, _w, _h, _r: self._append_async(dec_out, raw),
+                max_pending=32,
+                ffmpeg_path=ffmpeg,
+            )
+            try:
+                for raw in src_seq:
+                    await enc.push_i420(raw, w, h, rotation_deg=0)
+                    await asyncio.sleep(1.0 / fps + 0.004)
+                await self._wait_until(lambda: len(aus) >= n_frames - 2, timeout=5.0)
+            finally:
+                await enc.close()
+            try:
+                for idx, au in enumerate(aus):
+                    await dec.push_packet(WXCM_KIND_H264, 0x01 if idx == 0 else 0x00, au)
+                await self._wait_until(lambda: len(dec_out) >= len(aus) - 1, timeout=5.0)
+            finally:
+                await dec.close()
+            return aus, dec_out
+
+        motion_src = _build_frames(high_motion=True)
+        motion_aus, motion_dec = await _run_encode_decode(motion_src)
+        # Inspect SPS NALU profile_idc in first IDR access unit -> High Profile (100 == 0x64)
+        sps_idx = motion_aus[0].find(b"\x00\x00\x00\x01\x67")
+        if sps_idx >= 0:
+            profile_idc = motion_aus[0][sps_idx + 5]
+        else:
+            sps3 = motion_aus[0].find(b"\x00\x00\x01\x67")
+            self.assertGreaterEqual(sps3, 0)
+            profile_idc = motion_aus[0][sps3 + 4]
+        self.assertEqual(profile_idc, 100)
+
+        compared = min(len(motion_src), len(motion_dec))
+        self.assertGreaterEqual(compared, 12)
+        mse = sum(
+            sum((a - b) ** 2 for a, b in zip(motion_src[i][: w * h : 16], motion_dec[i][: w * h : 16], strict=True))
+            / (w * h // 16)
+            for i in range(compared)
+        ) / compared
+        psnr_db = 10.0 * math.log10((255.0 * 255.0) / max(1e-9, mse))
+        self.assertGreaterEqual(psnr_db, 35.0, f"High-motion 720p PSNR too blurry: {psnr_db:.2f} dB")
+
+        talk_src = _build_frames(high_motion=False)
+        talk_aus, _ = await _run_encode_decode(talk_src)
+        talk_kbps = (sum(len(au) for au in talk_aus) * 8.0) / (len(talk_aus) / fps) / 1000.0
+        self.assertLess(talk_kbps, 650.0, f"Low-motion talking-head stream wasted relay bandwidth: {talk_kbps:.1f} kbps")
+
+        # 4) Planar I420 dynamic scaling preserves sharp diagonal/horizontal edges (>=17.6 dB vs 16.50 dB under BILINEAR)
+        from bridge.voip_media import _scale_i420_planar
+
+        edge_im = Image.new("L", (w, h), 40)
+        edge_dr = ImageDraw.Draw(edge_im)
+        for x in range(0, w, 16):
+            edge_dr.line([x, 0, (x + 240) % w, h], fill=225, width=3)
+        for y in range(0, h, 18):
+            edge_dr.line([0, y, w, (y + 180) % h], fill=210, width=3)
+        half_i420 = _scale_i420_planar(edge_im.tobytes() + uv_planes, w, h, w // 2, h // 2)
+        up_y = Image.frombuffer("L", (w // 2, h // 2), half_i420[: (w // 2) * (h // 2)], "raw", "L", 0, 1).resize(
+            (w, h), Image.Resampling.LANCZOS
+        )
+        scale_mse = sum((a - b) ** 2 for a, b in zip(edge_im.tobytes()[::4], up_y.tobytes()[::4], strict=True)) / (
+            w * h // 4
+        )
+        scale_psnr = 10.0 * math.log10((255.0 * 255.0) / max(1e-9, scale_mse))
+        self.assertGreaterEqual(scale_psnr, 17.6, f"I420 planar downscale too blurry: {scale_psnr:.2f} dB")
+
 
 if __name__ == "__main__":
     unittest.main()
