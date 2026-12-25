@@ -53,27 +53,31 @@ class VoipConfigTests(unittest.TestCase):
         self.assertTrue(cfg.voip_dynamic_name)
         self.assertTrue(cfg.voip_restore_name)
 
-    def test_toml_and_env_overrides_and_codec_normalization(self):
+    def test_toml_and_codec_normalization_and_env_ignored(self):
+        base_env = {
+            "WECHAT_TOKEN": "wx-secret",
+            "TG_BOT_TOKEN": "123:abc",
+        }
         with tempfile.TemporaryDirectory() as tmp:
             toml_path = Path(tmp) / "config.toml"
             toml_path.write_text(
-                '[wechat]\ntoken = "wx-secret"\n'
-                '[telegram]\nbot_token = "123:abc"\n'
                 '[bridge]\nvoip_calls = false\nvoip_video_codec = "MJPEG"\n'
                 'voip_video_quality = "FHD"\nvoip_dynamic_name = false\n'
                 'voip_restore_name = false\n',
                 encoding="utf-8",
             )
-            loaded = load_config(toml_path, environ={})
+            loaded = load_config(toml_path, environ=base_env)
             self.assertFalse(loaded.bridge.voip_calls)
             self.assertEqual(loaded.bridge.voip_video_codec, "jpeg")
             self.assertEqual(loaded.bridge.voip_video_quality, "1080p")
             self.assertFalse(loaded.bridge.voip_dynamic_name)
             self.assertFalse(loaded.bridge.voip_restore_name)
 
-            overridden = load_config(
+            # Removed VOIP_* env vars do not override config.toml
+            unchanged = load_config(
                 toml_path,
                 environ={
+                    **base_env,
                     "VOIP_CALLS": "true",
                     "VOIP_VIDEO_CODEC": "OFF",
                     "VOIP_VIDEO_QUALITY": "480",
@@ -81,11 +85,11 @@ class VoipConfigTests(unittest.TestCase):
                     "VOIP_RESTORE_NAME": "true",
                 },
             )
-            self.assertTrue(overridden.bridge.voip_calls)
-            self.assertEqual(overridden.bridge.voip_video_codec, "off")
-            self.assertEqual(overridden.bridge.voip_video_quality, "480p")
-            self.assertTrue(overridden.bridge.voip_dynamic_name)
-            self.assertTrue(overridden.bridge.voip_restore_name)
+            self.assertFalse(unchanged.bridge.voip_calls)
+            self.assertEqual(unchanged.bridge.voip_video_codec, "jpeg")
+            self.assertEqual(unchanged.bridge.voip_video_quality, "1080p")
+            self.assertFalse(unchanged.bridge.voip_dynamic_name)
+            self.assertFalse(unchanged.bridge.voip_restore_name)
 
         self.assertEqual(BridgeConfig(voip_video_quality="1080").voip_video_quality, "1080p")
         self.assertEqual(BridgeConfig(voip_video_quality="HD").voip_video_quality, "720p")
@@ -1160,7 +1164,7 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
@@ -1182,6 +1186,7 @@ class VoipLoginAndSlimTests(unittest.IsolatedAsyncioTestCase):
             voip_client=self.voip_client,
             ntg_module=self.ntg_mod,
         )
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -1428,8 +1433,6 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url=web_app_url,
                 web_app_listen="127.0.0.1:0",
                 voip_video_codec=voip_video_codec,
@@ -1463,6 +1466,7 @@ class VoipSignalingAndMediaBridgeTests(unittest.IsolatedAsyncioTestCase):
             voip_client=voip_c,
             ntg_module=ntg_mod,
         )
+        b._create_interval_seconds = 0.0
         await b.wx.http.aclose()
         b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -3196,7 +3200,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
@@ -3217,6 +3221,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             voip_client=self.voip_client,
             ntg_module=self.ntg_mod,
         )
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -3957,8 +3962,6 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="http://127.0.0.1/wxcall",
                 web_app_listen="127.0.0.1:0",
             ),
@@ -4063,7 +4066,7 @@ class VoipReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         cfg2 = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=12345, api_hash="hash123", bot_token="123:bot"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "relogin.toml",
         )
         ntg_mod, _ = make_fake_ntgcalls_module()

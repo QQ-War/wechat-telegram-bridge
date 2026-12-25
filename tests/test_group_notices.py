@@ -1,7 +1,6 @@
 """Tests for WeChat group system notices (Plan A: group.updated diff + Plan B: type 10002 / sysmsgtemplate)."""
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -16,8 +15,7 @@ from tests.fakes import FakeBot, FakeUser
 from tests.test_groups import GroupDaemon
 
 
-def _make_cfg(tmpdir: str, *, mode: str = "groups", group_system_notices: bool = True,
-              forward_outgoing: bool = True) -> Config:
+def _make_cfg(tmpdir: str, *, mode: str = "groups") -> Config:
     return Config(
         wechat=WeChatConfig(base_url="http://mock", token="tok", account=""),
         telegram=TelegramConfig(api_id=1, api_hash="h", bot_token="123:ABC"),
@@ -25,10 +23,6 @@ def _make_cfg(tmpdir: str, *, mode: str = "groups", group_system_notices: bool =
             data_dir=tmpdir,
             mode=mode,
             forum_chat=-1009990001 if mode == "topics" else 0,
-            forward_outgoing=forward_outgoing,
-            sync_avatar=False,
-            call_notifications=False,
-            group_system_notices=group_system_notices,
         ),
         path=Path(tmpdir) / "config.toml",
     )
@@ -103,30 +97,21 @@ class PlanBSystemNoticeFormattingTests(unittest.TestCase):
             "<i>你已添加了李四，现在可以开始聊天了。</i>",
         )
 
-    def test_config_env_toggle_for_group_system_notices(self):
+    def test_removed_group_system_notices_key_rejected_in_toml(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = os.path.join(tmp, "config.toml")
+            cfg_path = Path(tmp) / "config.toml"
             env = {
                 "TG_BOT_TOKEN": "123:ABC",
                 "WECHAT_TOKEN": "tok",
-                "GROUP_SYSTEM_NOTICES": "false",
             }
-            cfg = load_config(cfg_path, environ=env)
-            self.assertFalse(cfg.bridge.group_system_notices)
-            env["GROUP_SYSTEM_NOTICES"] = "true"
-            cfg2 = load_config(cfg_path, environ=env)
-            self.assertTrue(cfg2.bridge.group_system_notices)
+            cfg_path.write_text("[bridge]\ngroup_system_notices = false\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unknown keys"):
+                load_config(cfg_path, environ=env)
 
 
 class GroupSystemNoticesBridgeTests(unittest.IsolatedAsyncioTestCase):
-    async def _make_bridge(self, tmpdir: str, *, mode: str = "groups",
-                           group_system_notices: bool = True, forward_outgoing: bool = False):
-        cfg = _make_cfg(
-            tmpdir,
-            mode=mode,
-            group_system_notices=group_system_notices,
-            forward_outgoing=forward_outgoing,
-        )
+    async def _make_bridge(self, tmpdir: str, *, mode: str = "groups"):
+        cfg = _make_cfg(tmpdir, mode=mode)
         daemon = GroupDaemon()
         bot = FakeBot()
         user = FakeUser() if mode == "groups" else None

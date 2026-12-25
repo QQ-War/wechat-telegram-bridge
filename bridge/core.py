@@ -537,7 +537,8 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 )
         else:
             self.bot = bot_client
-        self.max_media = cfg.bridge.max_media_mb * 1024 * 1024
+        self.max_media = 512 * 1024 * 1024  # 512 MiB; matches agent-wechat's max file/video limit
+        self._create_interval_seconds: float = 20.0
         self.pending_sends: _PendingSends = _PendingSends()  # wx thread -> in-flight sends from Telegram
         self._deferred_outgoing_timeout: float = 300.0
         self.create_lock = asyncio.Lock()
@@ -886,11 +887,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     async def wechat_side(self) -> None:
         await self.ensure_wechat()
         log.info("WeChat is logged in; bridging messages")
-        tasks = [self.event_loop(), self.wechat_monitor()]
+        tasks = [self.event_loop(), self.wechat_monitor(), self.calls_loop()]
         if self._outbox_enabled:
             tasks.append(self.outbox_loop())
-        if self.cfg.bridge.call_notifications:
-            tasks.append(self.calls_loop())
         if self.web_app is not None:
             try:
                 await self.web_app.start()
@@ -898,8 +897,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.error("Could not start the Web App server on %s: %s", self.cfg.bridge.web_app_listen, e)
             else:
                 self.web_app.start_background_cache()
-        if self.cfg.bridge.group_system_notices:
-            self._spawn_bg(self.seed_group_snapshots())
+        self._spawn_bg(self.seed_group_snapshots())
         self._trim_idle_memory(min_interval=0.0)
         await asyncio.gather(*tasks)
 
@@ -1319,15 +1317,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.exception("Failed to handle %s event %s", kind, event.get("cursor"))
 
     def _allowed(self, thread: dict) -> bool:
-        tid = thread["id"]
-        b = self.cfg.bridge
-        if tid in b.skip_threads:
-            return False
-        if thread.get("kind") == "group" and not b.bridge_groups:
-            return False
-        if _is_official_account(thread) and not b.bridge_official_accounts:
-            return False
-        return True
+        return thread["id"] not in self.cfg.bridge.skip_threads
 
     def _is_new(self, msg: dict, origin: str | None, *, event_created_at: str | None = None) -> bool:
         """Forward live messages, and caught-up ones created after the bridge started listening."""
@@ -1430,9 +1420,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                 log.info("Merged WeChat call record %s in %s into recent call card", msg["id"], thread_id)
                 return True
             skip = None
-            if self._is_user_outgoing(msg) and not self.cfg.bridge.forward_outgoing:
-                skip = "outgoing (forward_outgoing = false)"
-            elif not self._is_new(msg, origin, event_created_at=event_created_at):
+            if not self._is_new(msg, origin, event_created_at=event_created_at):
                 skip = f"history (origin {origin}, created {event_created_at or msg.get('createdAt')})"
             elif msg.get("recall"):
                 skip = "recalled"
@@ -1942,7 +1930,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     def _format_dl_too_big(self, reason: str, cap: int) -> str:
         if reason == "文件太大" and cap < self.max_media:
             return (f"超过 Telegram Bot API {cap // 1048576} MB 上传上限"
-                    f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.cfg.bridge.max_media_mb} MB）")
+                    f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.max_media // 1048576} MB）")
         return reason
 
     def _thread_for_event(self, event) -> str | None:
@@ -2112,7 +2100,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         async with self.create_lock:
             if (chat := self.store.chat_for_thread(tid)) is not None:
                 return chat
-            wait = self.cfg.bridge.create_interval_seconds - (time.monotonic() - self.last_create)
+            wait = self._create_interval_seconds - (time.monotonic() - self.last_create)
             if wait > 0:
                 await asyncio.sleep(wait)
             title = self._title(await self._named_thread(thread))
@@ -2273,7 +2261,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return None, f"{type(e).__name__}: {e}"
 
     async def _init_chat(self, chat_id: int, raw_chat_id: int | None, thread: dict) -> None:
-        if self.cfg.bridge.sync_avatar and not self._is_forum_chat(chat_id):  # topics have no photo
+        if not self._is_forum_chat(chat_id):  # topics have no photo
             # Fetching an avatar from WeChat can take a while; don't hold up the first message.
             self._spawn_bg(self.sync_avatar(chat_id, thread["id"]))
 
@@ -2990,17 +2978,14 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             link, link_app_type, is_native_link = link_info
             raw_link_url = _link_url(link)
             raw_low = raw_link_url.lower()
-            if (
-                self.cfg.bridge.xhs_direct_media
-                and any(h in raw_low for h in ("xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn"))
-            ):
+            if any(h in raw_low for h in ("xiaohongshu.com", "rednote.com", "xhslink.com", "xhslink.cn")):
                 t_dl0 = time.monotonic()
                 xhs_direct = await self._prepare_xhs_direct_media(raw_link_url, dl_cap)
                 wx_dl_s = time.monotonic() - t_dl0
                 if xhs_direct is not None and xhs_direct["kind"] == "video":
                     media = xhs_direct["media"]
                     channels_cover = xhs_direct["cover"]
-            if xhs_direct is None and self.cfg.bridge.link_card_images:
+            if xhs_direct is None:
                 music = link.get("music") if isinstance(link.get("music"), dict) else None
                 card_app_type = link_app_type or (music.get("subtype") if music else None)
                 card_source = link.get("sourceName") or (music.get("appName") if music else None)
@@ -3030,43 +3015,38 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             ).strip()
             if not avatar_bytes and card_cid and not is_group_id(card_cid):
                 avatar_bytes = await self._fetch_avatar_bytes(card_cid)
-            if self.cfg.bridge.link_card_images:
-                is_self_card = summary.get("isSelf") is True
-                raw_nick = _normalize_wx_text(summary.get("nickname"))
-                raw_alias = str(summary.get("alias") or "").strip()
-                raw_user = str(summary.get("username") or "").strip()
-                remark_val = ""
-                if not is_self_card and card_cid:
-                    r_cand = self._cached_display_name(msg.get("threadId") or "", card_cid).strip()
-                    if r_cand and r_cand not in (
-                        raw_nick, str(summary.get("nickname") or "").strip(), raw_alias, raw_user, card_cid, "我",
-                    ):
-                        remark_val = r_cand
-                card_region = _normalize_wx_text(summary.get("region"))
-                if card_cid and card_region:
-                    self._remember_contact_region(card_cid, card_region)
-                card_png = await asyncio.to_thread(
-                    cards.render_contact_card,
-                    card_kind=str(summary.get("cardKind") or ""),
-                    nickname=raw_nick,
-                    remark=remark_val,
-                    alias=raw_alias,
-                    username=raw_user,
-                    region=card_region,
-                    organization=_normalize_wx_text(summary.get("organization")),
-                    cert_info=_normalize_wx_text(summary.get("certInfo")),
-                    verified=summary.get("verified") is True,
-                    is_self=is_self_card,
-                    avatar_bytes=avatar_bytes,
-                )
-                self._schedule_card_cache_clear()
-                if card_png:
-                    media = Media(card_png, "image/png", "contact-card.png")
-        elif (
-            t == APP
-            and msg.get("appMessageType") in (APP_FORWARDED, APP_BIG_XML)
-            and self.cfg.bridge.link_card_images
-        ):
+            is_self_card = summary.get("isSelf") is True
+            raw_nick = _normalize_wx_text(summary.get("nickname"))
+            raw_alias = str(summary.get("alias") or "").strip()
+            raw_user = str(summary.get("username") or "").strip()
+            remark_val = ""
+            if not is_self_card and card_cid:
+                r_cand = self._cached_display_name(msg.get("threadId") or "", card_cid).strip()
+                if r_cand and r_cand not in (
+                    raw_nick, str(summary.get("nickname") or "").strip(), raw_alias, raw_user, card_cid, "我",
+                ):
+                    remark_val = r_cand
+            card_region = _normalize_wx_text(summary.get("region"))
+            if card_cid and card_region:
+                self._remember_contact_region(card_cid, card_region)
+            card_png = await asyncio.to_thread(
+                cards.render_contact_card,
+                card_kind=str(summary.get("cardKind") or ""),
+                nickname=raw_nick,
+                remark=remark_val,
+                alias=raw_alias,
+                username=raw_user,
+                region=card_region,
+                organization=_normalize_wx_text(summary.get("organization")),
+                cert_info=_normalize_wx_text(summary.get("certInfo")),
+                verified=summary.get("verified") is True,
+                is_self=is_self_card,
+                avatar_bytes=avatar_bytes,
+            )
+            self._schedule_card_cache_clear()
+            if card_png:
+                media = Media(card_png, "image/png", "contact-card.png")
+        elif t == APP and msg.get("appMessageType") in (APP_FORWARDED, APP_BIG_XML):
             history_url = self._history_link(msg)
             if history_url:
                 parsed_hist = self._parse_chat_history(msg)
@@ -3080,9 +3060,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     self._schedule_card_cache_clear()
                     if card_png:
                         media = Media(card_png, "image/png", "chat-history-card.png")
-        elif is_red_packet_message(msg) and self.cfg.bridge.link_card_images:
+        elif is_red_packet_message(msg):
             media = await self._render_red_packet_card_media(msg)
-        elif is_transfer_message(msg) and self.cfg.bridge.link_card_images:
+        elif is_transfer_message(msg):
             media = await self._render_transfer_card_media(msg)
 
         if t == SYSMSG:
@@ -3093,12 +3073,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         elif is_call_record_message(msg):
             # agent-wechat v4.4.0 (#1160): only missed incoming calls count as unread.
             if outgoing:
-                silent = self.cfg.bridge.outgoing_silent
+                silent = True
             else:
                 outcome = str(summary.get("outcome") or "").strip() if isinstance(summary, dict) else ""
                 silent = bool(outcome) and outcome not in _MISSED_CALL_OUTCOMES
         else:
-            silent = outgoing and self.cfg.bridge.outgoing_silent
+            silent = outgoing
         xhs_imgs_size = (
             sum(m.size for m in xhs_direct.get("images", ()))
             if xhs_direct and xhs_direct.get("kind") == "images" else 0
@@ -3998,7 +3978,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                         else:
                             send_media = (
                                 f"超过 Telegram Bot API 上传大小限制"
-                                f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.cfg.bridge.max_media_mb} MB）"
+                                f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.max_media // 1048576} MB）"
                             )
                     except errors.RPCError as e:
                         if _dead_chat(e) or _topic_gone(e) or is_transient_tg_error(e) or kwargs["force_document"]:
@@ -4037,7 +4017,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                             except BotApiFileTooBigError:
                                 send_media = (
                                     f"超过 Telegram Bot API 上传大小限制"
-                                    f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.cfg.bridge.max_media_mb} MB）"
+                                    f"（配置 TG_API_ID 和 TG_API_HASH 可提升至 {self.max_media // 1048576} MB）"
                                 )
                     if first_media is not None:
                         out.append(first_media)
@@ -4280,7 +4260,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             parsed_hist = self._parse_chat_history(msg)
             history_url = self._history_link(msg)
             hist_buttons = self._history_buttons(msg, parsed_hist, url=history_url)
-            if hist_buttons and not parsed_hist.unavailable and self.cfg.bridge.link_card_images:
+            if hist_buttons and not parsed_hist.unavailable:
                 card_png = await asyncio.to_thread(
                     cards.render_chat_history_card,
                     title=replace_wx_emojis(parsed_hist.title),
@@ -4414,7 +4394,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return
         voice_meta: tuple[int, bytes] | None = None
         should_trim = media.path is not None or media.size >= TRIM_MEDIA_BYTES
-        silent = msg.get("direction") == "outgoing" and self.cfg.bridge.outgoing_silent
+        silent = msg.get("direction") == "outgoing"
         sent: list = []
         try:
             media, voice_meta = await self._convert_voice_media(media)
@@ -5014,7 +4994,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     hint = "（结果未知，请在手机上确认，不要重复发送）" if state == "needs_review" else ""
                     await self._report(chat_id, await self._bot_reply_id(chat_id, msg.id),
                                        f"{fail_prefix}{reason_display}{hint}")
-                elif self.cfg.bridge.mark_read_on_reply:
+                else:
                     try:
                         await self.wx.mark_read(thread_id)
                     except Exception:
@@ -5141,7 +5121,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         f = msg.file
         size = f.size if f else 0
         if size and size > self.max_media:
-            return None, f"文件太大（{size // 1048576} MB），超过 max_media_mb 限制"
+            return None, f"文件太大（{size // 1048576} MB），超过 {self.max_media // 1048576} MB 上限"
         bot_dl_limit = getattr(getattr(self, "bot", None), "max_download_bytes", None)
         if size and bot_dl_limit and size > bot_dl_limit:
             return None, (
@@ -5222,7 +5202,7 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             return "sticker", Media(out, out_mime, out_name)
         if msg.voice:
             return "voice", Media(data, "audio/ogg", "voice.ogg", path=media_path)
-        if msg.gif and self.cfg.bridge.gif_as_sticker:
+        if msg.gif:
             if mime in ("application/octet-stream", "") or not mime.startswith(("image/", "video/")):
                 mime = {".gif": "image/gif", ".mp4": "video/mp4", ".webm": "video/webm"}.get(ext, mime)
             try:

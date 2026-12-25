@@ -245,10 +245,11 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+                     BridgeConfig(),
                      Path(self.tmp.name) / "config.toml")
         self.daemon = GroupDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})

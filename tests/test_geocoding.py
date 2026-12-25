@@ -246,7 +246,7 @@ class ReverseGeocoderTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocationConfigTests(unittest.TestCase):
-    def test_location_settings_defaults_env_and_validation(self):
+    def test_location_settings_defaults_toml_env_and_validation(self):
         cfg = BridgeConfig()
         self.assertEqual(cfg.location_coord_system, "gcj02")
         self.assertTrue(cfg.location_reverse_geocode)
@@ -257,15 +257,18 @@ class LocationConfigTests(unittest.TestCase):
             BridgeConfig(location_coord_system="bd09")
 
         with tempfile.TemporaryDirectory() as tmp:
+            toml_path = Path(tmp) / "config.toml"
+            toml_path.write_text(
+                '[bridge]\nlocation_coord_system = "WGS84"\nlocation_reverse_geocode = false\n',
+                encoding="utf-8",
+            )
             loaded = load_config(
-                Path(tmp) / "config.toml",
+                toml_path,
                 environ={
                     "TG_API_ID": "123",
                     "TG_API_HASH": "hash",
                     "TG_BOT_TOKEN": "bot",
                     "WECHAT_TOKEN": "wx",
-                    "LOCATION_COORD_SYSTEM": "WGS84",
-                    "LOCATION_REVERSE_GEOCODE": "false",
                     "TENCENT_MAP_KEY": "  tk_123  ",
                     "AMAP_KEY": "  ak_456  ",
                 },
@@ -274,3 +277,18 @@ class LocationConfigTests(unittest.TestCase):
             self.assertFalse(loaded.bridge.location_reverse_geocode)
             self.assertEqual(loaded.bridge.tencent_map_key, "tk_123")
             self.assertEqual(loaded.bridge.amap_key, "ak_456")
+
+            # Removed location behavior env vars are ignored (defaults apply without config.toml)
+            ignored = load_config(
+                Path(tmp) / "missing.toml",
+                environ={
+                    "TG_API_ID": "123",
+                    "TG_API_HASH": "hash",
+                    "TG_BOT_TOKEN": "bot",
+                    "WECHAT_TOKEN": "wx",
+                    "LOCATION_COORD_SYSTEM": "wgs84",
+                    "LOCATION_REVERSE_GEOCODE": "false",
+                },
+            )
+            self.assertEqual(ignored.bridge.location_coord_system, "gcj02")
+            self.assertTrue(ignored.bridge.location_reverse_geocode)

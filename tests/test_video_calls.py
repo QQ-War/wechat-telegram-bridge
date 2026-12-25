@@ -64,13 +64,13 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
             BridgeConfig(
-                create_interval_seconds=0, sync_avatar=False,
                 web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0",
             ),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = GroupDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -1605,14 +1605,15 @@ class CallWebVideoTests(unittest.IsolatedAsyncioTestCase):
         from bridge.webapp.calls import _sanitize_video_caps
         from bridge.wechat import WXCM_KIND_H265
 
-        # 1) Config & env var: CALL_HEVC_RECEIVE defaults to False and parses true/false/invalid
+        # 1) Config: call_hevc_receive defaults to False, lives in config.toml (CALL_HEVC_RECEIVE env ignored)
         cfg_path = Path(self.tmp.name) / "hevc_test.toml"
         base_env = {"TG_BOT_TOKEN": "123:abc", "WECHAT_TOKEN": "tok"}
         self.assertFalse(load_config(cfg_path, base_env).bridge.call_hevc_receive)
-        self.assertTrue(load_config(cfg_path, {**base_env, "CALL_HEVC_RECEIVE": "true"}).bridge.call_hevc_receive)
-        self.assertFalse(load_config(cfg_path, {**base_env, "CALL_HEVC_RECEIVE": "0"}).bridge.call_hevc_receive)
+        self.assertFalse(load_config(cfg_path, {**base_env, "CALL_HEVC_RECEIVE": "true"}).bridge.call_hevc_receive)
+        cfg_path.write_text("[bridge]\ncall_hevc_receive = true\n", encoding="utf-8")
+        self.assertTrue(load_config(cfg_path, base_env).bridge.call_hevc_receive)
         with self.assertRaises(ValueError):
-            load_config(cfg_path, {**base_env, "CALL_HEVC_RECEIVE": "maybe"})
+            BridgeConfig(call_hevc_receive="maybe")  # type: ignore[arg-type]
 
         # 2) Sanitizer strips h265 by default, allows h265 ONLY in receiveCodecs when opted in (never sendCodecs)
         host_hd = {"sendCodecs": ["h265", "h264", "jpeg"], "receiveCodecs": ["h265", "h264", "jpeg"],

@@ -188,7 +188,7 @@ class CommandsMixin:
             if fixed:
                 await self._send_group_notice(
                     chat_id, msg_id,
-                    f"公众号话题群已由 TG_OA_FORUM_CHAT / official_accounts_forum_chat 固定为 <code>{fixed}</code>。"
+                    f"公众号话题群已由 <code>config/config.toml</code> 的 <code>official_accounts_forum_chat</code> 固定为 <code>{fixed}</code>。"
                     "要取消，请清空该配置后重启。")
                 return
             self.oa_forum_chat = None
@@ -219,7 +219,7 @@ class CommandsMixin:
         if fixed and fixed != chat_id:
             await self._send_group_notice(
                 chat_id, msg_id,
-                f"公众号话题群已由 TG_OA_FORUM_CHAT / official_accounts_forum_chat 固定为 <code>{fixed}</code>。"
+                f"公众号话题群已由 <code>config/config.toml</code> 的 <code>official_accounts_forum_chat</code> 固定为 <code>{fixed}</code>。"
                 f"要改用这个群，请改为 <code>{chat_id}</code>（或删掉它）后重启。")
             return
         old = self.oa_forum_chat
@@ -230,10 +230,6 @@ class CommandsMixin:
         text = "✅ 已把当前群设为<b>公众号/服务号专用话题群</b>。每个公众号/服务号会自动在这里生成独立话题。"
         if old and old != chat_id:
             text += f"\n\n（原公众号话题群 <code>{old}</code> 的绑定已保留，改回去即可恢复。）"
-        if not self.cfg.bridge.bridge_official_accounts:
-            text += ("\n\n⚠️ 当前尚未开启公众号/服务号转发：请在 <code>.env</code> 设置 "
-                     "<code>BRIDGE_OFFICIAL_ACCOUNTS=true</code>（或在 <code>config/config.toml</code> 中设 "
-                     "<code>bridge_official_accounts = true</code>）后重启生效。")
         await self._send_group_notice(chat_id, msg_id, text)
 
     async def _set_forum(self, event) -> None:
@@ -258,8 +254,8 @@ class CommandsMixin:
         if fixed and fixed != chat_id:
             await self._send_group_notice(
                 chat_id, msg_id,
-                f"话题群已由 TG_FORUM_CHAT 固定为 <code>{fixed}</code>。要改用这个群，"
-                f"请把 TG_FORUM_CHAT 改为 <code>{chat_id}</code>（或删掉它）后重启。")
+                f"话题群已由 <code>config/config.toml</code> 的 <code>forum_chat</code> 固定为 <code>{fixed}</code>。要改用这个群，"
+                f"请改为 <code>{chat_id}</code>（或删掉它）后重启。")
             return
         old = self.forum_chat
         self.forum_chat = chat_id
@@ -1013,8 +1009,7 @@ class CommandsMixin:
                     if self._pending_group_msgs:
                         mode += f"（{len(self._pending_group_msgs)} 个会话待绑群）"
                 if self.oa_forum_chat:
-                    oa_note = "" if self.cfg.bridge.bridge_official_accounts else "（未开启 bridge_official_accounts）"
-                    mode += f"\n公众号话题群：<code>{self.oa_forum_chat}</code>{oa_note}"
+                    mode += f"\n公众号话题群：<code>{self.oa_forum_chat}</code>"
                 if getattr(self, "_voip_authorized", False) and getattr(self, "voip_me", None) is not None:
                     vname = _esc(utils.get_display_name(self.voip_me) or str(getattr(self.voip_me, "id", "")))
                     vstate = "已就绪" if self.voip_ready else ("已暂停" if not self.voip_enabled else "待激活")
@@ -1435,11 +1430,10 @@ class CommandsMixin:
                     self.store.map_message(chat_id, "user", sent.id, thread_id, local_id, server_id)
                 if not self.bot_only:
                     self._pair(chat_id, _fingerprint(sent), bot=(thread_id, local_id, server_id))
-            if self.cfg.bridge.mark_read_on_reply:
-                try:
-                    await self.wx.mark_read(thread_id)
-                except Exception:
-                    pass
+            try:
+                await self.wx.mark_read(thread_id)
+            except Exception:
+                pass
             return True, ""
         finally:
             self.pending_sends[thread_id] -= 1
@@ -1928,7 +1922,7 @@ class CommandsMixin:
 
             await self._delete_card_temp_msgs(chat_id, cmd_msg, bot_msg_id)
             top = self._topic_for(chat_id, thread_id)
-            silent = bool(self.cfg.bridge.outgoing_silent)
+            silent = True
             parts = _chunks(html_text)
             sent_msgs: list = []
             try:
@@ -1958,11 +1952,10 @@ class CommandsMixin:
                     if not self.bot_only:
                         self._pair(chat_id, _fingerprint(m), bot=(thread_id, local_id, server_id))
 
-            if self.cfg.bridge.mark_read_on_reply:
-                try:
-                    await self.wx.mark_read(thread_id)
-                except Exception:
-                    pass
+            try:
+                await self.wx.mark_read(thread_id)
+            except Exception:
+                pass
             return True, ""
         finally:
             self.pending_sends[thread_id] -= 1

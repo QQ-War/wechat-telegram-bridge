@@ -216,10 +216,11 @@ class ReaderWebTests(unittest.IsolatedAsyncioTestCase):
         import aiohttp
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="t"), TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False, web_app_name="app",
+                     BridgeConfig(web_app_name="app",
                                   web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
                      Path(self.tmp.name) / "config.toml")
         self.b = Bridge(cfg, user_client=None, bot_client=None)
+        self.b._create_interval_seconds = 0.0
         self.b.bot_me = SimpleNamespace(username="mybot")
         self.web = self.b.web_app
         await self.web.start()
@@ -271,12 +272,9 @@ class ReaderWebTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("location.replace", page)
         self.assertIn(json.dumps(NOTE_URL), page)
 
-    def test_toggle(self):
-        self.b.cfg.bridge.xhs_reader = False  # no reader: the card still opens in place
-        self.assertEqual(self.web.reader_kind(NOTE_URL), "link")
-        self.b.cfg.bridge.links_in_app = False
-        self.assertIsNone(self.web.article_link(NOTE_URL))
-        self.assertIsNone(self.web.article_link("https://mp.weixin.qq.com/s/abcDEF123"))  # articles are plain links now
+    def test_reader_kinds(self):
+        self.assertEqual(self.web.reader_kind(NOTE_URL), "fetch")
+        self.assertEqual(self.web.reader_kind("https://mp.weixin.qq.com/s/abcDEF123"), "link")
 
 
 class DirectMediaTests(unittest.IsolatedAsyncioTestCase):
@@ -616,19 +614,6 @@ class DirectBridgeTests(unittest.IsolatedAsyncioTestCase):
         sent_blk = bot.sent[-1]
         self.assertEqual(sent_blk.file.name, "link-card.png")
         self.assertEqual(sent_blk.kwargs["buttons"][0][0].text, "📕 打开小红书")
-
-        # 5) Disabling xhs_direct_media skips fetching and sends link card directly
-        b.cfg.bridge.xhs_direct_media = False
-        daemon.add_message(
-            "m_xhs_off", "wxid_alice", "[Link] 关闭直发", type_=49, appMessageType=5,
-            link={"title": "卡片模式", "description": "摘要", "url": NOTE_URL},
-        )
-        with (
-            mock.patch.object(A, "fetch_article", side_effect=AssertionError("must not fetch when disabled")),
-            mock.patch("bridge.cards.render_link_card", return_value=fake_card),
-        ):
-            await b.forward_to_tg(-1001, daemon.threads["wxid_alice"], daemon.messages["m_xhs_off"])
-        self.assertEqual(bot.sent[-1].file.name, "link-card.png")
 
     async def test_download_video_cancellation_cleans_up_temp_dir(self):
         created_dirs: list[Path] = []

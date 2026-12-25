@@ -265,7 +265,7 @@ class BridgePhase1Tests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
@@ -421,7 +421,7 @@ class BridgePhase1Tests(unittest.IsolatedAsyncioTestCase):
             cfg = Config(
                 WeChatConfig(token="secret-token"),
                 TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-                BridgeConfig(mode="topics", forum_chat=-1009000000001, create_interval_seconds=0, sync_avatar=False),
+                BridgeConfig(mode="topics", forum_chat=-1009000000001),
                 Path(tmp.name) / "config.toml",
             )
             bot = FakeForumBot()
@@ -467,7 +467,6 @@ class CallWebSecurityTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
             BridgeConfig(
-                create_interval_seconds=0, sync_avatar=False,
                 web_app_url="http://127.0.0.1/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="callapp",
@@ -580,24 +579,15 @@ class CardsAndConfigPhase1Tests(unittest.TestCase):
         self.assertEqual(cards.identify_link_source({"url": "https://bili2233.cn/xyz"}).brand, "bili")
 
     def test_bridge_config_strict_validation(self):
-        # Valid edge cases: port 0 and create_interval_seconds=0 remain allowed
-        c = BridgeConfig(web_app_listen="127.0.0.1:0", create_interval_seconds=0, max_media_mb=1, skip_threads=["a"])
-        self.assertEqual((c.max_media_mb, c.create_interval_seconds), (1, 0.0))
+        # Valid edge case: port 0 remains allowed
+        c = BridgeConfig(web_app_listen="127.0.0.1:0", skip_threads=["a"])
+        self.assertEqual((c.web_app_listen, c.skip_threads), ("127.0.0.1:0", ["a"]))
 
         for bad_kw in (
-            {"max_media_mb": 0},
-            {"max_media_mb": -10},
-            {"max_media_mb": True},
-            {"max_media_mb": 1.5},
-            {"create_interval_seconds": -1},
-            {"create_interval_seconds": float("inf")},
-            {"create_interval_seconds": float("nan")},
-            {"create_interval_seconds": False},
             {"web_app_listen": "127.0.0.1:65536"},
-            {"call_web_listen": "127.0.0.1:65536"},
-            {"bridge_groups": "yes"},
-            {"sync_avatar": 1},
-            {"call_notifications": "false"},
+            {"voip_calls": "yes"},
+            {"voip_dynamic_name": 1},
+            {"call_hevc_receive": "false"},
             {"skip_threads": "weixin"},
             {"skip_threads": [123]},
             {"forum_chat": True},
@@ -605,64 +595,36 @@ class CardsAndConfigPhase1Tests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_kw!r}"):
                 BridgeConfig(**bad_kw)  # type: ignore[arg-type]
 
-    def test_web_app_config_aliases_and_backwards_compatibility(self):
-        from bridge.config import load_config
+    def test_web_app_config_and_removed_call_web_aliases_rejected(self):
+        from bridge.config import ENV, load_config
+
+        for removed_env in ("CALL_WEB_URL", "CALL_WEB_LISTEN", "CALL_WEB_APP", "WEB_APP_LISTEN"):
+            self.assertNotIn(removed_env, ENV)
 
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cfg_path = Path(tmp) / "config.toml"
+            cfg_path.write_text('[bridge]\nweb_app_listen = "127.0.0.1:9002"\n', encoding="utf-8")
             base_env = {"TG_BOT_TOKEN": "123:tok", "WECHAT_TOKEN": "wx-tok"}
 
-            # 1) Legacy CALL_WEB_* env vars still work seamlessly
-            cfg_old = load_config(cfg_path, {
+            cfg = load_config(cfg_path, {
                 **base_env,
-                "CALL_WEB_URL": "https://legacy.example.com/",
-                "CALL_WEB_LISTEN": "127.0.0.1:9001",
-                "CALL_WEB_APP": "legacyapp",
-            })
-            self.assertEqual(cfg_old.bridge.web_app_url, "https://legacy.example.com")
-            self.assertEqual(cfg_old.bridge.web_app_listen, "127.0.0.1:9001")
-            self.assertEqual(cfg_old.bridge.web_app_name, "legacyapp")
-            self.assertEqual(cfg_old.bridge.call_web_url, "https://legacy.example.com")
-            self.assertEqual(cfg_old.bridge.call_web_app, "legacyapp")
-
-            # 2) New WEB_APP_* env vars override legacy CALL_WEB_* when both are set
-            cfg_both = load_config(cfg_path, {
-                **base_env,
-                "CALL_WEB_URL": "https://legacy.example.com",
-                "CALL_WEB_LISTEN": "127.0.0.1:9001",
-                "CALL_WEB_APP": "legacyapp",
                 "WEB_APP_URL": "https://new.example.com/",
-                "WEB_APP_LISTEN": "127.0.0.1:9002",
+                "WEB_APP_LISTEN": "127.0.0.1:9999",
                 "WEB_APP_NAME": "newapp",
             })
-            self.assertEqual(cfg_both.bridge.web_app_url, "https://new.example.com")
-            self.assertEqual(cfg_both.bridge.web_app_listen, "127.0.0.1:9002")
-            self.assertEqual(cfg_both.bridge.web_app_name, "newapp")
+            self.assertEqual(cfg.bridge.web_app_url, "https://new.example.com")
+            self.assertEqual(cfg.bridge.web_app_listen, "127.0.0.1:9002")
+            self.assertEqual(cfg.bridge.web_app_name, "newapp")
 
-            # 3) Legacy TOML keys load and are overridden by new TOML keys or env vars
-            cfg_path.write_text(
-                '[bridge]\ncall_web_url = "https://toml-old.example.com"\n'
-                'call_web_listen = "127.0.0.1:9100"\ncall_web_app = "tomlold"\n',
-                encoding="utf-8",
-            )
-            cfg_toml_old = load_config(cfg_path, base_env)
-            self.assertEqual(cfg_toml_old.bridge.web_app_url, "https://toml-old.example.com")
-            self.assertEqual(cfg_toml_old.bridge.web_app_listen, "127.0.0.1:9100")
-            self.assertEqual(cfg_toml_old.bridge.web_app_name, "tomlold")
-
-            cfg_path.write_text(
-                '[bridge]\ncall_web_url = "https://toml-old.example.com"\n'
-                'web_app_url = "https://toml-new.example.com"\n'
-                'web_app_name = "tomlnew"\n',
-                encoding="utf-8",
-            )
-            cfg_toml_new = load_config(cfg_path, base_env)
-            self.assertEqual(cfg_toml_new.bridge.web_app_url, "https://toml-new.example.com")
-            self.assertEqual(cfg_toml_new.bridge.web_app_name, "tomlnew")
-
-            # Legacy env var overrides new TOML key (env always beats file)
-            cfg_env_wins = load_config(cfg_path, {**base_env, "CALL_WEB_URL": "https://env-override.example.com"})
-            self.assertEqual(cfg_env_wins.bridge.web_app_url, "https://env-override.example.com")
+            for key, val in (
+                ("call_web_url", '"https://toml-old.example.com"'),
+                ("call_web_listen", '"127.0.0.1:9100"'),
+                ("call_web_app", '"tomlold"'),
+            ):
+                p = Path(tmp) / f"{key}.toml"
+                p.write_text(f"[bridge]\n{key} = {val}\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unknown keys"):
+                    load_config(p, base_env)
 
     def test_article_fetcher_httpx_fallback_sets_trust_env_false(self):
         created_kw = []
@@ -691,7 +653,7 @@ class CoreDbOptimizationTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-            BridgeConfig(mode="groups", create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(mode="groups"),
             Path(self.tmp.name) / "config.toml",
         )
         self.b = core.Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())

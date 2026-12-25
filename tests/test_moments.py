@@ -462,11 +462,12 @@ class MomentsHiddenWithoutWebAppTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = MomentsDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -541,10 +542,11 @@ class MomentsHiddenWithoutWebAppTests(unittest.IsolatedAsyncioTestCase):
             cfg = Config(
                 WeChatConfig(token="secret-token"),
                 TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                BridgeConfig(mode="topics", forum_chat=-1009000000001, create_interval_seconds=0, sync_avatar=False),
+                BridgeConfig(mode="topics", forum_chat=-1009000000001),
                 Path(tmp.name) / "config.toml",
             )
             b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+            b._create_interval_seconds = 0.0
             b.bot_me = SimpleNamespace(id=777, username="mybot")
             b.owner_id = 999
             b.tg_ready.set()
@@ -636,8 +638,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -647,6 +647,7 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.daemon = MomentsDaemon()
         self.daemon.avatar_refreshed.extend([BOB, "wxid_me"])
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -1493,28 +1494,6 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
             xhs_reader_url,
         )
 
-        # Disabling links_in_app stops emitting readerUrl for OA cards while keeping Bilibili & Xiaohongshu
-        self.b.cfg.bridge.links_in_app = False
-        try:
-            async with self.http.post(f"{self.base}/moments/feed/data", json={"ticket": data["ticket"]}) as r:
-                self.assertEqual(r.status, 200)
-                data_links_off = await r.json()
-            off_by_id = {p["id"]: p for p in data_links_off["items"]}
-            self.assertEqual(off_by_id["10000000000088"]["share"]["readerUrl"], "")
-            self.assertTrue(off_by_id["10000000000090"]["share"]["readerUrl"].startswith("https://t.me/mybot/app?startapp=r_"))
-            self.assertTrue(off_by_id["10000000000096"]["share"]["readerUrl"].endswith("?back=1"))
-
-            # Disabling both xhs_reader and links_in_app clears Xiaohongshu readerUrl too
-            self.b.cfg.bridge.xhs_reader = False
-            async with self.http.post(f"{self.base}/moments/feed/data", json={"ticket": data["ticket"]}) as r:
-                self.assertEqual(r.status, 200)
-                data_all_off = await r.json()
-            p_xhs_off = next(p for p in data_all_off["items"] if p["id"] == "10000000000096")
-            self.assertEqual(p_xhs_off["share"]["readerUrl"], "")
-        finally:
-            self.b.cfg.bridge.links_in_app = True
-            self.b.cfg.bridge.xhs_reader = True
-
         html_src = load_text("moments.html")
         self.assertIn("openShareUrl(openTarget, share.readerUrl || '')", html_src)
         self.assertIn("if (/^https:\\/\\/t\\.me(\\/|$)/i.test(readerUrl))", html_src)
@@ -1736,37 +1715,18 @@ class MomentsMiniAppTests(unittest.IsolatedAsyncioTestCase):
             await self.b.handle_event({"cursor": "610", "kind": "moment_notice.committed", "data": ev_data})
         self.assertEqual(len(self.b.bot.sent), before_filters)
 
-        self.b.cfg.bridge.moment_notifications = False
-        try:
-            await self.b.handle_event({
-                "cursor": "611", "kind": "moment_notice.committed",
-                "data": {
-                    "id": "9604", "momentId": "10000000000001", "kind": "like",
-                    "from": BOB, "text": "", "commentId": None, "replyTo": None,
-                    "at": now_ts, "unread": True, "relatedToMe": True,
-                },
-            })
-            self.assertEqual(len(self.b.bot.sent), before_filters)
-        finally:
-            self.b.cfg.bridge.moment_notifications = True
-
         # 6) Store pruning trims moment_notices down to configured limit
         pruned = self.b.store.prune(max_moment_notices=2)
         self.assertGreaterEqual(pruned["moment_notices"], 3)
         self.assertIsNone(self.b.store.get_moment_notice("9501"))
         self.assertIsNotNone(self.b.store.get_moment_notice("9505"))
 
-        # 7) Config env var MOMENT_NOTIFICATIONS parses boolean cleanly
-        cfg_off = load_config(
-            Path(self.tmp.name) / "missing.toml",
-            {"TG_BOT_TOKEN": "1:tok", "WECHAT_TOKEN": "wx", "MOMENT_NOTIFICATIONS": "false"},
-        )
-        self.assertFalse(cfg_off.bridge.moment_notifications)
-        cfg_def = load_config(
-            Path(self.tmp.name) / "missing.toml",
-            {"TG_BOT_TOKEN": "1:tok", "WECHAT_TOKEN": "wx"},
-        )
-        self.assertTrue(cfg_def.bridge.moment_notifications)
+        # 7) Removed moment_notifications key is rejected in config.toml
+        base_env = {"TG_BOT_TOKEN": "1:tok", "WECHAT_TOKEN": "wx"}
+        toml_path = Path(self.tmp.name) / "moment_off.toml"
+        toml_path.write_text("[bridge]\nmoment_notifications = false\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unknown keys"):
+            load_config(toml_path, base_env)
 
     async def test_v44_rich_share_entries_chat_reply_resolve_link_favorites_and_ssrf_guard(self):
         from bridge.web import load_text

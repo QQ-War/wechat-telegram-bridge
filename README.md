@@ -193,7 +193,7 @@ flowchart LR
 | **原图、视频、媒体组与大文件** | 双向默认收发原图并原生对齐**多图/多视频合集**（需 `agent-wechat >= 4.8.0`，旧版自动降级逐条收发）：Telegram 相册自动按序批量发送至微信（≥ 3 项合并为一组，支持部分失败一键原组重试与附言引用），微信媒体组自动按序合并为 Telegram 混合图/视频相册（超 10 项自动分批）且保留单条撤回/引用映射；Telegram「作为文件发送」的静态图片（≤ 25 MB）自动按微信原图送达。微信侧超出 `1 MiB` 自动落盘临时文件并支持 HTTP `Range` 断点续传，发完即删不撑爆内存。 |
 | **原生表情包互通** | 微信静态与 WXGF（v0–v5）动图表情自动转为透明通道 Telegram 贴纸（`.webp` / `.webm`）；Telegram 静态/动态贴纸（`.tgs` / `.webm`）与 GIF 自动转为微信原生表情并内置缓存。 |
 | **语音条、转文字与消息翻译** | 内置 `ffmpeg` 双向转码原生语音条（OGG/Opus）；每条微信语音下方默认附带「**📝 转文字**」按钮，非中文文字/引用/已转文字语音默认附带「**🌐 翻译**」按钮，免额外配置直接调用微信原生转文字与消息翻译并复用本地缓存（需 `agent-wechat >= 4.15.0`），若微信端已有转写/译文则直接展示。 |
-| **聊天交互对齐** | 双向引用回复（支持整条与划词部分文本引用，后者需 `agent-wechat >= 4.14.0`）；群内 `@成员` / `@所有人` 触发真实微信强提醒（收到 `@` 自动加 `🔔@我` 标记）；MTProto 模式下自动将 Telegram「正在输入 / 录制语音」状态同步到微信 1:1 私聊（`TYPING_INDICATOR`，需 `agent-wechat >= 4.8.0`）；原生转发逐条/合并直达；手机端发出的消息静音同步，Telegram 回复自动标已读；`//` 开头仅留 Telegram 内部备注。 |
+| **聊天交互对齐** | 双向引用回复（支持整条与划词部分文本引用，后者需 `agent-wechat >= 4.14.0`）；群内 `@成员` / `@所有人` 触发真实微信强提醒（收到 `@` 自动加 `🔔@我` 标记）；MTProto 模式下自动将 Telegram「正在输入 / 录制语音」状态同步到微信 1:1 私聊（需 `agent-wechat >= 4.8.0`）；原生转发逐条/合并直达；手机端发出的消息静音同步，Telegram 回复自动标已读；`//` 开头仅留 Telegram 内部备注。 |
 | **微信特色消息** | 支持视频号（含视频下载）与直播、各类名片（陌生人名片一键加好友）、仿微信「收款前 / 收款后」原地变暗转账卡片（发出靠右、收入「💰 收款 / ↩️ 退还」二次确认）、仿微信「领取前 / 领取后」原地变暗红包卡片与一键「🧧 拆红包」（金额直接上卡）及红金 Mini App / 纯 Bot 领取详情分页（需 `agent-wechat >= 4.7.0`）、群收款状态卡、群接龙发起与一键参与、拍一拍（含撤回同步）、双向地理位置收发（微信位置渲染原生 Venue 卡片；Telegram 发送位置/地点默认按 `GCJ-02` 直达微信防二次偏移，纯坐标自动逆地理编码补全中文地名与详细地址，免 Key 开箱即用并支持可选腾讯/高德 Key 增强，需 `agent-wechat >= 4.15.0`）与 `/oaforum` 公众号专用话题群。 |
 
 ---
@@ -410,85 +410,52 @@ docker compose logs telegram-bridge | grep "PAIRING CODE"
 
 ## ⚙️ 配置说明
 
-配置分为两层：**`.env` 环境变量**（优先级更高，涵盖绝大部分常用设置）与可选的 **`config/config.toml`**（精细行为微调）。
+配置遵循极简分层、互不重叠：**`.env` 环境变量**负责部署凭证、代理、运行模式、Mini App 入口与可选地图 Key；**`config/config.toml`** 仅负责精细化行为开关与参数调优（全部自带合理默认值），环境变量项不写入 `config.toml`。误将环境变量项或已移除的旧版配置写入 `config.toml` 会直接提示校验错误，避免静默失效。
 
-### 常用环境变量（`.env`）
+### 环境变量（`.env`）
 
 | 分类 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **核心 MTProto** | `TG_BOT_TOKEN` | 必填 | `@BotFather` 获取的机器人 Token |
+| **核心 Telegram 与模式** | `TG_BOT_TOKEN` | 必填 | `@BotFather` 获取的机器人 Token |
 | | `TG_API_ID` / `TG_API_HASH` | 推荐填写 | `my.telegram.org` 获取；留空则回退 HTTP Bot API 极简模式 |
+| | `TG_PROXY` | 空 | 连接 Telegram 的代理地址，如 `socks5://127.0.0.1:7890`（海外 VPS 留空） |
+| | `TG_BOT_API_URL` | `https://api.telegram.org` | 自建 Local Bot API Server 地址（仅未填 `TG_API_ID`/`TG_API_HASH` 时生效） |
 | | `BRIDGE_MODE` | `groups` | `groups`（一会话一群）或 `topics`（单群多话题） |
-| | `TG_TRANSFER_WORKERS` | `0` | 大文件（≥ 2 MB）并发 MTProto 连接数（`0` = 自动 4–8 连接，`1` = 单连接，`2`–`16` = 指定上限） |
-| **Mini App 与隧道** | `WEB_APP_URL` | 空 | Mini App 服务的公网 HTTPS 地址（向下兼容旧名 `CALL_WEB_URL`） |
-| | `WEB_APP_NAME` | 空 | `@BotFather` `/newapp` 注册的 Mini App 短名称（兼容 `CALL_WEB_APP`） |
+| **Mini App 与隧道（可选）** | `WEB_APP_URL` | 空 | Mini App 服务的公网 HTTPS 地址 |
+| | `WEB_APP_NAME` | 空 | `@BotFather` `/newapp` 注册的 Mini App 短名称 |
 | | `COMPOSE_PROFILES` / `CF_TUNNEL_TOKEN` | 空 | 设为 `cloudflare` 并填隧道 Token 即自动拉起内置 `cloudflared` |
-| **增强选项** | `TG_OA_FORUM_CHAT` | `0` | 公众号/服务号专用话题群 ID（也可在话题群发 `/oaforum` 指定） |
-| | `TYPING_INDICATOR` | `true` | MTProto 模式下将 Telegram「正在输入 / 录制语音」状态同步到微信 1:1 私聊（需 `agent-wechat >= 4.8.0`，隐私敏感可设为 `false`） |
-| | `MOMENT_NOTIFICATIONS` | `true` | 将朋友圈实时互动通知（点赞、评论、回复、@提醒）推送到机器人私聊（需 `agent-wechat >= 4.4.0`） |
-| | `EMOJI_TO_WECHAT` | `false` | 将 Telegram 常见 Emoji 反向转为微信自带小黄脸代码（如 `😁` → `[呲牙]`） |
-| | `AUTO_RELOGIN` | `false` | 微信掉线后随机延迟自动重登一次（需手机开启「自动登录该设备」，内置防顶号与冷却保护） |
+| **位置逆地理编码增强（可选）** | `TENCENT_MAP_KEY` / `AMAP_KEY` | 空 | 腾讯位置服务 WebService Key 或高德 Web服务 Key；配置后国内纯坐标位置优先返回微信级精细商户/写字楼 POI，海外自动回退免 Key OpenStreetMap |
+
+> Docker Compose 另有少量容器/镜像级覆盖变量（默认均无需设置）：`BRIDGE_IMAGE`（默认 `ghcr.io/speedupmaster/wechat-telegram-bridge:latest`）、`AGENT_WECHAT_VERSION`（默认 `latest`）、`AGENT_WECHAT_COMPUTER_NAME`（上报给微信的设备名，默认 `ubuntu-desktop`，需 `agent-wechat >= 4.14.0`）、`CLOUDFLARED_VERSION`（默认 `latest`）。
 
 <details>
-<summary><b>📑 展开查看完整环境变量清单与 <code>config/config.toml</code> 高级配置</b></summary>
-
-#### 其余环境变量（`.env`）
-
-| 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `TG_PROXY` | 空 | 连接 Telegram 的代理地址，如 `socks5://127.0.0.1:7890`（海外 VPS 留空） |
-| `TG_BOT_API_URL` | `https://api.telegram.org` | 自建 Local Bot API Server 地址（仅未填 `TG_API_ID`/`TG_API_HASH` 时生效） |
-| `TG_FORUM_CHAT` | `0` | `topics` 模式话题群 ID（`-100...`），留空可在群内发 `/forum` 指定 |
-| `BRIDGE_OFFICIAL_ACCOUNTS` | `true` | 是否桥接微信公众号/服务号推送 |
-| `WEB_APP_LISTEN` | `127.0.0.1:8780` | Mini App 网页服务本机监听地址（兼容 `CALL_WEB_LISTEN`） |
-| `CALL_HEVC_RECEIVE` | `false` | 网页版/Mini App 微信视频通话中开放 H.265/HEVC 直通接收（仅作用于网页版 WebCodecs 硬件解码直通，不影响原生 VoIP） |
-| `VOIP_CALLS` | `true` | 是否在已登录 `/voip` 话务小号时启用原生 Telegram P2P VoIP 呼叫 |
-| `VOIP_VIDEO_CODEC` | `h264` | 原生 1v1 / 群视频编码（`h264` 无 `libx264` 时自动回退 `jpeg`；或 `jpeg` / `off`） |
-| `VOIP_VIDEO_QUALITY` | `720p` | 1v1 原生 H.264 视频分辨率档位（`480p` @15fps / `720p` @20fps 默认 / `1080p` @24fps 高清，需 CPU 充裕且 `agent-wechat >= 4.12.1`；群视频遵循微信会议上限自动协商 `640×480` @15fps 并支持 1～4 人自适应宫格同屏） |
-| `VOIP_DYNAMIC_NAME` | `true` | 呼叫前动态将话务小号显示名称设为当前微信来电人/群名（内置防 FloodWait 限流） |
-| `VOIP_RESTORE_NAME` | `true` | 通话结束后自动将话务小号显示名称恢复为原昵称（若距上次改名不足 20 秒冷却期则空闲后延迟恢复） |
-| `ARTICLE_PROXY` | 空 | 仅用于小红书抓取及抖音/B 站短链解析的独立代理（与 `TG_PROXY` 独立） |
-| `LOCATION_COORD_SYSTEM` | `gcj02` | Telegram → 微信发送位置时的输入坐标系（`gcj02` 适配 iOS Apple Maps 与国内地图选点防二次偏移；`wgs84` 供纯裸 GPS 客户端开启偏移转换） |
-| `LOCATION_REVERSE_GEOCODE` | `true` | Telegram 发送纯坐标位置时自动逆地理编码补全地点名称与详细地址（免 Key 默认使用 OpenStreetMap Nominatim） |
-| `TENCENT_MAP_KEY` / `AMAP_KEY` | 空 | 可选腾讯位置服务 WebService Key 或高德 Web服务 Key；配置后国内位置优先返回微信级精细商户/写字楼 POI，海外自动回退 OpenStreetMap |
-| `AGENT_WECHAT_VERSION` | `latest` | 上游 `agent-wechat` 镜像版本标签（如固定为 `v4.15.0`） |
-| `AGENT_WECHAT_COMPUTER_NAME` | `ubuntu-desktop` | 自定义上报给微信的已登录设备名称（限 1–100 UTF-8 字节、不能含控制字符，用于登录与会话续期，需 `agent-wechat >= 4.14.0`；改完执行 `docker compose up -d agent-wechat` 生效） |
-
-#### 高级配置（`config/config.toml`）
+<summary><b>📑 展开查看 <code>config/config.toml</code> 精细化配置项</b></summary>
 
 执行 `cp config.example.toml config/config.toml` 按需修改，随后 `docker compose restart telegram-bridge` 生效：
 
 | 配置项 (`[bridge]`) | 默认值 | 说明 |
 | :--- | :--- | :--- |
+| `forum_chat` | `0` | `topics` 模式话题群 ID（`-100...`，留 `0` 可在群内发 `/forum` 绑定） |
 | `title_direct` / `title_group` | `"{name}"` / `"👥 {name}"` | 私聊 / 群聊对应的 Telegram 标题模板 |
-| `bridge_groups` | `true` | 是否桥接微信群聊消息 |
-| `bridge_official_accounts` | `true` | 是否桥接公众号/服务号推送 |
-| `official_accounts_forum_chat` | `0` | 公众号专用话题群 ID（环境变量 `TG_OA_FORUM_CHAT`） |
-| `forward_outgoing` / `outgoing_silent` | `true` / `true` | 是否将手机端自发消息同步至 Telegram / 是否静音发送 |
-| `sync_avatar` | `true` | 自动建群时同步微信头像为群头像（仅 `groups` 模式） |
-| `mark_read_on_reply` | `true` | 在 Telegram 回复后自动将对应微信会话标为已读 |
-| `create_interval_seconds` | `20` | 两次自动建群最小间隔秒数，防触发限流 |
-| `max_media_mb` | `512` | 单个媒体文件收发体积上限（MiB，默认对齐 `agent-wechat` 512 MiB 文件/视频上限） |
-| `tg_transfer_workers` | `0` | 大文件并发 MTProto 连接数（`0` 自动，`1` 单连接，`2`–`16` 指定上限） |
-| `call_notifications` | `true` | 是否推送微信音视频来电通知与一键拒接按钮 |
-| `link_card_images` | `true` | 是否将分享链接渲染为微信风横向图文卡片 |
-| `xhs_reader` / `douyin_reader` / `bilibili_reader` | `true` | 是否在 Mini App 内置阅读器 / 官方嵌入播放器中打开对应平台卡片 |
-| `links_in_app` | `true` | 其余网页卡片（含公众号）在 Mini App 内原地打开并附「🔗 原链接」 |
-| `article_proxy` | `""` | 小红书抓取与短链解析独立代理（支持 `http`/`https`/`socks5`/`socks5h`） |
-| `friend_requests` | `true` | 是否将新的微信好友请求推送到机器人私聊 |
-| `moment_notifications` | `true` | 是否将朋友圈实时互动通知推送到机器人私聊（环境变量 `MOMENT_NOTIFICATIONS`，需 `agent-wechat >= 4.4.0`） |
-| `typing_indicator` | `true` | 是否在 MTProto 模式下将输入/录制语音状态同步到微信 1:1 私聊（环境变量 `TYPING_INDICATOR`，需 `agent-wechat >= 4.8.0`） |
-| `auto_rename` | `true` | 微信备注/群名变化后是否自动更新 Telegram 标题 |
-| `gif_as_sticker` | `true` | 是否将 Telegram 发送的 GIF 转为微信原生表情 |
-| `emoji_to_wechat` | `false` | 是否将常见 Emoji 反向转为微信自带小黄脸代码 |
-| `location_coord_system` | `"gcj02"` | Telegram → 微信位置输入坐标系（`"gcj02"` 或 `"wgs84"`，环境变量 `LOCATION_COORD_SYSTEM`） |
-| `location_reverse_geocode` | `true` | 纯坐标位置自动逆地理编码开关（环境变量 `LOCATION_REVERSE_GEOCODE`） |
-| `tencent_map_key` / `amap_key` | `""` / `""` | 可选腾讯位置服务 / 高德开放平台逆地理编码 Key（环境变量 `TENCENT_MAP_KEY` / `AMAP_KEY`） |
-| `auto_relogin` | `false` | 掉线后自动重登开关（防顶号 `-100` 跳过，失败提醒手动登录） |
+| `official_accounts_forum_chat` | `0` | 公众号专用话题群 ID（`-100...`，留 `0` 可在话题超级群发 `/oaforum` 绑定） |
+| `tg_transfer_workers` | `0` | 大文件（≥ 2 MB）并发 MTProto 连接数（`0` 自动 4–8 连接，`1` 单连接，`2`–`16` 指定上限） |
+| `call_hevc_receive` | `false` | 网页版/Mini App 微信视频通话中开放 H.265/HEVC 直通接收（仅作用于网页版 WebCodecs 硬件解码直通） |
+| `voip_calls` | `true` | 是否在已登录 `/voip` 话务小号时启用原生 Telegram P2P VoIP 呼叫 |
+| `voip_video_codec` / `voip_video_quality` | `"h264"` / `"720p"` | 原生 1v1 / 群视频编码（`h264` / `jpeg` / `off`）与 1v1 分辨率档位（`480p` / `720p` / `1080p`） |
+| `voip_dynamic_name` / `voip_restore_name` | `true` / `true` | 原生 VoIP 话务小号动态来电显示与挂断后延迟恢复原昵称 |
+| `web_app_listen` | `"127.0.0.1:8780"` | Mini App 网页服务本机监听地址 |
+| `article_proxy` | `""` | 小红书抓取与短链解析独立代理（支持 `http`/`https`/`socks5`/`socks5h`，与 `TG_PROXY` 独立） |
+| `emoji_to_wechat` | `false` | 是否将常见 Emoji 反向转为微信自带小黄脸代码（如 `😁` → `[呲牙]`） |
+| `location_coord_system` | `"gcj02"` | Telegram → 微信位置输入坐标系（`"gcj02"` 适配 iOS/国内地图防二次偏移，`"wgs84"` 适配纯裸 GPS） |
+| `location_reverse_geocode` | `true` | 纯坐标位置自动逆地理编码开关（免 Key 默认使用 OpenStreetMap Nominatim） |
+| `auto_relogin` | `false` | 掉线后随机延迟自动重登一次（需手机开启「自动登录该设备」，防顶号 `-100` 跳过，失败提醒手动登录） |
 | `auto_relogin_delay_min` / `max` | `45` / `180` | 掉线后发起自动重登前的随机延迟区间（秒） |
 | `auto_relogin_timeout_seconds` | `60` | 单次静默重登超时秒数 |
 | `auto_relogin_cooldown_seconds` | `3600` | 两次自动重登之间的最小冷却秒数（持久化） |
+| `tg_retry_max_age_hours` / `tg_retry_max_items` | `72` / `2000` | Telegram 不可达期间本地 SQLite 待补发队列保留策略（`tg_retry_max_items = 0` 关闭队列） |
 | `skip_threads` | `["weixin"]` | 忽略不桥接的微信会话 ID 列表 |
+
+> `[wechat]` 节还可按需配置 `account`（守护进程存在多个微信账号时指定账号 ID/别名）与 `consumer`（默认 `"telegram-bridge"`）。
 </details>
 
 ---
@@ -641,7 +608,7 @@ python -m unittest discover -s tests -v   # 运行离线单元测试套件
 <details>
 <summary><b>3. 自动建群会触发 Telegram 频率限制或占满群上限吗？</b></summary>
 
-- **频率限制**：内置自动等待重试与 `create_interval_seconds = 20` 限速保护。
+- **频率限制**：内置自动等待重试与 20 秒自动建群最小间隔限速保护。
 - **数量上限**：`groups` 模式默认创建**普通群（Basic Group）**，不占用账号 500 个超级群/频道配额；手动升级为超级群时桥接也会自动跟踪迁移并更新群 ID。
 - 若微信群非常多，可设为 `BRIDGE_MODE=topics` 使用话题模式。
 </details>

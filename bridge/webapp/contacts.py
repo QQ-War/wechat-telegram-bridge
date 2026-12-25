@@ -553,7 +553,7 @@ class ContactsWebMixin:
                 "labelsSyncing": labels_syncing,
                 "momentsUrl": moments_url,
                 "momentsPageUrl": moments_page_url,
-                "autoRename": bool(self.bridge.cfg.bridge.auto_rename),
+                "autoRename": True,
             },
             "allLabels": all_labels,
             "labelsRefreshPending": labels_refresh_pending,

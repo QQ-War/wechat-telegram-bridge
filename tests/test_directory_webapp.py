@@ -193,8 +193,6 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -204,6 +202,7 @@ class DirectoryMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.daemon = DirectoryDaemon()
         self.daemon.avatar_refreshed.extend([FRIEND_A, FRIEND_L, FRIEND_Z, WECOM_USER, OA_ID, ROOM_SAVED])
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),

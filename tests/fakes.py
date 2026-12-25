@@ -2188,9 +2188,10 @@ class BridgeTestMixin:
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=True), Path(self.tmp.name) / "config.toml")
+                     BridgeConfig(), Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         from bridge.geocoding import ReverseGeocoder
         self.b._geocoder = ReverseGeocoder(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
         await self.b.wx.http.aclose()

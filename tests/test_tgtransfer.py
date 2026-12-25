@@ -796,18 +796,23 @@ class CallsSocketResilienceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TransferConfigTests(unittest.TestCase):
-    def test_tg_transfer_workers_env_and_validation(self):
+    def test_tg_transfer_workers_toml_and_validation(self):
         with tempfile.TemporaryDirectory() as tmp:
-            cfg = load_config(
+            base_env = {
+                "TG_API_ID": "1",
+                "TG_API_HASH": "h",
+                "TG_BOT_TOKEN": "1:a",
+                "WECHAT_TOKEN": "tok",
+            }
+            cfg_default = load_config(
                 Path(tmp) / "missing.toml",
-                environ={
-                    "TG_API_ID": "1",
-                    "TG_API_HASH": "h",
-                    "TG_BOT_TOKEN": "1:a",
-                    "WECHAT_TOKEN": "tok",
-                    "TG_TRANSFER_WORKERS": "6",
-                },
+                environ={**base_env, "TG_TRANSFER_WORKERS": "6"},
             )
+            self.assertEqual(cfg_default.bridge.tg_transfer_workers, 0)
+
+            toml_path = Path(tmp) / "config.toml"
+            toml_path.write_text("[bridge]\ntg_transfer_workers = 6\n", encoding="utf-8")
+            cfg = load_config(toml_path, environ=base_env)
             self.assertEqual(cfg.bridge.tg_transfer_workers, 6)
 
             with self.assertRaises(ValueError):

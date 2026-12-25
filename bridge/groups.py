@@ -649,8 +649,7 @@ class GroupsMixin:
             self._forget_names(room)
             noun = self._thread_noun(room)
             done = f"已把群备注改为 <b>{_esc(target)}</b>" if target else "已清除群备注"
-            follow = f"，{noun}标题会跟着更新" if self.cfg.bridge.auto_rename else ""
-            await (say_done or say)(f"✅ {done}（仅自己可见）{follow}。")
+            await (say_done or say)(f"✅ {done}（仅自己可见），{noun}标题会跟着更新。")
             await self.on_wx_profile_changed(room, asked=True)
         else:
             await self._say_outcome(say, status, detail, str(op.get("id") or ""), what)
@@ -1349,7 +1348,7 @@ class GroupsMixin:
         members: list[dict] | None,
     ) -> bool:
         """Seed a baseline snapshot without extra I/O when a group's roster is already loaded."""
-        if not room or not is_group_id(room) or not self.cfg.bridge.group_system_notices:
+        if not room or not is_group_id(room):
             return False
         if self._dest_for_thread(room) is None or self._load_group_snapshot(room) is not None:
             return False
@@ -1371,7 +1370,7 @@ class GroupsMixin:
                 self.web_app.invalidate_group(None, keep_meta=True)
             return
         await self.on_wx_profile_changed(gid, raise_transient=True)
-        if not self.cfg.bridge.group_system_notices or not self.wx_ready or not is_group_id(gid):
+        if not self.wx_ready or not is_group_id(gid):
             return
         dest = self._dest_for_thread(gid)
         if dest is None:
@@ -1480,7 +1479,7 @@ class GroupsMixin:
 
     async def seed_group_snapshots(self) -> int:
         """Silently build baseline snapshots for bridged groups that do not have one yet."""
-        if not self.cfg.bridge.group_system_notices or not self.wx_ready:
+        if not self.wx_ready:
             return 0
         rooms: list[str] = []
         seen: set[str] = set()

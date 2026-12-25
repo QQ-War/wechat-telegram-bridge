@@ -67,14 +67,13 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.user.created, ["👥 Team"])
         self.assertEqual(self.b.bot.sent[-1].text, "<b>Alice in group</b>：\nhey")
 
-    async def test_non_live_and_official_accounts_skipped(self):
-        self.b.cfg.bridge.bridge_official_accounts = False
-        self.daemon.add_thread("gh_news", "News")
-        self.daemon.threads["gh_news"]["classification"] = {"category": "business"}
-        self.daemon.add_message("o1", "gh_news")
+    async def test_non_live_and_skip_threads_skipped(self):
+        self.b.cfg.bridge.skip_threads = ["wxid_skip"]
+        self.daemon.add_thread("wxid_skip", "Skipped")
+        self.daemon.add_message("s1", "wxid_skip")
         self.daemon.add_thread("wxid_old", "Old")
         self.daemon.add_message("h1", "wxid_old")
-        await self.event("o1", "gh_news")
+        await self.event("s1", "wxid_skip")
         await self.event("h1", "wxid_old", origin="sync")
         self.assertEqual(self.b.user.created, [])
 
@@ -155,11 +154,13 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((data, why), (AVATAR, ""))
 
     async def test_avatar_failure_reason_reported(self):
+        from unittest import mock
+
         self.daemon.avatar_op = {"id": "avop", "state": "failed", "result": {"code": "avatar_not_advertised"}}
         self.daemon.add_thread("wxid_bob", "Bob")
         self.daemon.add_message("m1", "wxid_bob", "hi")
-        self.b.cfg.bridge.sync_avatar = False
-        await self.event("m1", "wxid_bob")
+        with mock.patch.object(self.b, "_init_chat", new=mock.AsyncMock()):
+            await self.event("m1", "wxid_bob")
         chat = self.b.store.chat_for_thread("wxid_bob")
         await self.b.on_tg_message(tg_event(chat, 7000, "/avatar"))
         self.assertEqual(self.b.bot.sent[-1].text, "没有拿到这个会话的微信头像（refresh failed: avatar_not_advertised）")
@@ -1129,22 +1130,6 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(len(self.b.bot.sent), sent_before)
 
-        # 5) Outgoing file_upload_completed respects forward_outgoing=False
-        self.b.cfg.bridge.forward_outgoing = False
-        self.daemon.add_message(
-            "up_out", "wxid_bob", "mine.pdf",
-            type_=49, appMessageType=6, direction="outgoing", sender="wxid_self", server="7012",
-            createdAt="2026-12-06T10:07:00Z",
-        )
-        await self.b.handle_event({
-            "cursor": "16", "kind": "message.updated", "createdAt": "2026-12-06T10:07:00Z",
-            "data": {
-                "messageId": "up_out", "threadId": "wxid_bob", "origin": "live",
-                "direction": "outgoing", "change": "file_upload_completed",
-            },
-        })
-        self.assertEqual(len(self.b.bot.sent), sent_before)
-
     async def test_attachment_failure_renders_friendly_reason(self):
         self.daemon.add_thread("room@chatroom", "Team", kind="group")
         self.daemon.add_message("oi1", "room@chatroom", None, type_=3, sender="10000000000000001@openim")
@@ -1301,19 +1286,17 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
     async def test_tg_emoji_to_wechat_optional_reverse_mapping(self):
         from bridge.config import BridgeConfig, load_config
 
-        # 1) Config & env parsing (defaults to False)
+        # 1) Config & TOML parsing (defaults to False; EMOJI_TO_WECHAT env var is ignored)
         base_env = {"TG_API_ID": "1", "TG_API_HASH": "h", "TG_BOT_TOKEN": "b", "WECHAT_TOKEN": "t"}
         with tempfile.TemporaryDirectory() as tmp:
             cfg = load_config(Path(tmp) / "missing.toml", base_env)
             self.assertFalse(cfg.bridge.emoji_to_wechat)
             cfg = load_config(Path(tmp) / "missing.toml", {**base_env, "EMOJI_TO_WECHAT": "true"})
-            self.assertTrue(cfg.bridge.emoji_to_wechat)
-            with self.assertRaisesRegex(ValueError, "EMOJI_TO_WECHAT"):
-                load_config(Path(tmp) / "missing.toml", {**base_env, "EMOJI_TO_WECHAT": "maybe"})
+            self.assertFalse(cfg.bridge.emoji_to_wechat)
             toml_path = Path(tmp) / "config.toml"
             toml_path.write_text("[bridge]\nemoji_to_wechat = true\n", encoding="utf-8")
             self.assertTrue(load_config(toml_path, base_env).bridge.emoji_to_wechat)
-            self.assertFalse(load_config(toml_path, {**base_env, "EMOJI_TO_WECHAT": "0"}).bridge.emoji_to_wechat)
+            self.assertTrue(load_config(toml_path, {**base_env, "EMOJI_TO_WECHAT": "0"}).bridge.emoji_to_wechat)
             with self.assertRaisesRegex(ValueError, "emoji_to_wechat must be true or false"):
                 BridgeConfig(emoji_to_wechat="true")  # type: ignore[arg-type]
 
@@ -1888,8 +1871,6 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.daemon.send_error = None
 
     async def test_v400_pat_rendering_silence_404_and_removed_recall(self):
-        self.b.cfg.bridge.forward_outgoing = True
-        self.b.cfg.bridge.outgoing_silent = False
         self.b._self_wxid = "wxid_self"
         self.daemon.add_thread("wxid_alice", "Alice")
         self.daemon.add_thread("room@chatroom", "DemoGroup", kind="group")
@@ -2032,13 +2013,13 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(sent_card.kwargs.get("caption"))  # @finder omitted
         self.assertIsNone(sent_card.kwargs.get("buttons"))  # no add/open button
 
-        # Text-only fallback for Channels contact card
-        self.b.cfg.bridge.link_card_images = False
+        # Text-only fallback for Channels contact card when card rendering is unavailable
         self.daemon.add_message(
             "ch_card_2", "wxid_alice", "[Channels contact card]\nStudio Acoustic",
             type_=49, appMessageType=50, server="7302", summary=channels_summary,
         )
-        await self.event("ch_card_2", "wxid_alice")
+        with mock.patch("bridge.cards.render_contact_card", return_value=None):
+            await self.event("ch_card_2", "wxid_alice")
         txt_card = self.b.bot.sent[-1]
         self.assertIsNone(txt_card.file)
         self.assertIn("🎬 <b>视频号名片</b> · 已认证", txt_card.text)
@@ -2370,7 +2351,27 @@ class StreamTests(unittest.IsolatedAsyncioTestCase):
 
 class ConfigTests(unittest.TestCase):
     def test_env_only_and_token_file(self):
-        from bridge.config import load_config
+        from bridge.config import ENV, load_config
+
+        self.assertEqual(
+            set(ENV),
+            {
+                "TG_API_ID",
+                "TG_API_HASH",
+                "TG_BOT_TOKEN",
+                "TG_PROXY",
+                "TG_BOT_API_URL",
+                "WECHAT_URL",
+                "WECHAT_TOKEN",
+                "WECHAT_TOKEN_FILE",
+                "BRIDGE_DATA_DIR",
+                "BRIDGE_MODE",
+                "WEB_APP_URL",
+                "WEB_APP_NAME",
+                "TENCENT_MAP_KEY",
+                "AMAP_KEY",
+            },
+        )
         with tempfile.TemporaryDirectory() as tmp:
             tok = Path(tmp) / "tok"
             tok.write_text("abc123\n", encoding="utf-8")
@@ -2382,40 +2383,108 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "TG_BOT_TOKEN"):
                 load_config(Path(tmp) / "missing.toml", {k: v for k, v in env.items() if k != "TG_BOT_TOKEN"})
             self.assertEqual((cfg.bridge.mode, cfg.bridge.forum_chat), ("groups", 0))
-            cfg = load_config(Path(tmp) / "missing.toml",
-                              {**env, "BRIDGE_MODE": "Topic", "TG_FORUM_CHAT": "-1001234567890"})
-            self.assertEqual((cfg.bridge.mode, cfg.bridge.forum_chat), ("topics", -1001234567890))
+            cfg = load_config(Path(tmp) / "missing.toml", {**env, "BRIDGE_MODE": "Topic"})
+            self.assertEqual(cfg.bridge.mode, "topics")
             with self.assertRaisesRegex(ValueError, "mode"):
                 load_config(Path(tmp) / "missing.toml", {**env, "BRIDGE_MODE": "channels"})
-            with self.assertRaisesRegex(ValueError, "TG_FORUM_CHAT"):
-                load_config(Path(tmp) / "missing.toml", {**env, "TG_FORUM_CHAT": "my group"})
             self.assertFalse(cfg.bridge.auto_relogin)
-            cfg = load_config(Path(tmp) / "missing.toml", {**env, "AUTO_RELOGIN": "true"})
-            self.assertTrue(cfg.bridge.auto_relogin)
-            cfg = load_config(Path(tmp) / "missing.toml", {**env, "AUTO_RELOGIN": "0"})
+            self.assertEqual(cfg.bridge.official_accounts_forum_chat, 0)
+
+            # Fine-grained settings moved to config.toml ignore legacy env vars and keep defaults
+            cfg = load_config(
+                Path(tmp) / "missing.toml",
+                {
+                    **env,
+                    "AUTO_RELOGIN": "true",
+                    "TG_FORUM_CHAT": "-1001234567890",
+                    "BRIDGE_OFFICIAL_ACCOUNTS": "false",
+                    "TG_OA_FORUM_CHAT": "-1008888",
+                    "WECHAT_ACCOUNT": "acc-env",
+                    "XHS_DIRECT_MEDIA": "false",
+                },
+            )
             self.assertFalse(cfg.bridge.auto_relogin)
-            with self.assertRaisesRegex(ValueError, "AUTO_RELOGIN"):
-                load_config(Path(tmp) / "missing.toml", {**env, "AUTO_RELOGIN": "maybe"})
+            self.assertEqual(cfg.bridge.forum_chat, 0)
+            self.assertEqual(cfg.bridge.official_accounts_forum_chat, 0)
+            self.assertEqual(cfg.wechat.account, "")
+
+            # Removed always-on/fixed keys are rejected in config.toml
+            for removed_key in (
+                "bridge_groups",
+                "bridge_official_accounts",
+                "forward_outgoing",
+                "outgoing_silent",
+                "sync_avatar",
+                "mark_read_on_reply",
+                "create_interval_seconds",
+                "max_media_mb",
+                "call_notifications",
+                "link_card_images",
+                "article_reader",
+                "xhs_reader",
+                "xhs_direct_media",
+                "douyin_reader",
+                "bilibili_reader",
+                "links_in_app",
+                "friend_requests",
+                "moment_notifications",
+                "group_system_notices",
+                "typing_indicator",
+                "auto_rename",
+                "gif_as_sticker",
+            ):
+                bad_key_path = Path(tmp) / f"removed_{removed_key}.toml"
+                bad_key_path.write_text(f"[bridge]\n{removed_key} = false\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "unknown keys"):
+                    load_config(bad_key_path, env)
+
             toml_path = Path(tmp) / "config.toml"
             toml_path.write_text(
+                '[wechat]\naccount = "acc-toml"\n'
                 "[bridge]\n"
+                "forum_chat = -1001234567890\n"
                 "auto_relogin = true\n"
                 "auto_relogin_delay_min = 30\n"
                 "auto_relogin_delay_max = 90\n"
                 "auto_relogin_timeout_seconds = 45\n"
-                "auto_relogin_cooldown_seconds = 1800\n",
+                "auto_relogin_cooldown_seconds = 1800\n"
+                "official_accounts_forum_chat = -1008888\n",
                 encoding="utf-8",
             )
-            cfg = load_config(toml_path, env)
+            cfg = load_config(
+                toml_path,
+                {**env, "WEB_APP_URL": "https://env.example.com/", "TENCENT_MAP_KEY": "tk-env"},
+            )
+            self.assertEqual(cfg.wechat.account, "acc-toml")
+            self.assertEqual(cfg.bridge.forum_chat, -1001234567890)
             self.assertTrue(cfg.bridge.auto_relogin)
             self.assertEqual(
                 (cfg.bridge.auto_relogin_delay_min, cfg.bridge.auto_relogin_delay_max,
                  cfg.bridge.auto_relogin_timeout_seconds, cfg.bridge.auto_relogin_cooldown_seconds),
                 (30.0, 90.0, 45.0, 1800.0),
             )
-            # Environment variable overrides config.toml
-            cfg = load_config(toml_path, {**env, "AUTO_RELOGIN": "false"})
-            self.assertFalse(cfg.bridge.auto_relogin)
+            self.assertEqual(cfg.bridge.official_accounts_forum_chat, -1008888)
+            self.assertEqual(cfg.bridge.web_app_url, "https://env.example.com")
+            self.assertEqual(cfg.bridge.tencent_map_key, "tk-env")
+
+            # Env-only keys and [telegram] section are rejected in config.toml
+            for bad_toml, expected_err in (
+                ('[telegram]\napi_id = 123\n', r"\[telegram\].*environment variables"),
+                ('[wechat]\nbase_url = "http://127.0.0.1:6174"\n', "WECHAT_URL"),
+                ('[wechat]\ntoken = "secret"\n', "WECHAT_TOKEN"),
+                ('[wechat]\ntoken_file = "/tmp/tok"\n', "WECHAT_TOKEN_FILE"),
+                ('[bridge]\ndata_dir = "data"\n', "BRIDGE_DATA_DIR"),
+                ('[bridge]\nmode = "topics"\n', "BRIDGE_MODE"),
+                ('[bridge]\nweb_app_url = "https://toml.example.com"\n', "WEB_APP_URL"),
+                ('[bridge]\nweb_app_name = "app"\n', "WEB_APP_NAME"),
+                ('[bridge]\ntencent_map_key = "tk"\n', "TENCENT_MAP_KEY"),
+                ('[bridge]\namap_key = "ak"\n', "AMAP_KEY"),
+            ):
+                bad_path = Path(tmp) / "bad_env_in_toml.toml"
+                bad_path.write_text(bad_toml, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, expected_err):
+                    load_config(bad_path, env)
+
             with self.assertRaisesRegex(ValueError, "auto_relogin_delay_min/max"):
                 BridgeConfig(auto_relogin_delay_min=100, auto_relogin_delay_max=50)
             with self.assertRaisesRegex(ValueError, "auto_relogin_timeout_seconds"):
@@ -2424,17 +2493,8 @@ class ConfigTests(unittest.TestCase):
                 BridgeConfig(auto_relogin_cooldown_seconds=-1)
             with self.assertRaisesRegex(ValueError, "auto_relogin must be true or false"):
                 BridgeConfig(auto_relogin="false")  # type: ignore[arg-type]
-            self.assertTrue(cfg.bridge.bridge_official_accounts)
-            cfg = load_config(
-                Path(tmp) / "missing.toml",
-                {**env, "BRIDGE_OFFICIAL_ACCOUNTS": "false", "TG_OA_FORUM_CHAT": "-1008888"},
-            )
-            self.assertEqual((cfg.bridge.bridge_official_accounts, cfg.bridge.official_accounts_forum_chat),
-                             (False, -1008888))
-            with self.assertRaisesRegex(ValueError, "TG_OA_FORUM_CHAT"):
-                load_config(Path(tmp) / "missing.toml", {**env, "TG_OA_FORUM_CHAT": "not-a-number"})
-            with self.assertRaisesRegex(ValueError, "BRIDGE_OFFICIAL_ACCOUNTS"):
-                load_config(Path(tmp) / "missing.toml", {**env, "BRIDGE_OFFICIAL_ACCOUNTS": "nope"})
+            with self.assertRaisesRegex(ValueError, "official_accounts_forum_chat"):
+                BridgeConfig(official_accounts_forum_chat=True)  # type: ignore[arg-type]
 
 
 class WeChatClientTimeoutAndRetryTests(unittest.IsolatedAsyncioTestCase):

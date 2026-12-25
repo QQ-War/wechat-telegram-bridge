@@ -32,9 +32,10 @@ class TopicModeTests(unittest.IsolatedAsyncioTestCase):
 
     async def make_bridge(self, **bridge_kw):
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(mode="topics", create_interval_seconds=0, **bridge_kw),
+                     BridgeConfig(mode="topics", **bridge_kw),
                      Path(self.tmp.name) / "config.toml")
         b = Bridge(cfg, user_client=None, bot_client=FakeForumBot())
+        b._create_interval_seconds = 0.0
         await b.wx.http.aclose()
         b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                       headers={"Authorization": "Bearer secret-token"})
@@ -168,9 +169,9 @@ class TopicModeTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_forum_message(forum_event(FORUM, 9201, "/link", topic=None))
         self.assertIn("请打开要绑定的话题", self.b.bot.sent[-1].text)
 
-        # /forum: refused while TG_FORUM_CHAT pins another group, and in a group without topics.
+        # /forum: refused while forum_chat pins another group, and in a group without topics.
         await self.b.on_forum_message(forum_event(-1007777, 9202, "/forum"))
-        self.assertIn("TG_FORUM_CHAT", self.b.bot.sent[-1].text)
+        self.assertIn("forum_chat", self.b.bot.sent[-1].text)
         self.b.cfg.bridge.forum_chat = 0
         await self.b.on_forum_message(forum_event(-1007777, 9203, "/forum@mybot", is_forum=False))
         self.assertIn("还没有开启「话题」", self.b.bot.sent[-1].text)
@@ -467,7 +468,7 @@ class TopicModeTests(unittest.IsolatedAsyncioTestCase):
         self.b.store.link_topic_group("wxid_carol", -605, "Carol Topic-Mode Group")
         self.b.store.link("wxid_carol", -501, "Carol Groups-Mode Group")
         cfg_g = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                       BridgeConfig(mode="groups", create_interval_seconds=0, official_accounts_forum_chat=OA_FORUM),
+                       BridgeConfig(mode="groups", official_accounts_forum_chat=OA_FORUM),
                        Path(self.tmp.name) / "config.toml")
         gb = Bridge(cfg_g, user_client=None, bot_client=None)
         try:
@@ -534,13 +535,14 @@ class OfficialAccountTopicsTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.daemon = FakeDaemon()
-        self.b = await self.make_bridge(bridge_official_accounts=True, official_accounts_forum_chat=OA_FORUM)
+        self.b = await self.make_bridge(official_accounts_forum_chat=OA_FORUM)
 
     async def make_bridge(self, *, mode: str = "groups", **bridge_kw):
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(mode=mode, create_interval_seconds=0, sync_avatar=True, **bridge_kw),
+                     BridgeConfig(mode=mode, **bridge_kw),
                      Path(self.tmp.name) / "config.toml")
         b = Bridge(cfg, user_client=None if mode == "topics" else FakeUser(), bot_client=FakeForumBot())
+        b._create_interval_seconds = 0.0
         await b.wx.http.aclose()
         b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                       headers={"Authorization": "Bearer secret-token"})
@@ -672,19 +674,18 @@ class OfficialAccountTopicsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.b.store.chat_for_thread("gh_news"))
 
     async def test_oaforum_command_and_open_noun_and_separate_forum_in_topics_mode(self):
-        # Fixed by TG_OA_FORUM_CHAT -> cannot change via /oaforum.
+        # Fixed by official_accounts_forum_chat -> cannot change via /oaforum.
         await self.b.on_forum_message(forum_event(-1009000000003, 9600, "/oaforum"))
-        self.assertIn("TG_OA_FORUM_CHAT", self.b.bot.sent[-1].text)
+        self.assertIn("official_accounts_forum_chat", self.b.bot.sent[-1].text)
 
-        # Unpin config -> non-forum rejected, forum accepted, warning shown if bridge_official_accounts=False.
+        # Unpin config -> non-forum rejected, forum accepted.
         self.b.cfg.bridge.official_accounts_forum_chat = 0
-        self.b.cfg.bridge.bridge_official_accounts = False
         await self.b.on_forum_message(forum_event(-1009000000003, 9601, "/oaforum", is_forum=False))
         self.assertIn("还没有开启「话题」", self.b.bot.sent[-1].text)
         await self.b.on_forum_message(forum_event(-1009000000003, 9602, "/oaforum"))
         self.assertEqual((self.b.oa_forum_chat, self.b.store.get("oa_forum_chat")),
                          (-1009000000003, "-1009000000003"))
-        self.assertIn("BRIDGE_OFFICIAL_ACCOUNTS=true", self.b.bot.sent[-1].text)
+        self.assertIn("公众号/服务号专用话题群", self.b.bot.sent[-1].text)
 
         # /open reports "话题" for OA and "群" for a normal friend.
         self.daemon.add_thread("gh_news", "Daily News")
@@ -711,7 +712,7 @@ class OfficialAccountTopicsTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.b = await self.make_bridge(
-            mode="topics", forum_chat=FORUM, bridge_official_accounts=True, official_accounts_forum_chat=OA_FORUM,
+            mode="topics", forum_chat=FORUM, official_accounts_forum_chat=OA_FORUM,
         )
         self.daemon.add_message("m1", "wxid_bob", "hi")
         self.daemon.add_message("o1", "gh_news", "article")

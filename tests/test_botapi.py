@@ -331,6 +331,7 @@ class BotApiConfigTests(unittest.TestCase):
 
             # Bridge(cfg) in groups mode wires BotApiClient with user=None and bot_only=True.
             b = Bridge(cfg)
+            b._create_interval_seconds = 0.0
             try:
                 self.assertIsNone(b.user)
                 self.assertTrue(b.bot_only)
@@ -356,7 +357,7 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(bot_token=self.tg_server.token, api_url=api_url),
-            BridgeConfig(mode=mode, forum_chat=forum_chat, create_interval_seconds=0, sync_avatar=True),
+            BridgeConfig(mode=mode, forum_chat=forum_chat),
             Path(self.tmp.name) / "config.toml",
         )
         bot = BotApiClient(
@@ -367,6 +368,7 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             poll_timeout=0,
         )
         self.b = Bridge(cfg, bot_client=bot)
+        self.b._create_interval_seconds = 0.0
         from bridge.geocoding import ReverseGeocoder
         self.b._geocoder = ReverseGeocoder(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
         self.b._card_commit_wait = 0.0

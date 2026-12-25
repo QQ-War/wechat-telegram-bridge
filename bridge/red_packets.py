@@ -759,8 +759,8 @@ class RedPacketsMixin:
         return mid, thread_id, rpid
 
     async def _render_red_packet_card_media(self, msg: dict, *, amount_cents: int = 0) -> Media | None:
-        """Render a WeChat-style red packet PNG card when `link_card_images` is enabled, else None."""
-        if not self.cfg.bridge.link_card_images or not is_red_packet_message(msg):
+        """Render a WeChat-style red packet PNG card, or None if unavailable."""
+        if not is_red_packet_message(msg):
             return None
         summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
         thread_id = str(msg.get("threadId") or "")

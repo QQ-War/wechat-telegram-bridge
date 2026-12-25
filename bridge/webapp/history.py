@@ -1342,7 +1342,7 @@ class HistoryWebMixin:
         elif item_kind in ("image", "sticker"):
             max_bytes = 25 * 1024 * 1024
         else:
-            max_bytes = max(50 * 1024 * 1024, self.bridge.cfg.bridge.max_media_mb * 1024 * 1024)
+            max_bytes = max(50 * 1024 * 1024, self.bridge.max_media)
 
         def _history_media_error_response(raw_code: object, *, http_status: int | None = None) -> web.Response:
             code = str(raw_code or "下载失败")

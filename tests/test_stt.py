@@ -30,20 +30,10 @@ class _FakeVoiceMessage:
 
 
 class VoiceSttConfigCleanupTests(unittest.TestCase):
-    def test_removed_cf_stt_env_and_toml_keys_ignored_cleanly(self):
+    def test_removed_cf_stt_toml_keys_rejected_and_env_ignored(self):
         base_env = {"TG_BOT_TOKEN": "123:tok", "WECHAT_TOKEN": "wx-tok"}
         with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.toml"
-            cfg_path.write_text(
-                '[bridge]\n'
-                'cf_account_id = "legacy_acc"\n'
-                'cf_api_token = "legacy_tok"\n'
-                'voice_stt_model = "@cf/openai/whisper-large-v3-turbo"\n'
-                'voice_stt_language = "zh"\n'
-                'voice_stt_prompt = "old prompt"\n'
-                'voice_stt_proxy = "socks5://127.0.0.1:7890"\n',
-                encoding="utf-8",
-            )
+            cfg_path = Path(tmp) / "missing.toml"
             cfg = load_config(cfg_path, {
                 **base_env,
                 "CF_ACCOUNT_ID": "env_acc",
@@ -55,11 +45,11 @@ class VoiceSttConfigCleanupTests(unittest.TestCase):
             self.assertFalse(hasattr(cfg.bridge, "voice_stt_enabled"))
             self.assertFalse(hasattr(cfg.bridge, "voice_stt_model"))
 
-            # Unknown non-deprecated keys still raise ValueError
-            bad_path = Path(tmp) / "bad.toml"
-            bad_path.write_text('[bridge]\nnot_a_real_key = true\n', encoding="utf-8")
-            with self.assertRaises(ValueError):
-                load_config(bad_path, base_env)
+            # Removed Cloudflare STT TOML keys raise ValueError
+            legacy_path = Path(tmp) / "legacy.toml"
+            legacy_path.write_text('[bridge]\ncf_account_id = "legacy_acc"\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unknown keys"):
+                load_config(legacy_path, base_env)
 
 
 class VoiceTranscribeBridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
@@ -360,13 +350,12 @@ class VoiceTranscribeBotApiTests(unittest.IsolatedAsyncioTestCase):
             BridgeConfig(
                 mode="topics",
                 forum_chat=FORUM,
-                create_interval_seconds=0,
-                sync_avatar=False,
-            ),
+                ),
             Path(self.tmp.name) / "config.toml",
         )
         bot = BotApiClient(self.tg_server.token, state_dir=Path(self.tmp.name), http_client=self.tg_http)
         self.b = Bridge(cfg, bot_client=bot)
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),

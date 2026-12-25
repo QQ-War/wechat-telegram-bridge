@@ -397,7 +397,7 @@ class GroupsWebMixin:
                 "canManagePins": bool(is_in_group and not is_wecom and is_manager),
                 "canLeave": bool(is_in_group),
                 "qrUrl": f"{self.prefix}/group/{quote(eid)}/qr?ticket={t_q}" if is_in_group else "",
-                "autoRename": bool(self.bridge.cfg.bridge.auto_rename),
+                "autoRename": True,
             },
             "members": members_out,
         }

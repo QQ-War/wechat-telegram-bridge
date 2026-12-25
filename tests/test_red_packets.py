@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from urllib.parse import urlencode
 
 import aiohttp
@@ -227,11 +228,12 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -408,9 +410,8 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("?startapp=p_", self._btn_url(btns_unc[1][0]))
 
     async def test_one_click_open_done_syncs_message_and_replies_with_receipt(self):
-        # Plain-text mode (`link_card_images=False`) keeps text status updates and compact receipt reply
+        # Plain-text fallback when card rendering returns None keeps text status updates and compact receipt reply
         # without noisy `已存入零钱` boilerplate.
-        self.b.cfg.bridge.link_card_images = False
         long_mid = "bXNnXzA6TXNnXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2Nzg5YWJjZGVmOjAwMDAx"
         self._add_rp(long_mid, ROOM, status="unopened", greeting="发个红包", server="7201")
         async def _noop():
@@ -419,41 +420,42 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
             red_packet_link=lambda rpid: f"https://t.me/mybot/app?startapp=p_{rpid}",
             stop=_noop,
         )
-        await self.b.handle_event({"cursor": "10", "kind": "message.committed",
-                                   "data": {"messageId": long_mid, "threadId": ROOM, "origin": "live"}})
-        bridged = self.b.bot.sent[-1]
-        self.assertEqual([b.text for b in self._flat_buttons(bridged.kwargs["buttons"])], ["🧧 拆红包", "📋 查看详情"])
-        open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
-        self.assertLessEqual(len(open_cb), 64)
-        # Never calls GET /red-packet automatically on arrival.
-        self.assertEqual(self.daemon.red_packet_inspects, [])
+        with mock.patch("bridge.cards.render_red_packet_card", return_value=None):
+            await self.b.handle_event({"cursor": "10", "kind": "message.committed",
+                                       "data": {"messageId": long_mid, "threadId": ROOM, "origin": "live"}})
+            bridged = self.b.bot.sent[-1]
+            self.assertEqual([b.text for b in self._flat_buttons(bridged.kwargs["buttons"])], ["🧧 拆红包", "📋 查看详情"])
+            open_cb = self._btn_data(bridged.kwargs["buttons"][0][0])
+            self.assertLessEqual(len(open_cb), 64)
+            # Never calls GET /red-packet automatically on arrival.
+            self.assertEqual(self.daemon.red_packet_inspects, [])
 
-        self.daemon.red_packet_open_results[long_mid] = {
-            "messageId": long_mid,
-            "outcome": "done",
-            "sent": True,
-            "kind": "lucky_draw",
-            "redPacketStatus": "opened",
-            "senderName": "小王",
-            "wishing": "发个红包",
-            "systemMessage": "你领取了小王的红包",
-            "detail": {
-                "amountCents": 888,
-                "receivedCount": 2,
-                "receivedAmountCents": 1888,
-                "totalCount": 5,
-                "totalAmountCents": 2000,
-                "changeWording": "已存入零钱，可直接消费",
-                "records": [
-                    {"recipientName": "老李", "amountCents": 1000, "gameTips": "手气最佳"},
-                    {"recipientName": "我", "amountCents": 888},
-                ],
-                "nextOffset": None,
-                "beforeTimestamp": None,
-            },
-        }
-        ev = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
-        await self.b.on_bot_callback(ev)
+            self.daemon.red_packet_open_results[long_mid] = {
+                "messageId": long_mid,
+                "outcome": "done",
+                "sent": True,
+                "kind": "lucky_draw",
+                "redPacketStatus": "opened",
+                "senderName": "小王",
+                "wishing": "发个红包",
+                "systemMessage": "你领取了小王的红包",
+                "detail": {
+                    "amountCents": 888,
+                    "receivedCount": 2,
+                    "receivedAmountCents": 1888,
+                    "totalCount": 5,
+                    "totalAmountCents": 2000,
+                    "changeWording": "已存入零钱，可直接消费",
+                    "records": [
+                        {"recipientName": "老李", "amountCents": 1000, "gameTips": "手气最佳"},
+                        {"recipientName": "我", "amountCents": 888},
+                    ],
+                    "nextOffset": None,
+                    "beforeTimestamp": None,
+                },
+            }
+            ev = _CallbackEvent(999, open_cb, chat_id=self.room_chat, msg_id=bridged.id)
+            await self.b.on_bot_callback(ev)
 
         self.assertEqual(self.daemon.red_packet_opens, [long_mid])
         self.assertIn("¥8.88", ev.answers[-1][0])
@@ -789,14 +791,13 @@ class RedPacketBotTests(unittest.IsolatedAsyncioTestCase):
         #    and compact receipt reply WITHOUT "已存入零钱".
         mid_legacy = "rp_legacy_txt"
         self._add_rp(mid_legacy, BOB, status="unopened", server="8802")
-        self.b.cfg.bridge.link_card_images = False
-        await self.b.handle_event({"cursor": "92", "kind": "message.committed",
-                                   "data": {"messageId": mid_legacy, "threadId": BOB, "origin": "live"}})
+        with mock.patch("bridge.cards.render_red_packet_card", return_value=None):
+            await self.b.handle_event({"cursor": "92", "kind": "message.committed",
+                                       "data": {"messageId": mid_legacy, "threadId": BOB, "origin": "live"}})
         legacy_msg = self.b.bot.sent[-1]
         self.assertIsNone(legacy_msg.file)
         legacy_cb = self._btn_data(legacy_msg.kwargs["buttons"][0][0])
 
-        self.b.cfg.bridge.link_card_images = True
         orig_edit = self.b.bot.edit_message
 
         async def reject_media_on_legacy(chat, msg_id, text=None, **kw):
@@ -977,8 +978,6 @@ class RedPacketWebAppTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -988,6 +987,7 @@ class RedPacketWebAppTests(unittest.IsolatedAsyncioTestCase):
         self.daemon = FakeDaemon()
         self.daemon.avatar_refreshed.extend([BOB, ALICE])
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -1279,8 +1279,6 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -1290,6 +1288,7 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.daemon = FakeDaemon()
         self.daemon.avatar_refreshed.extend([BOB, ALICE, "wxid_page2"])
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -1504,11 +1503,9 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
             nb_edit = next(e for e in reversed(self.b.bot.edited) if e[1] == non_bridged_msg_id)
             self.assertEqual([b.text for b in self._flat(nb_edit[3]["buttons"])], ["🧧 查看红包详情"])
 
-            # 2) Important #3: pure-Bot text-mode `settled` with nextOffset attaches [查看领取详情], NOT [下一页];
+            # 2) Important #3: plain-text fallback `settled` with nextOffset attaches [查看领取详情], NOT [下一页];
             #    and `done` with detail=None also attaches [查看领取详情]
-            saved_cards = self.b.cfg.bridge.link_card_images
-            self.b.cfg.bridge.link_card_images = False
-            try:
+            with mock.patch("bridge.cards.render_red_packet_card", return_value=None):
                 mid_s = "rp_i3_settled"
                 bridged_s, rpid_s = await self._deliver_rp(mid_s, server="9505")
                 self.daemon.red_packet_open_results[mid_s] = {
@@ -1543,8 +1540,6 @@ class RedPacketReviewRegressionTests(unittest.IsolatedAsyncioTestCase):
                 await self.b.on_bot_callback(ev_d)
                 d_btns = [b.text for b in self._flat(self.b.bot.sent[-1].kwargs.get("buttons"))]
                 self.assertEqual(d_btns, ["📋 查看领取详情"])
-            finally:
-                self.b.cfg.bridge.link_card_images = saved_cards
 
             # 3) Important #5: `rp_refresh` on unopened group detail card preserves [拆红包]
             mid_g = "rp_i5_grp"

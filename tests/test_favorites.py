@@ -513,11 +513,12 @@ class FavoritesTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FavDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -821,8 +822,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token=self.bot_token),
             BridgeConfig(
-                create_interval_seconds=0,
-                sync_avatar=False,
                 web_app_url="https://example.com/wxcall",
                 web_app_listen="127.0.0.1:0",
                 web_app_name="app",
@@ -831,6 +830,7 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         )
         self.daemon = FavDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -1302,27 +1302,6 @@ class FavoritesMiniAppTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(rlinks[dy_url].startswith("https://t.me/mybot/app?startapp=r_"))
         self.assertTrue(rlinks[xhs_url].startswith("/wxcall/read/") and rlinks[xhs_url].endswith("?back=1"))
         self.assertNotIn(tg_url, rlinks)
-
-        self.b.cfg.bridge.links_in_app = False
-        try:
-            async with self.http.post(
-                f"{self.base}/favorites/list/data",
-                json={"action": "detail", "favId": 120, "ticket": d_note["ticket"]},
-            ) as r:
-                self.assertEqual(r.status, 200)
-                d_oa_off = await r.json()
-            self.assertEqual(d_oa_off["item"]["link"]["readerUrl"], "")
-            self.b.cfg.bridge.xhs_reader = False
-            async with self.http.post(
-                f"{self.base}/favorites/list/data",
-                json={"action": "detail", "favId": 122, "ticket": d_note["ticket"]},
-            ) as r:
-                self.assertEqual(r.status, 200)
-                d_off = await r.json()
-            self.assertEqual(d_off["item"]["link"]["readerUrl"], "")
-        finally:
-            self.b.cfg.bridge.links_in_app = True
-            self.b.cfg.bridge.xhs_reader = True
 
         html_src = load_text("favorites.html")
         self.assertIn("openShareUrl(fav.link.url, fav.link.readerUrl || '')", html_src)

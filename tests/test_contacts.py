@@ -31,10 +31,11 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
 
     async def make_bridge(self, **bridge_kw):
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False, **bridge_kw),
+                     BridgeConfig(**bridge_kw),
                      Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})
@@ -108,13 +109,6 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         await self.fr_event("done")
         await self.fr_event("missing")
         await self.fr_event("old", operationId="op1", action="accept")
-        self.assertEqual(self.b.bot.sent, [])
-
-        await self.b.close()
-        self.b.store.db.close()
-        await self.make_bridge(friend_requests=False)
-        self.daemon.add_request("r1", "wxid_new", "New")
-        await self.fr_event("r1")
         self.assertEqual(self.b.bot.sent, [])
 
     async def test_accept_and_chat_opens_a_group(self):
@@ -482,15 +476,6 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         await self.b.handle_event({"cursor": "5", "kind": "contact.updated", "data": {"contactId": "wxid_unbound"}})
         self.assertEqual(len(self.b.user.titles), 2)
 
-    async def test_auto_rename_can_be_turned_off(self):
-        await self.b.close()
-        self.b.store.db.close()
-        await self.make_bridge(auto_rename=False)
-        self.daemon.add_thread("wxid_bob", "Bob Boss")
-        self.b.store.link("wxid_bob", -600, "Bob")
-        await self.b.handle_event({"cursor": "1", "kind": "contact.updated", "data": {"contactId": "wxid_bob"}})
-        self.assertEqual(self.b.user.titles, [])
-
     async def test_contact_buttons_need_wechat_login(self):
         self.daemon.add_request("r1", "wxid_new", "New Friend")
         await self.fr_event("r1")
@@ -642,8 +627,8 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         friend_sent = self.b.bot.sent[-1]
         self.assertIn("发起聊天", friend_sent.kwargs["buttons"][0][0].text)
 
-        # 3) Text-only mode (`link_card_images = False`) falls back to structured blockquote card; self card has no button
-        self.b.cfg.bridge.link_card_images = False
+        # 3) Text-only fallback when card rendering returns None; self card has no button
+        from unittest import mock
         self.daemon.add_message(
             "m_card_self", "wxid_alice", body="[Shared contact]\nMe", type_=42,
             sender="wxid_alice", server="5003", createdAt="2099-01-01T00:00:00+00:00",
@@ -655,10 +640,11 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
                 "contactId": "wxid_me",
             },
         )
-        await self.b.handle_event({
-            "cursor": "22", "kind": "message.committed",
-            "data": {"messageId": "m_card_self", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
-        })
+        with mock.patch("bridge.cards.render_contact_card", return_value=None):
+            await self.b.handle_event({
+                "cursor": "22", "kind": "message.committed",
+                "data": {"messageId": "m_card_self", "threadId": "wxid_alice", "origin": "live", "direction": "incoming"},
+            })
         self_sent = self.b.bot.sent[-1]
         self.assertIsNone(self_sent.file)
         self.assertIn("🪪 <b>个人名片</b> · 本人", self_sent.text)
@@ -769,18 +755,15 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.b.user.sent[-1].file.name, "contact-card.png")
             self.assertIn("微信号：<code>bob_wx</code>", self.b.user.sent[-1].kwargs["caption"])
 
-            # 5) Text-only mode (`link_card_images = False`) falls back to blockquote text card sent as self.user
-            self.b.cfg.bridge.link_card_images = False
-            try:
+            # 5) Text-only fallback when card rendering returns None -> blockquote text card sent as self.user
+            with mock.patch("bridge.cards.render_contact_card", return_value=None):
                 await self.b.on_tg_message(tg_event(-710, 5006, "/card wxid_bob"))
-                self.assertIn(5006, self.b.user.deleted)
-                text_card = self.b.user.sent[-1]
-                self.assertIsNone(text_card.file)
-                self.assertIn("个人名片", text_card.text)
-                self.assertIn("Bobby", text_card.text)
-                self.assertIn('href="https://t.me/+bob720"', text_card.text)
-            finally:
-                self.b.cfg.bridge.link_card_images = True
+            self.assertIn(5006, self.b.user.deleted)
+            text_card = self.b.user.sent[-1]
+            self.assertIsNone(text_card.file)
+            self.assertIn("个人名片", text_card.text)
+            self.assertIn("Bobby", text_card.text)
+            self.assertIn('href="https://t.me/+bob720"', text_card.text)
 
         # 6) Unsupported targets & send errors (must NOT delete /card on failure) & private guidance
         await self.b.on_tg_message(tg_event(-710, 5004, "/card u1@openim"))
@@ -894,11 +877,12 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(mode="topics", forum_chat=FORUM, create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(mode="topics", forum_chat=FORUM),
             Path(self.tmp.name) / "topics.toml",
         )
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=None, bot_client=FakeForumBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -1163,17 +1147,14 @@ class ContactsTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(me_msg.via_bot_id)
             self.assertEqual(me_msg.file.name, "contact-card.png")
 
-            # 4) Text-only mode (`link_card_images = False`) -> sends inline article with URL button
-            self.b.cfg.bridge.link_card_images = False
-            try:
+            # 4) Text-only fallback when card rendering returns None -> sends inline article with URL button
+            with mock.patch("bridge.cards.render_contact_card", return_value=None):
                 await self.b.on_tg_message(tg_event(-710, 7004, "/card wxid_bob"))
-                text_inline = self.b.user.inline_sent[-1]
-                self.assertIsNone(text_inline.file)
-                self.assertIn("个人名片", text_inline.text)
-                self.assertIn("Bobby", text_inline.text)
-                self.assertEqual(text_inline.reply_markup.rows[0].buttons[0].type.url, "https://t.me/+bob720")
-            finally:
-                self.b.cfg.bridge.link_card_images = True
+            text_inline = self.b.user.inline_sent[-1]
+            self.assertIsNone(text_inline.file)
+            self.assertIn("个人名片", text_inline.text)
+            self.assertIn("Bobby", text_inline.text)
+            self.assertEqual(text_inline.reply_markup.rows[0].buttons[0].type.url, "https://t.me/+bob720")
 
             # 5) BotInlineDisabledError -> cleanly falls back to direct self.user.send_file with caption jump link
             self.b.user.inline_error = errors.BotInlineDisabledError(request=None)

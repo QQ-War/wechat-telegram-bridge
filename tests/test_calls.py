@@ -33,9 +33,10 @@ class CallBridgeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False), Path(self.tmp.name) / "config.toml")
+                     BridgeConfig(), Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})
@@ -1190,11 +1191,11 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
         import aiohttp
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         cfg = Config(WeChatConfig(token="secret-token"), TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-                     BridgeConfig(create_interval_seconds=0, sync_avatar=False,
-                                  web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
+                     BridgeConfig(web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0"),
                      Path(self.tmp.name) / "config.toml")
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(transport=httpx.MockTransport(self.daemon.handler),
                                            headers={"Authorization": "Bearer secret-token"})
@@ -2116,7 +2117,6 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
         # deletes `/call` and bot card, reposts once as user with duration, silent=outgoing_silent,
         # and suppresses both concurrent and late UpdateNewMessage self-echoes (even with `<Alice>`).
         self.daemon.threads["wxid_alice"]["displayName"] = "<Alice>"
-        self.b.cfg.bridge.outgoing_silent = True
         self.daemon.sends.clear()
         card1, ws1 = await _dial_call(chat, 40, "/call", "out-v1", call_type="video", connected=True)
         self.b._active_calls["out-v1"]["connected_at"] -= 65
@@ -2163,7 +2163,6 @@ class CallWebTests(unittest.IsolatedAsyncioTestCase):
         await self.b.on_tg_message(tg_event(chat, rec1.id, plain1))
         self.assertEqual(self.daemon.sends, [])
         self.daemon.threads["wxid_alice"]["displayName"] = "Alice"
-        self.b.cfg.bridge.outgoing_silent = False
 
         # 2) Basic group: user command delete fails -> falls back to bot deletion with bot-side cmd ID,
         # while the final call record is still posted by user and old bot card is deleted.
@@ -2513,13 +2512,13 @@ class CallConcurrencyAndCrashHardeningTests(unittest.IsolatedAsyncioTestCase):
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
             BridgeConfig(
-                create_interval_seconds=0, sync_avatar=False,
                 web_app_url="http://127.0.0.1/wxcall", web_app_listen="127.0.0.1:0",
             ),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = FakeDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
@@ -3094,10 +3093,11 @@ class CallsLoopHardeningTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="123:abc"),
-            BridgeConfig(mode="groups", create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(mode="groups"),
             Path(self.tmp.name) / "config.toml",
         )
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         await self.b.wx.http.aclose()
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),

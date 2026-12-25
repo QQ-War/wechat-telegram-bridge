@@ -8,6 +8,7 @@ import unittest
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 from urllib.parse import unquote
 
 import httpx
@@ -126,11 +127,12 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
         cfg = Config(
             WeChatConfig(token="secret-token"),
             TelegramConfig(api_id=1, api_hash="x", bot_token="y"),
-            BridgeConfig(create_interval_seconds=0, sync_avatar=False),
+            BridgeConfig(),
             Path(self.tmp.name) / "config.toml",
         )
         self.daemon = TransferDaemon()
         self.b = Bridge(cfg, user_client=FakeUser(), bot_client=FakeBot())
+        self.b._create_interval_seconds = 0.0
         self.b.wx.http = httpx.AsyncClient(
             transport=httpx.MockTransport(self.daemon.handler),
             base_url="http://mock/v1/",
@@ -577,13 +579,12 @@ class TransferTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(im_u_after.getpixel((6, 6)), (175, 110, 42))
 
         # 3) Legacy plain-text transfer message (Telegram rejects media edit) falls back cleanly to plain-text edit!
-        self.b.cfg.bridge.link_card_images = False
         self.daemon.add_transfer_message("tx_legacy", BOB, "￥12.00")
-        await self.b.handle_event({"cursor": "73", "kind": "message.committed",
-                                   "data": {"messageId": "tx_legacy", "threadId": BOB, "origin": "live"}})
+        with mock.patch("bridge.cards.render_transfer_card", return_value=None):
+            await self.b.handle_event({"cursor": "73", "kind": "message.committed",
+                                       "data": {"messageId": "tx_legacy", "threadId": BOB, "origin": "live"}})
         leg_msg = self.b.bot.sent[-1]
         self.assertIsNone(leg_msg.file)
-        self.b.cfg.bridge.link_card_images = True
         orig_edit = self.b.bot.edit_message
 
         async def reject_media_edit(chat, msg_id, text=None, **kw):

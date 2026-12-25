@@ -15,7 +15,7 @@ from .tgstub import install_botonly_telethon_stub, suppress_telethon_optional_im
 def main() -> None:
     parser = argparse.ArgumentParser(prog="python -m bridge", description="WeChat <-> Telegram bridge")
     parser.add_argument("config", nargs="?", default="config.toml",
-                        help="optional config.toml with advanced settings (environment variables override it)")
+                        help="optional config.toml for fine-grained bridge settings")
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 

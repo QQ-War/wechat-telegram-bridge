@@ -281,8 +281,6 @@ class MomentsMixin:
     # --- real-time interaction notifications (agent-wechat >= 4.4.0 #1156) --------
     async def on_moment_notice_committed(self, data: dict) -> None:
         """Push a real-time Moments like/comment/reply/mention notice to the owner's bot chat."""
-        if not self.cfg.bridge.moment_notifications:
-            return
         nid = str(data.get("id") or "").strip()
         mid = str(data.get("momentId") or "").strip()
         if not nid or not mid:

@@ -621,8 +621,7 @@ class CallsMixin:
 
         old_bot_msg_id = entry.get("msg_id")
         topic = self._topic_for(chat_id, entry["thread_id"])
-        silent = bool(getattr(getattr(self, "cfg", None), "bridge", None) and self.cfg.bridge.outgoing_silent)
-        send_kw: dict = {"link_preview": False, "silent": silent}
+        send_kw: dict = {"link_preview": False, "silent": True}
         if topic is not None:
             send_kw["reply_to"] = topic
 

@@ -81,7 +81,7 @@ class TypingMixin:
 
     async def on_tg_typing(self, update: Any) -> None:
         """Handle Telegram MTProto typing/recording updates from the bridge owner."""
-        if not self.cfg.bridge.typing_indicator or not self.wx_ready or not self.owner_id:
+        if not self.wx_ready or not self.owner_id:
             return
         from_id = getattr(update, "from_id", None)
         if not (isinstance(from_id, types.PeerUser) and from_id.user_id == self.owner_id):
