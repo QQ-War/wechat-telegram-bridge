@@ -2329,10 +2329,9 @@ def _extract_tg_location(media) -> tuple[float, float, str, str | None] | str | 
     lat_f, lon_f = float(lat), float(lon)
     title = _sanitize_location_line(getattr(media, "title", None))
     address = _sanitize_location_line(getattr(media, "address", None))
-    if not title:
-        title = address or f"{lat_f:.6f}, {lon_f:.6f}"
-        if title == address:
-            address = ""
+    if not title and address:
+        title = address
+        address = ""
     return lat_f, lon_f, title, (address or None)
 
 

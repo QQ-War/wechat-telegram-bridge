@@ -1777,6 +1777,7 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
             "longitude": 120.456,
             "name": "示例餐厅 二楼",
             "address": "示例大道 100 号 F3-301",
+            "coordinateSystem": "gcj02",
         })
         self.assertNotIn("quote", body)
         self.assertIsNotNone(self.b.store.wx_for_tg(-1001, 601))
@@ -1791,7 +1792,7 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         await self.event("wx_loc_echo", "wxid_alice", direction="outgoing")
         self.assertEqual(len(self.b.bot.sent), n_before)
 
-        # 2) Plain Telegram Geo pin (no title/address -> coordinate fallback name, no address field)
+        # 2) Plain Telegram Geo pin when reverse geocoding is unavailable -> "位置" title + coord address + gcj02
         geo_media = types.MessageMediaGeo(geo=types.GeoPoint(long=-122.3937, lat=37.7955, access_hash=0))
         geo_msg = SimpleNamespace(
             id=602, message="", action=None, via_bot_id=None, reply_to=None,
@@ -1806,11 +1807,51 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
             "threadId": "wxid_alice",
             "latitude": 37.7955,
             "longitude": -122.3937,
-            "name": "37.795500, -122.393700",
+            "name": "位置",
+            "address": "37.795500, -122.393700",
+            "coordinateSystem": "gcj02",
         })
         self.assertEqual(_describe_tg_msg(geo_msg), "位置")
 
-        # 3) Live location pin -> sent as static location point
+        # 2b) Plain Telegram Geo pin in Mainland China with reverse geocoding -> POI name + Chinese address + gcj02
+        from bridge.geocoding import ReverseGeocoder
+
+        await self.b._geocoder.close()
+        self.b._geocoder = ReverseGeocoder(transport=httpx.MockTransport(lambda req: httpx.Response(200, json={
+            "name": "广州白云万达广场",
+            "display_name": "广州白云万达广场, 501, 云城东路, 三元里街道, 白云区, 广州市, 广东省, 中国",
+            "address": {
+                "mall": "广州白云万达广场",
+                "house_number": "501",
+                "road": "云城东路",
+                "suburb": "三元里街道",
+                "city_district": "白云区",
+                "city": "广州市",
+                "state": "广东省",
+                "country_code": "cn",
+            },
+        })))
+        gz_msg = SimpleNamespace(
+            id=6021, message="", action=None, via_bot_id=None, reply_to=None,
+            photo=None, voice=None, video_note=None, gif=None, video=None, sticker=None,
+            media=types.MessageMediaGeo(geo=types.GeoPoint(long=113.264554, lat=23.172655, access_hash=0)),
+            file=None,
+        )
+        await self.b.on_tg_message(SimpleNamespace(chat_id=-1001, message=gz_msg))
+        body_gz, key_gz = self.daemon.sends[-1]
+        self.assertEqual(key_gz, "tg--1001-6021")
+        self.assertEqual(body_gz, {
+            "kind": "location",
+            "threadId": "wxid_alice",
+            "latitude": 23.172655,
+            "longitude": 113.264554,
+            "name": "广州白云万达广场",
+            "address": "广东省广州市白云区三元里街道云城东路501号",
+            "coordinateSystem": "gcj02",
+        })
+
+        # 3) Live location pin with wgs84 override -> sent with coordinateSystem="wgs84"
+        self.b.cfg.bridge.location_coord_system = "wgs84"
         live_media = types.MessageMediaGeoLive(
             geo=types.GeoPoint(long=116.377817, lat=39.911954, access_hash=0), period=900,
         )
@@ -1823,6 +1864,8 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         body3, _ = self.daemon.sends[-1]
         self.assertEqual(body3["kind"], "location")
         self.assertEqual((body3["latitude"], body3["longitude"]), (39.911954, 116.377817))
+        self.assertEqual(body3["coordinateSystem"], "wgs84")
+        self.b.cfg.bridge.location_coord_system = "gcj02"
 
         # Fingerprints distinguish different locations in basic groups
         self.assertNotEqual(_tg_msg_fingerprint(geo_msg), _tg_msg_fingerprint(live_msg))

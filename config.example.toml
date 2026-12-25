@@ -4,7 +4,8 @@
 # 环境变量（.env）会覆盖这里的同名设置：TG_API_ID、TG_API_HASH、TG_BOT_TOKEN、TG_PROXY、TG_BOT_API_URL、
 # WECHAT_URL、WECHAT_TOKEN、WECHAT_TOKEN_FILE、WECHAT_ACCOUNT、BRIDGE_DATA_DIR、BRIDGE_MODE、TG_FORUM_CHAT、
 # BRIDGE_OFFICIAL_ACCOUNTS、TG_OA_FORUM_CHAT、WEB_APP_URL、WEB_APP_LISTEN、WEB_APP_NAME、CALL_HEVC_RECEIVE、
-# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_VIDEO_QUALITY、VOIP_DYNAMIC_NAME、VOIP_RESTORE_NAME、ARTICLE_PROXY、EMOJI_TO_WECHAT、
+# VOIP_CALLS、VOIP_VIDEO_CODEC、VOIP_VIDEO_QUALITY、VOIP_DYNAMIC_NAME、VOIP_RESTORE_NAME、ARTICLE_PROXY、
+# EMOJI_TO_WECHAT、LOCATION_COORD_SYSTEM、LOCATION_REVERSE_GEOCODE、TENCENT_MAP_KEY、AMAP_KEY、
 # MOMENT_NOTIFICATIONS、TYPING_INDICATOR、AUTO_RELOGIN、TG_TRANSFER_WORKERS、TG_RETRY_MAX_AGE_HOURS、TG_RETRY_MAX_ITEMS
 
 [wechat]
@@ -117,6 +118,15 @@ gif_as_sticker = true
 # 可选：将 Telegram 发送的常见 Unicode Emoji 反向转为微信自带小黄脸代码（环境变量 EMOJI_TO_WECHAT，默认关闭）
 #   例如 😁 → [呲牙]、🤦‍♂️/🤦 → [捂脸]、🫡 → [社会社会]；关闭时原样发送 Unicode Emoji
 emoji_to_wechat = false
+# Telegram -> 微信发送位置时的输入坐标系（环境变量 LOCATION_COORD_SYSTEM）：
+#   "gcj02"（默认，适配 iOS/macOS Apple Maps 与国内道路底图选点，避免二次火星坐标偏移）或 "wgs84"（纯裸 GPS 客户端按需开启转换）
+location_coord_system = "gcj02"
+# Telegram 发送纯坐标位置时自动逆地理编码补全地点名称与详细地址（环境变量 LOCATION_REVERSE_GEOCODE，默认开启，免 Key 使用 OpenStreetMap Nominatim）
+location_reverse_geocode = true
+# 可选：腾讯位置服务 WebService Key（环境变量 TENCENT_MAP_KEY，与微信地图同源）或高德开放平台 Web服务 Key（环境变量 AMAP_KEY）；
+#   配置任一后国内位置优先返回精细商户/写字楼 POI，海外或超额自动回退 OpenStreetMap
+# tencent_map_key = ""
+# amap_key = ""
 # 可选：微信掉线/退出登录后自动尝试重新登录一次（环境变量 AUTO_RELOGIN，默认关闭）
 #   前提：需先在手机微信中为本设备开启「自动登录该设备」
 #   防风控机制：检测到掉线后先随机延迟一段时间再发起单次登录；失败/需扫码/超时会立即取消并提醒手动登录，

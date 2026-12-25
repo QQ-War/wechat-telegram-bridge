@@ -90,6 +90,7 @@ from .formatting import (
     _prepare_wx_mentions,
     _reply_quote_info,
     _reply_target,
+    _sanitize_location_line,
     _short,  # noqa: F401
     _tg_msg_fingerprint,
     _tg_text_to_wx,
@@ -590,6 +591,12 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
             _webapp().WebApp(self, b.web_app_url, b.web_app_listen, b.web_app_name)
             if b.web_app_url else None)
         self._xhs_fetcher = None
+        from .geocoding import ReverseGeocoder
+        self._geocoder: ReverseGeocoder | None = ReverseGeocoder(
+            tencent_map_key=b.tencent_map_key,
+            amap_key=b.amap_key,
+            proxy=tg.proxy,
+        )
         self._transcribing_voices: set[tuple[int, int]] = set()
         self._translating_msgs: set[tuple[int, int]] = set()
         self._transfer_busy: set[str] = set()
@@ -1067,6 +1074,9 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         if self._xhs_fetcher is not None:
             await self._xhs_fetcher.close()
             self._xhs_fetcher = None
+        if self._geocoder is not None:
+            await self._geocoder.close()
+            self._geocoder = None
         if self._calls_sock is not None:
             await self._calls_sock.close()
             self._calls_sock = None
@@ -4484,6 +4494,28 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
     # ======================================================================
     # Telegram -> WeChat
     # ======================================================================
+    async def _resolve_tg_location_labels(
+        self,
+        lat: float,
+        lon: float,
+        loc_name: str,
+        loc_addr: str | None,
+    ) -> tuple[str, str | None]:
+        """Fill in `(name, address)` for plain Telegram Geo pins via reverse geocoding, or fall back to `"位置"` + coords."""
+        if loc_name:
+            return loc_name, loc_addr
+        coord_text = f"{lat:.6f}, {lon:.6f}"
+        if self.cfg.bridge.location_reverse_geocode and self._geocoder is not None:
+            resolved = await self._geocoder.resolve(
+                lat, lon, coord_system=self.cfg.bridge.location_coord_system,
+            )
+            if resolved is not None:
+                r_name = _sanitize_location_line(resolved[0])
+                r_addr = _sanitize_location_line(resolved[1])
+                if r_name:
+                    return r_name, (r_addr if (r_addr and r_addr != r_name) else coord_text)
+        return "位置", coord_text
+
     async def on_tg_message(self, event: events.NewMessage.Event) -> None:
         msg = event.message
         is_native_fwd = _extract_tg_fwd_info(msg) is not None
@@ -4909,9 +4941,16 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
                     await self._report(chat_id, await self._bot_reply_id(chat_id, msg.id), f"{fail_prefix}{tg_loc}")
                 else:
                     lat, lon, loc_name, loc_addr = tg_loc
+                    loc_name, loc_addr = await self._resolve_tg_location_labels(lat, lon, loc_name, loc_addr)
                     try:
                         result = await self.wx.send_location(
-                            thread_id, lat, lon, loc_name, key, address=loc_addr,
+                            thread_id,
+                            lat,
+                            lon,
+                            loc_name,
+                            key,
+                            address=loc_addr,
+                            coordinate_system=self.cfg.bridge.location_coord_system,
                         )
                     except WeChatError as e:
                         if e.status == 400 and e.code == "invalid_request":

@@ -367,6 +367,8 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             poll_timeout=0,
         )
         self.b = Bridge(cfg, bot_client=bot)
+        from bridge.geocoding import ReverseGeocoder
+        self.b._geocoder = ReverseGeocoder(transport=httpx.MockTransport(lambda req: httpx.Response(503)))
         self.b._card_commit_wait = 0.0
         bot._resolve_reply = self.b._resolve_bot_api_reply
         await self.b.wx.http.aclose()
@@ -793,9 +795,12 @@ class BotApiBridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(loc_sends), 2)
         self.assertEqual(loc_sends[0]["name"], "人民广场")
         self.assertEqual(loc_sends[0]["address"], "上海市黄浦区人民大道")
+        self.assertEqual(loc_sends[0]["coordinateSystem"], "gcj02")
         self.assertEqual((loc_sends[0]["latitude"], loc_sends[0]["longitude"]), (31.2304, 121.4737))
         self.assertEqual((loc_sends[1]["latitude"], loc_sends[1]["longitude"]), (37.7955, -122.3937))
-        self.assertEqual(loc_sends[1]["name"], "37.795500, -122.393700")
+        self.assertEqual(loc_sends[1]["name"], "位置")
+        self.assertEqual(loc_sends[1]["address"], "37.795500, -122.393700")
+        self.assertEqual(loc_sends[1]["coordinateSystem"], "gcj02")
         texts = [b.get("text") for b, _ in self.daemon.sends if "text" in b]
         self.assertIn("look at this", texts)
         self.assertIn("🎲 5", texts)
