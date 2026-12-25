@@ -1747,6 +1747,103 @@ class BridgeTests(BridgeTestMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.b.bot.sent[-2].text, "📍 备选地点 备选地址")
         self.assertIsInstance(self.b.bot.sent[-1].file, types.InputMediaGeoPoint)
 
+    async def test_telegram_location_and_venue_send_to_wechat(self):
+        from bridge.formatting import _describe_tg_msg, _tg_msg_fingerprint
+
+        self.daemon.add_thread("wxid_alice", "Alice")
+        self.b.store.link("wxid_alice", -1001, "Alice")
+        self.b.store.map_message(-1001, "user", 500, "wxid_alice", "m_quote", "700")
+
+        # 1) Venue with title + multiline address (replying to another message must NOT attach unsupported quote)
+        venue_media = types.MessageMediaVenue(
+            geo=types.GeoPoint(long=120.456, lat=30.123, access_hash=0),
+            title="示例餐厅\n二楼",
+            address="示例大道 100 号\nF3-301",
+            provider="", venue_id="", venue_type="",
+        )
+        venue_msg = SimpleNamespace(
+            id=601, message="", action=None, via_bot_id=None,
+            reply_to=SimpleNamespace(reply_to_msg_id=500, forum_topic=False),
+            photo=None, voice=None, video_note=None, gif=None, video=None, sticker=None,
+            media=venue_media, file=None,
+        )
+        await self.b.on_tg_message(SimpleNamespace(chat_id=-1001, message=venue_msg))
+        body, key = self.daemon.sends[-1]
+        self.assertEqual(key, "tg--1001-601")
+        self.assertEqual(body, {
+            "kind": "location",
+            "threadId": "wxid_alice",
+            "latitude": 30.123,
+            "longitude": 120.456,
+            "name": "示例餐厅 二楼",
+            "address": "示例大道 100 号 F3-301",
+        })
+        self.assertNotIn("quote", body)
+        self.assertIsNotNone(self.b.store.wx_for_tg(-1001, 601))
+        self.assertEqual(_describe_tg_msg(venue_msg), "位置「示例餐厅 二楼」")
+
+        # Echo of our sent location is suppressed
+        sent_srv = self.b.store.wx_for_tg(-1001, 601)[1]
+        n_before = len(self.b.bot.sent)
+        self.daemon.add_message("wx_loc_echo", "wxid_alice", "", type_=48, direction="outgoing", server=sent_srv,
+                                location={"name": "示例餐厅 二楼", "address": "示例大道 100 号 F3-301",
+                                          "latitude": 30.123, "longitude": 120.456})
+        await self.event("wx_loc_echo", "wxid_alice", direction="outgoing")
+        self.assertEqual(len(self.b.bot.sent), n_before)
+
+        # 2) Plain Telegram Geo pin (no title/address -> coordinate fallback name, no address field)
+        geo_media = types.MessageMediaGeo(geo=types.GeoPoint(long=-122.3937, lat=37.7955, access_hash=0))
+        geo_msg = SimpleNamespace(
+            id=602, message="", action=None, via_bot_id=None, reply_to=None,
+            photo=None, voice=None, video_note=None, gif=None, video=None, sticker=None,
+            media=geo_media, file=None,
+        )
+        await self.b.on_tg_message(SimpleNamespace(chat_id=-1001, message=geo_msg))
+        body2, key2 = self.daemon.sends[-1]
+        self.assertEqual(key2, "tg--1001-602")
+        self.assertEqual(body2, {
+            "kind": "location",
+            "threadId": "wxid_alice",
+            "latitude": 37.7955,
+            "longitude": -122.3937,
+            "name": "37.795500, -122.393700",
+        })
+        self.assertEqual(_describe_tg_msg(geo_msg), "位置")
+
+        # 3) Live location pin -> sent as static location point
+        live_media = types.MessageMediaGeoLive(
+            geo=types.GeoPoint(long=116.377817, lat=39.911954, access_hash=0), period=900,
+        )
+        live_msg = SimpleNamespace(
+            id=603, message="", action=None, via_bot_id=None, reply_to=None,
+            photo=None, voice=None, video_note=None, gif=None, video=None, sticker=None,
+            media=live_media, file=None,
+        )
+        await self.b.on_tg_message(SimpleNamespace(chat_id=-1001, message=live_msg))
+        body3, _ = self.daemon.sends[-1]
+        self.assertEqual(body3["kind"], "location")
+        self.assertEqual((body3["latitude"], body3["longitude"]), (39.911954, 116.377817))
+
+        # Fingerprints distinguish different locations in basic groups
+        self.assertNotEqual(_tg_msg_fingerprint(geo_msg), _tg_msg_fingerprint(live_msg))
+
+        # 4) Empty/invalid geo reports friendly failure without calling daemon
+        sends_before = len(self.daemon.sends)
+        bad_geo_msg = SimpleNamespace(
+            id=604, message="", action=None, via_bot_id=None, reply_to=None,
+            photo=None, voice=None, video_note=None, gif=None, video=None, sticker=None,
+            media=types.MessageMediaGeo(geo=SimpleNamespace()), file=None,
+        )
+        await self.b.on_tg_message(SimpleNamespace(chat_id=-1001, message=bad_geo_msg))
+        self.assertEqual(len(self.daemon.sends), sends_before)
+        self.assertIn("发送[位置]到微信失败", self.b.bot.sent[-1].text)
+
+        # 5) Older agent-wechat (< 4.15.0) returning invalid_request reports friendly upgrade hint
+        self.daemon.send_error = (400, "invalid_request")
+        await self.b.on_tg_message(SimpleNamespace(chat_id=-1001, message=geo_msg))
+        self.assertIn("v4.15.0", self.b.bot.sent[-1].text)
+        self.daemon.send_error = None
+
     async def test_v400_pat_rendering_silence_404_and_removed_recall(self):
         self.b.cfg.bridge.forward_outgoing = True
         self.b.cfg.bridge.outgoing_silent = False

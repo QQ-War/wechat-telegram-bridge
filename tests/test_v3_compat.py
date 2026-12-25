@@ -2131,6 +2131,7 @@ class PaymentExpiryV370Tests(unittest.IsolatedAsyncioTestCase):
             "voice_transcription_failed",
             "voice_transcription_timeout",
             "message_not_found",
+            "invalid_location_request",
         ):
             self.assertIn(code, MEDIA_REASONS)
             self.assertNotEqual(MEDIA_REASONS[code], code)

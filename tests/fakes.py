@@ -832,7 +832,7 @@ class FakeDaemon:
                 return httpx.Response(st, json={"error": {"code": code}})
             body = json.loads(request.content)
             if body.get("quote") is not None:
-                if body.get("kind") in ("file", "share", "music", "contact_card", "group_note", "pat"):
+                if body.get("kind") in ("file", "share", "music", "contact_card", "location", "group_note", "pat"):
                     return httpx.Response(
                         400, json={"error": {"code": "unsupported_quote_send_kind", "retryable": False}},
                     )
@@ -858,6 +858,28 @@ class FakeDaemon:
                     if mq_err:
                         st, code = mq_err
                         return httpx.Response(st, json={"error": {"code": code, "retryable": st >= 500}})
+            if body.get("kind") == "location":
+                unknown = set(body) - {"kind", "threadId", "latitude", "longitude", "name", "address", "coordinateSystem"}
+                lat, lon = body.get("latitude"), body.get("longitude")
+                name, addr = body.get("name"), body.get("address")
+                cs = body.get("coordinateSystem", "wgs84")
+                bad_lat = not isinstance(lat, (int, float)) or isinstance(lat, bool) or not (-90 <= lat <= 90)
+                bad_lon = not isinstance(lon, (int, float)) or isinstance(lon, bool) or not (-180 <= lon <= 180)
+                bad_name = (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or len(name.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in name)
+                )
+                bad_addr = addr is not None and (
+                    not isinstance(addr, str)
+                    or len(addr.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in addr)
+                )
+                if unknown or bad_lat or bad_lon or bad_name or bad_addr or cs not in ("wgs84", "gcj02"):
+                    return httpx.Response(
+                        400, json={"error": {"code": "invalid_location_request", "retryable": False}},
+                    )
             if body.get("kind") == "sticker":
                 pid = (body.get("source") or {}).get("preparationId")
                 if pid in self.expired_sticker_preps:
@@ -927,6 +949,28 @@ class FakeDaemon:
                 return httpx.Response(202, json={"id": jid, "kind": "send_batch", "state": "queued"})
             self.sends.append((body, request.headers["idempotency-key"]))
             n = len(self.sends)
+            if body.get("kind") == "location":
+                unknown = set(body) - {"kind", "threadId", "latitude", "longitude", "name", "address", "coordinateSystem"}
+                lat, lon = body.get("latitude"), body.get("longitude")
+                name, addr = body.get("name"), body.get("address")
+                cs = body.get("coordinateSystem", "wgs84")
+                bad_lat = not isinstance(lat, (int, float)) or isinstance(lat, bool) or not (-90 <= lat <= 90)
+                bad_lon = not isinstance(lon, (int, float)) or isinstance(lon, bool) or not (-180 <= lon <= 180)
+                bad_name = (
+                    not isinstance(name, str)
+                    or not name.strip()
+                    or len(name.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in name)
+                )
+                bad_addr = addr is not None and (
+                    not isinstance(addr, str)
+                    or len(addr.encode("utf-8")) > 4096
+                    or any(c in "\r\n" or ord(c) < 32 for c in addr)
+                )
+                if unknown or bad_lat or bad_lon or bad_name or bad_addr or cs not in ("wgs84", "gcj02"):
+                    return httpx.Response(
+                        400, json={"error": {"code": "invalid_location_request", "retryable": False}},
+                    )
             if body.get("kind") == "sticker":
                 jid = f"stjob{n}"
                 ov = (

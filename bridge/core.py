@@ -75,6 +75,7 @@ from .formatting import (
     _link_body,
     _link_buttons,
     _link_url,
+    _extract_tg_location,
     _location_venue,
     _match_mentions,  # noqa: F401
     _match_mentions_with_spans,
@@ -4692,7 +4693,26 @@ class Bridge(ContactsMixin, LabelsMixin, FavoritesMixin, MomentsMixin, GroupsMix
         self._clear_wx_typing_on_send(thread_id, is_text=not has_send_media)
         try:
             result = None
-            if has_send_media:
+            tg_loc = _extract_tg_location(msg.media) if has_send_media else None
+            if tg_loc is not None:
+                if isinstance(tg_loc, str):
+                    await self._report(chat_id, await self._bot_reply_id(chat_id, msg.id), f"{fail_prefix}{tg_loc}")
+                else:
+                    lat, lon, loc_name, loc_addr = tg_loc
+                    try:
+                        result = await self.wx.send_location(
+                            thread_id, lat, lon, loc_name, key, address=loc_addr,
+                        )
+                    except WeChatError as e:
+                        if e.status == 400 and e.code == "invalid_request":
+                            await self._report(
+                                chat_id, await self._bot_reply_id(chat_id, msg.id),
+                                f"{fail_prefix}当前 agent-wechat 版本不支持发送位置消息，请升级至 v4.15.0 及以上",
+                            )
+                            return
+                        raise
+                    self._record_send(chat_id, msg.id, thread_id, result, tg_msg_obj=msg)
+            elif has_send_media:
                 t_m0 = time.monotonic()
                 kind, media = await self._tg_media(msg)
                 t_dl = time.monotonic() - t_m0

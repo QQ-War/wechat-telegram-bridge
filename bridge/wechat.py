@@ -2050,6 +2050,35 @@ class WeChatClient:
         _log_send_failure("contact_card", contact_id, key, res)
         return res
 
+    async def send_location(
+        self,
+        thread_id: str,
+        latitude: float,
+        longitude: float,
+        name: str,
+        key: str,
+        *,
+        address: str | None = None,
+        coordinate_system: str | None = None,
+    ) -> dict:
+        """Send a static location pin (`kind: "location"`, agent-wechat >= 4.15.0). Coordinates default to WGS-84."""
+        body: dict[str, Any] = {
+            "kind": "location",
+            "threadId": thread_id,
+            "latitude": float(latitude),
+            "longitude": float(longitude),
+            "name": name,
+        }
+        if address:
+            body["address"] = address
+        if coordinate_system:
+            body["coordinateSystem"] = coordinate_system
+        intent = await self._req("POST", self._a("sends"), json=body, headers={"Idempotency-Key": key},
+                                 timeout=_SEND_TIMEOUT)
+        res = await self._wait(intent, lambda i: f"sends/{_id(i['id'])}", SEND_DONE, 120)
+        _log_send_failure("location", thread_id, key, res)
+        return res
+
     async def send_pat(
         self,
         thread_id: str,

@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 import html
 import io
 import logging
+import math
 import os
 import re
 import sys
@@ -1504,6 +1505,7 @@ MEDIA_REASONS = {
     "voice_transcription_failed": "微信语音转文字失败，请稍后重试",
     "voice_transcription_timeout": "微信语音转文字超时，请稍后重试",
     "message_not_found": "找不到对应的微信消息",
+    "invalid_location_request": "位置消息参数无效（坐标超范围或地点名称无效）",
 }
 
 WX_TYPE_NAMES = {
@@ -2251,6 +2253,52 @@ def _dice_text(media) -> str:
     return emo
 
 
+_LOCATION_TEXT_MAX_BYTES = 4096
+
+
+def _sanitize_location_line(text: str | None, *, max_bytes: int = _LOCATION_TEXT_MAX_BYTES) -> str:
+    """Normalize a location title/address into one control-char-free UTF-8 line within `max_bytes`."""
+    cleaned = " ".join("".join(" " if (ord(c) < 32 or ord(c) == 127) else c for c in str(text or "")).split())
+    if not cleaned:
+        return ""
+    raw = cleaned.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return cleaned
+    return raw[:max_bytes].decode("utf-8", errors="ignore").rstrip()
+
+
+def _extract_tg_location(media) -> tuple[float, float, str, str | None] | str | None:
+    """Extract `(latitude, longitude, name, address)` from a Telegram Geo/Venue media, error string, or None."""
+    geo_types = tuple(
+        cls for cls in (
+            getattr(types, "MessageMediaGeo", None),
+            getattr(types, "MessageMediaVenue", None),
+            getattr(types, "MessageMediaGeoLive", None),
+        )
+        if cls is not None
+    )
+    if not geo_types or not isinstance(media, geo_types):
+        return None
+    geo = getattr(media, "geo", None)
+    lat = getattr(geo, "lat", None)
+    lon = getattr(geo, "long", None)
+    if (
+        not isinstance(lat, (int, float)) or isinstance(lat, bool)
+        or not isinstance(lon, (int, float)) or isinstance(lon, bool)
+        or not (math.isfinite(lat) and math.isfinite(lon))
+        or not (-90.0 <= float(lat) <= 90.0 and -180.0 <= float(lon) <= 180.0)
+    ):
+        return "缺少有效的位置坐标"
+    lat_f, lon_f = float(lat), float(lon)
+    title = _sanitize_location_line(getattr(media, "title", None))
+    address = _sanitize_location_line(getattr(media, "address", None))
+    if not title:
+        title = address or f"{lat_f:.6f}, {lon_f:.6f}"
+        if title == address:
+            address = ""
+    return lat_f, lon_f, title, (address or None)
+
+
 def _tg_msg_fingerprint(m) -> tuple:
     """Fingerprint a user-sent message across user and bot sessions, including Telegram media IDs."""
     media = getattr(m, "media", None)
@@ -2259,6 +2307,8 @@ def _tg_msg_fingerprint(m) -> tuple:
     media_id = None
     if isinstance(media, types.MessageMediaDice):
         media_id = (getattr(media, "emoticon", None), getattr(media, "value", None))
+    elif (loc := _extract_tg_location(media)) and isinstance(loc, tuple):
+        media_id = (round(loc[0], 5), round(loc[1], 5))
     elif media is not None:
         media_id = getattr(getattr(media, "document", None), "id", None) or getattr(
             getattr(media, "photo", None), "id", None)
@@ -2285,6 +2335,13 @@ def _describe_tg_msg(msg) -> str:
     if isinstance(media, types.MessageMediaDice):
         emo = (getattr(media, "emoticon", None) or "").strip()
         return f"「{emo}」" if emo else "表情"
+    if isinstance(media, types.MessageMediaVenue):
+        vtitle = _sanitize_location_line(getattr(media, "title", None))
+        vsnip = (vtitle[:24] + "…") if len(vtitle) > 25 else vtitle
+        return f"位置「{vsnip}」" if vsnip else "位置"
+    geo_live = getattr(types, "MessageMediaGeoLive", None)
+    if isinstance(media, types.MessageMediaGeo) or (geo_live is not None and isinstance(media, geo_live)):
+        return "位置"
     if media and not isinstance(media, (types.MessageMediaWebPage, types.MessageMediaEmpty)):
         f = getattr(msg, "file", None)
         name = (getattr(f, "name", None) or "").strip()
